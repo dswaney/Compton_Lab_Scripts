@@ -1,6 +1,6 @@
-# TechConsoleForcePatch: 1.0.0
+﻿# TechConsoleForcePatch: 1.0.0
 #requires -Version 5.1
-# ScriptVersion: 2.0.12
+# ScriptVersion: 2.0.13
 <#
 .SYNOPSIS
     Configures and verifies Windows Time synchronization.
@@ -15,15 +15,16 @@
 
 .NOTES
     ScriptName: 10_Sync_System_Time.ps1
-    Version:    2.0.11
-    LastUpdated: 2026-10-12
-    Changes: v2.0.11 ensures Netlogon is Automatic and Running on domain-joined computers before time synchronization.
+    Version:    2.0.13
+    LastUpdated: 2026-12-11
+    Changes: v2.0.13 repairs missing NtpClient registration values and verifies time convergence.
+             v2.0.11 ensures Netlogon is Automatic and Running on domain-joined computers before time synchronization.
              v2.0.10 fixes telemetry finalization parameter binding introduced in v2.0.9; New-TelemetryEvent now receives all parameters before the summary log is written.
              v2.0.9 makes Script 10 telemetry mapping-safe by normalizing Changes.Before/After into scalar or JSON-string fields
              and forces ManualNtpServers to serialize as a true JSON array when empty.
              v2.0.8 moves Script 10-specific telemetry under a dedicated time_synchronization namespace,
              adds shared-process protection before force-terminating w32time, and moves active staged logging
-             to C:\ProgramData\Compton\Maintenance-Logs\Staging.
+             to C:\ProgramData\Example\Maintenance-Logs\Staging.
              v2.0.7 uses Maintenance.Framework v2.4 staged text logging.
 #>
 
@@ -64,13 +65,16 @@ Set-StrictMode -Version 2.0
 $ErrorActionPreference = 'Stop'
 
 $script:ScriptName = '10_Sync_System_Time.ps1'
-$script:ScriptVersion = '2.0.12'
+$script:ScriptVersion = '2.0.13'
 $script:RunId = [guid]::NewGuid().Guid
 $script:StartTime = Get-Date
 $script:Warnings = @()
 $script:Errors = @()
 $script:CommandResults = @()
 $script:Changes = @()
+$script:NtpClientRepair = [ordered]@{
+    Status='NotChecked'; Missing=@(); Restored=@(); BackupPath=$null
+}
 $script:FinalExitCode = 0
 $script:FinalStatus = 'Failed'
 $script:OverallResult = 'Failed'
@@ -81,7 +85,7 @@ $LatestJsonPath = Join-Path $LogDirectory '10_Sync_System_Time.latest.json'
 $RuntimeLogPath = $null
 $PublishedLogPath = $null
 $LogSession = $null
-$DedicatedStagingRoot = 'C:\ProgramData\Compton\Maintenance-Logs\Staging'
+$DedicatedStagingRoot = 'C:\ProgramData\Example\Maintenance-Logs\Staging'
 
 # Load the shared framework from the same directory as this script.
 $MaintenanceFrameworkPath = 'C:\Scripts\Maintenance.Framework.psm1'
@@ -309,7 +313,7 @@ function Convert-PhaseOffsetToMeasurement {
     $milliseconds = [math]::Round($milliseconds, 6)
     $measurement.Milliseconds = $milliseconds
     $measurement.AbsoluteMilliseconds = [math]::Round([math]::Abs($milliseconds), 6)
-    $measurement.Direction = if ($milliseconds -gt 0) { 'Ahead' } elseif ($milliseconds -lt 0) { 'Behind' } else { 'Synchronized' }
+    $measurement.Direction = if ($milliseconds -gt 0) { 'Ahead' } elseif ($milliseconds -lt 0) { 'Behind' } else { 'ZeroOffset' }
     return [pscustomobject]$measurement
 }
 
@@ -607,6 +611,55 @@ function Resolve-SyncMode {
     return $RequestedMode
 }
 
+function Repair-NtpClientRegistration {
+    $report = $script:NtpClientRepair
+    $report.Status = 'Failed'
+    $key = 'HKLM:\SYSTEM\CurrentControlSet\Services\W32Time\TimeProviders\NtpClient'
+    $defaults = [ordered]@{
+        DllName       = '%SystemRoot%\System32\w32time.dll'
+        InputProvider = 1
+        EventLogFlags = 1
+    }
+    foreach ($file in 'w32time.dll','w32tm.exe') {
+        $path = Join-Path $env:SystemRoot "System32\$file"
+        if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { throw "Missing Windows Time file: $path" }
+    }
+    $client = Get-ItemProperty -LiteralPath $key -ErrorAction Stop
+    if ($client.Enabled -ne 1) {
+        $report.Status = 'Disabled'
+        Add-WarningMessage -Message 'NtpClient is disabled. Review time provider policy.'
+        return
+    }
+    $report.Missing = @($defaults.Keys | Where-Object { $null -eq $client.PSObject.Properties[$_] })
+    if ($report.Missing.Count -eq 0) {
+        $report.Status = 'Present'
+        Write-Log -Message 'NtpClient registration values present.'
+        return
+    }
+
+    $backup = Join-Path $LogDirectory "W32Time-Backup-$($script:RunId).reg"
+    $reg = Join-Path $env:SystemRoot 'System32\reg.exe'
+    $null = & $reg export 'HKLM\SYSTEM\CurrentControlSet\Services\W32Time' $backup
+    if ($LASTEXITCODE -ne 0 -or (Get-Item -LiteralPath $backup -ErrorAction Stop).Length -le 0) {
+        throw 'Windows Time registry backup failed. Repair cancelled.'
+    }
+    $report.BackupPath = $backup
+    Write-Log -Message "NtpClient missing $($report.Missing -join ', '). Backup saved to $backup."
+    foreach ($name in $report.Missing) {
+        $kind = if ($name -eq 'DllName') { 'ExpandString' } else { 'DWord' }
+        New-ItemProperty -LiteralPath $key -Name $name -PropertyType $kind -Value $defaults[$name] -ErrorAction Stop | Out-Null
+        $value = Get-ItemPropertyValue -LiteralPath $key -Name $name -ErrorAction Stop
+        $expected = [Environment]::ExpandEnvironmentVariables([string]$defaults[$name])
+        if ([string]$value -ne $expected) { throw "NtpClient verification failed for $name." }
+        $report.Restored += $name
+        $script:Changes += [pscustomobject]@{
+            Component="NtpClient.$name"; Before='Missing'; After=$expected; Changed=$true; Verified=$true
+        }
+        Write-Log -Message "Restored and verified NtpClient.$name." -Level SUCCESS
+    }
+    $report.Status = 'Repaired'
+}
+
 function Set-TimeConfiguration {
     param(
         [Parameter(Mandatory)][ValidateSet('DomainHierarchy', 'Manual')]
@@ -618,6 +671,9 @@ function Set-TimeConfiguration {
     $arguments = @()
 
     if ($ResolvedMode -eq 'DomainHierarchy') {
+        if ($before.Type -eq 'NT5DS' -and $script:NtpClientRepair.Status -eq 'Present') {
+            return [pscustomobject]@{ Before=$before; After=$before; Verified=$true }
+        }
         $arguments = @('/config', '/syncfromflags:domhier', '/update')
     }
     else {
@@ -699,20 +755,17 @@ function Invoke-TimeResynchronization {
     $w32tm = Join-Path $env:SystemRoot 'System32\w32tm.exe'
     $attemptResults = @()
 
-    $rediscover = Invoke-ExternalCommand -Name 'RediscoverTimeSource' -FilePath $w32tm -Arguments @('/resync', '/rediscover')
-    $attemptResults += [pscustomobject]@{
-        Attempt  = 0
-        Type     = 'Rediscover'
-        Success  = $rediscover.Success
-        ExitCode = $rediscover.ExitCode
-        Output   = @($rediscover.Output)
-    }
-
     for ($attempt = 1; $attempt -le $ResyncAttempts; $attempt++) {
-        $result = Invoke-ExternalCommand -Name ('ResyncAttempt{0}' -f $attempt) -FilePath $w32tm -Arguments @('/resync', '/force')
+        $options = @('/resync')
+        $operation = 'Resync'
+        if ($attempt -eq 1) {
+            $options += '/rediscover'
+            $operation = 'Rediscover'
+        }
+        $result = Invoke-ExternalCommand -Name ('ResyncAttempt{0}' -f $attempt) -FilePath $w32tm -Arguments $options
         $attemptResults += [pscustomobject]@{
             Attempt  = $attempt
-            Type     = 'ForcedResync'
+            Type     = $operation
             Success  = $result.Success
             ExitCode = $result.ExitCode
             Output   = @($result.Output)
@@ -727,6 +780,7 @@ function Invoke-TimeResynchronization {
             }
         }
 
+        Write-Log -Level WARN -Message ("{0} attempt {1} returned {2}: {3}" -f $operation,$attempt,$result.ExitCode,($result.Output -join ' '))
         if ($attempt -lt $ResyncAttempts) {
             Start-Sleep -Seconds $ResyncRetryDelaySeconds
         }
@@ -758,6 +812,9 @@ function Test-TimeHealth {
 
     if (-not $Status.QuerySucceeded) {
         $reasons += 'StatusQueryFailed'
+    }
+    if ([string]$Status.Stratum -match '^0\b') {
+        $reasons += 'StratumUnspecified'
     }
 
     if ([string]::IsNullOrWhiteSpace($Status.Source)) {
@@ -933,6 +990,7 @@ function New-TelemetryEvent {
                 Warnings        = @($script:Warnings | ForEach-Object { [string]$_ })
             }
 
+            NtpClientRepair = $script:NtpClientRepair
             Configuration = [ordered]@{
                 RequestedSyncMode  = $SyncMode
                 ResolvedSyncMode   = $ResolvedMode
@@ -1009,6 +1067,7 @@ try {
 
     Write-Log -Message ('Resolved synchronization mode: {0}.' -f $resolvedMode)
 
+    Repair-NtpClientRegistration
     $serviceBefore = Get-ServiceSnapshot
     $statusBefore = Get-TimeStatusSnapshot
     Write-Log -Message ('Windows Time service before: State={0}; StartMode={1}.' -f $serviceBefore.State, $serviceBefore.StartMode)
@@ -1046,9 +1105,18 @@ try {
     Start-Sleep -Seconds 2
     $serviceAfter = Get-ServiceSnapshot
     $statusAfter = Get-TimeStatusSnapshot
+    for ($poll = 0; $poll -lt 6; $poll++) {
+        if ($serviceAfter.State -ne 'Running') { break }
+        if ((Test-TimeHealth -Status $statusAfter -ResolvedMode $resolvedMode).Healthy) { break }
+        if ($poll -eq 0) { Write-Log -Message 'Waiting up to 30 seconds for a usable time source.' }
+        Start-Sleep -Seconds 5
+        $serviceAfter = Get-ServiceSnapshot
+        $statusAfter = Get-TimeStatusSnapshot
+    }
+    if ($serviceAfter.State -ne 'Running') { throw 'Windows Time stopped during synchronization.' }
     Write-Log -Message ('Windows Time service after: State={0}; StartMode={1}.' -f $serviceAfter.State, $serviceAfter.StartMode) -Level SUCCESS
     Write-TimeStatusSummary -Label 'after' -Status $statusAfter
-    if ($null -ne $statusAfter.AbsoluteClockOffsetMilliseconds) {
+    if ($null -ne $statusAfter.SyncAgeHours -and $null -ne $statusAfter.AbsoluteClockOffsetMilliseconds) {
         $thresholdExceeded = $statusAfter.AbsoluteClockOffsetMilliseconds -gt $ClockOffsetAlertThresholdMilliseconds
         $thresholdMessage = 'Clock offset threshold check: AbsoluteOffset={0} ms; Threshold={1} ms; Exceeded={2}.' -f `
             $statusAfter.AbsoluteClockOffsetMilliseconds, $ClockOffsetAlertThresholdMilliseconds, $thresholdExceeded

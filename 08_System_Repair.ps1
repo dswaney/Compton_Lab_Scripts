@@ -1,9 +1,11 @@
-# TechConsoleForcePatch: 1.0.0
+﻿# TechConsoleForcePatch: 1.0.0
 # =====================================================================
 # ScriptName: 08_System_Repair.ps1
-# ScriptVersion: 4.14.2
-# LastUpdated: 2026-11-09
-# Changes: v4.14.2 adds guarded PNRP key-access permission detection/repair,
+# ScriptVersion: 4.14.7
+# Deep Freeze: check live status, and protection drivers.
+# LastUpdated: 2026-12-16
+# Changes: v4.14.7 gates cleanmgr on live Sunday readings and records follow-up capacity.
+# Previous: v4.14.6 adds guarded PNRP key-access permission detection/repair,
 #          ACL backup/rollback, Deep Freeze gating and structured telemetry.
 #          Repair requires -AutoRepairOnDetection; disabled services are untouched.
 # Previous: v4.14.0 adds >75% utilization findings and single-pass pre-cleanup disk diagnostics.
@@ -55,7 +57,7 @@
 #          v4.6.0 uses the shared Maintenance.Copilot module for opt-in Copilot
 #          removal and removes an accidentally appended older copy of this script.
 #          v4.5.5 moves Script 08 staging out of C:\Temp so TempCleanup cannot delete the active runtime log.
-#          Uses C:\ProgramData\Compton\Maintenance-Logs\Staging for the active log, then publishes the completed immutable log to C:\Logs.
+#          Uses C:\ProgramData\Example\Maintenance-Logs\Staging for the active log, then publishes the completed immutable log to C:\Logs.
 #          v4.5.4 converts the active text log to Maintenance.Framework staged logging so Elastic only sees the completed immutable log.
 #          Archives legacy/current Script 08 text logs before each run and publishes the completed timestamped log at finalization.
 #          v4.5.3 adds mapping-safe Elastic repair summaries, distinguishes pre-existing vs newly-created reboot requirements,
@@ -104,11 +106,11 @@ param(
     [string]$HpImageAssistantSourcePath = '\\SERVER\DeploymentShare\HPImageAssistant',
     [string]$HpImageAssistantLocalPath = 'C:\ProgramData\SystemRepair\HPImageAssistant',
     [switch]$AllowComponentStoreEscalation = $false,
-    [string]$ApprovalStatusUrl = 'http://n8n.compton.edu:5678/webhook/script08/approval-status',
+    [string]$ApprovalStatusUrl = 'http://approval.example.invalid:5678/webhook/script08/approval-status',
     [string]$ApprovalApiKeyPath = '\\SERVER\DeploymentShare\Installers\approval-key.txt',
     [ValidateRange(1,120)][int]$ApprovalLookupTimeoutSeconds = 15,
     [string]$ComponentStoreRepairScriptPath = '\\SERVER\DeploymentShare\Repair-Windows-ComponentStore.ps1',
-    [string]$ComponentStoreRepairLocalPath = 'C:\ProgramData\Compton\SystemRepair\Repair-Windows-ComponentStore.ps1',
+    [string]$ComponentStoreRepairLocalPath = 'C:\ProgramData\Example\SystemRepair\Repair-Windows-ComponentStore.ps1',
     [string]$ComponentStoreImagePath = '\\SERVER\DeploymentShare\Installers\25H2\sources\install.wim',
     [string]$ComponentStoreSetupMediaPath = '\\SERVER\DeploymentShare\Installers\25H2',
     [string]$ComponentStoreAdkPath = '\\SERVER\DeploymentShare\Installers\ADK\Deployment Tools',
@@ -129,12 +131,12 @@ param(
 $ErrorActionPreference = 'Stop'
 
 $script:ScriptName = '08_System_Repair.ps1'
-$script:ScriptVersion = '4.14.2'
+$script:ScriptVersion = '4.14.7'
 $script:RunId = [guid]::NewGuid().Guid
 $script:TelemetryNdjsonPath = Join-Path $LogDirectory 'Maintenance-Telemetry.ndjson'
 $script:LatestTelemetryPath = Join-Path $LogDirectory '08_System_Repair.latest.json'
 $script:LegacyTextLogPath = Join-Path $LogDirectory '08_System_Repair.log'
-$script:DedicatedStagingRoot = 'C:\ProgramData\Compton\Maintenance-Logs\Staging'
+$script:DedicatedStagingRoot = 'C:\ProgramData\Example\Maintenance-Logs\Staging'
 $script:LogSession = $null
 $script:TextLogPath = $null
 $script:PublishedTextLogPath = $null
@@ -217,6 +219,64 @@ Import-Module -Name $MaintenanceFrameworkPath -Force -DisableNameChecking -Error
 $CopilotModulePath = 'C:\Scripts\Maintenance.Copilot.psm1'
 Import-Module -Name $CopilotModulePath -Force -DisableNameChecking -ErrorAction Stop
 $MaintenanceConfig = Initialize-MaintenanceEnvironment -ScriptRoot 'C:\Scripts' -LogRoot 'C:\Logs'
+
+# Phase 4.10. Observation only. Never schedule a repair from this function.
+$script:Steps412=New-Object System.Collections.ArrayList
+$script:Policy412='No deferral recorded'
+$script:Dism412='Unknown'
+$script:Initial412='Unknown'
+$script:Post412='Unverified'
+$script:Capacity4173=[ordered]@{Status='Not reached';Reason='No capacity decision';BeforeGB=$null;AfterGB=$null;Used=$null;AfterUsed=$null;Freeze='Unchecked'}
+$script:Attempt412=$false
+function Get-ScanResult412 {
+    if ($script:Summary.DiskScanStatus -in @('CorruptionDetected','NoCorruptionReported')) { return [bool]$script:Summary.DiskCorruptionSuspected }
+    return $null
+}
+function Get-CCFilesystem410 {
+    param([switch]$History)
+    $s=[ordered]@{Utc=[datetime]::UtcNow.ToString('o'); State='Unknown'; Reason='C: unavailable'; Dirty=$null; Boot='Unknown'; Repair='No attempt recorded'}
+    try {
+        $vol=Get-CimInstance -ClassName Win32_Volume -Filter "DriveLetter='C:'" -OperationTimeoutSec 10 -ErrorAction Stop
+        if ($null -ne $vol.DirtyBitSet) { $s.Dirty=[bool]$vol.DirtyBitSet }
+    } catch {}
+    $health='Unknown'; $op='Unknown'
+    try {
+        $v=Get-Volume -DriveLetter C -ErrorAction Stop
+        $health=[string]$v.HealthStatus
+        $op=($v.OperationalStatus -join ', ')
+    } catch {}
+    try {
+        $boot=(Get-ItemProperty -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager' -Name BootExecute -ErrorAction Stop).BootExecute
+        if ($boot) {
+            $s.Boot='No explicit C: check seen'
+            if (@($boot | Where-Object {$_ -match '\bautochk\b.*\bC:' -and $_ -notmatch '/k:'}).Count) { $s.Boot='Explicit C: autochk entry' }
+        }
+    } catch {}
+    $s.Reason="C: $health / $op"
+    if ($op -match 'Spot\s*Fix|Full\s*Repair|Repair\s*Needed' -or $health -eq 'Unhealthy') { $s.State='Attention' }
+    elseif ($s.Dirty -eq $true -or $health -eq 'Warning' -or $op -match 'Scan\s*Needed' -or $s.Boot -like 'Explicit*') { $s.State='Review' }
+    elseif ($s.Dirty -eq $false -and $health -eq 'Healthy' -and $op -eq 'OK') { $s.State='Clear' }
+    if ($s.Dirty -eq $true) { $s.Reason+=' / dirty' }
+    elseif ($null -eq $s.Dirty) { $s.Reason+=' / dirty bit unavailable' }
+    if ($History) {
+        $s['Collected']=$false
+        try {
+            $xpath="*[System[(Provider[@Name='Ntfs'] or Provider[@Name='Microsoft-Windows-Ntfs']) and (EventID=55 or EventID=98) and (Level=1 or Level=2 or Level=3) and TimeCreated[timediff(@SystemTime) <= 1209600000]]]"
+            $hits=@(Get-WinEvent -LogName System -FilterXPath $xpath -MaxEvents 65 -ErrorAction Stop)
+            $s['Limited']=($hits.Count -gt 64)
+            $s['Events']=@(foreach ($e in ($hits | Select-Object -First 64)) {
+                $m=[string]$e.Message
+                $hint=''
+                if ($m -match '\bvolume\s+([a-z]:)') { $hint='Volume '+$Matches[1] }
+                if ($m -match 'spot\s*fix') { $hint+=' Spot Fix' }
+                if ($m -match '\\Windows\\WinSxS\\Temp\\InFlight') { $hint+=' \Windows\WinSxS\Temp\InFlight' }
+                [ordered]@{Id=$e.Id;Utc=$e.TimeCreated.ToUniversalTime().ToString('o');Hint=$hint;Level=$e.Level}
+            })
+            $s.Collected=$true
+        } catch { if ($_.FullyQualifiedErrorId -match 'NoMatchingEventsFound') { $s.Collected=$true } }
+    }
+    return $s
+}
 
 function Ensure-LogDirectory {
     if (-not (Test-Path -LiteralPath $LogDirectory)) {
@@ -381,7 +441,7 @@ function Write-YamlLog {
         $lines.Add("  disk_scan_status: $(ConvertTo-YamlScalar $script:Summary.DiskScanStatus)") | Out-Null
         $lines.Add("  disk_maintenance_deferred: $(ConvertTo-YamlScalar $script:Summary.DiskMaintenanceDeferred)") | Out-Null
         $lines.Add("  deep_freeze_disk_state: $(ConvertTo-YamlScalar $script:Summary.DeepFreezeDiskState)") | Out-Null
-        $lines.Add("  disk_corruption_suspected: $(ConvertTo-YamlScalar $script:Summary.DiskCorruptionSuspected)") | Out-Null
+        $lines.Add("  disk_corruption_suspected: $(ConvertTo-YamlScalar (Get-ScanResult412))") | Out-Null
         $lines.Add("  dism_corruption_detected: $(ConvertTo-YamlScalar $script:Summary.DismCorruptionDetected)") | Out-Null
         $lines.Add("  sfc_integrity_violations: $(ConvertTo-YamlScalar $script:Summary.SfcIntegrityViolations)") | Out-Null
         $lines.Add("  sfc_repair_attempted: $(ConvertTo-YamlScalar $script:Summary.SfcRepairAttempted)") | Out-Null
@@ -656,7 +716,24 @@ function Invoke-Safely {
     )
 
     try {
-        & $ScriptBlock
+        $observe412=$Name -in @('DiskUsageInventory','RepairVolumeScan')
+        $pre412=$null
+        if ($observe412) {try {$pre412=Get-CCFilesystem410} catch {}}
+        $begin412=[datetime]::UtcNow.ToString('o')
+        $done412=$false
+        try {
+            & $ScriptBlock
+            $done412=$true
+        } finally {
+            $end412=[datetime]::UtcNow.ToString('o')
+            $after412=$null
+            if ($observe412) {try {$after412=Get-CCFilesystem410} catch {}}
+            $null=$script:Steps412.Add(@{Before=$pre412;After=$after412;Name=$Name;Start=$begin412;End=$end412;Returned=$done412})
+        }
+        if ($Name -eq 'RepairVolumeScan' -and $script:Summary.DiskScanStatus -eq 'Deferred') {
+            Write-Log 'RepairVolumeScan deferred. Filesystem assessment unknown.' 'WARN'
+            return $false
+        }
         Complete-Step -Name $Name
         return $true
     }
@@ -2742,6 +2819,53 @@ function Remove-ExpiredDeepFreezeLogs {
     return [pscustomobject]$result
 }
 
+function Get-Capacity4173 {
+    $d=Get-DiskSpaceInfo -Path 'C:'
+    if (!$d -or $null -eq $d.FreeSpace -or $d.TotalSize -le 0 -or $d.FreeSpace -lt 0 -or $d.FreeSpace -gt $d.TotalSize) { throw 'Capacity unavailable' }
+    [pscustomobject]@{FreeGB=[math]::Round($d.FreeSpace/1GB,3);Used=[math]::Round(100*(1-$d.FreeSpace/$d.TotalSize),2);Low=($d.FreeSpace -lt 25GB -or $d.FreeSpace -le 0.15*$d.TotalSize)}
+}
+function Invoke-Capacity4173 {
+    $r=$script:Capacity4173
+    $r.Status='Deferred'
+    try {
+        $r.Reason='Requires Sunday launcher, automatic maintenance and C:'
+        if (!$AutoRepairOnDetection -or $Force -or $env:SystemDrive -ne 'C:' -or !$env:EXAMPLE_MAINTENANCE_CORRELATION_ID -or (Get-Date).DayOfWeek -ne 'Sunday') {return}
+        $r.Reason='Capacity unavailable'
+        $before=Get-Capacity4173
+        $r.BeforeGB=$before.FreeGB
+        $r.Used=$before.Used
+        if (!$before.Low) {$r.Status='Not needed';$r.Reason='At least 25 GB free and under 85% used';return}
+        $r.Reason='Pending restart or restart status unavailable'
+        if ($false -ne (Get-PendingRebootState).AnyPendingReboot) {return}
+        $r.Reason='Volume needs review or status unavailable'
+        $v=Get-CCFilesystem410
+        if ($v.State -ne 'Clear' -or $false -ne $v.Dirty) {return}
+        $r.Reason='Protection status unconfirmed or frozen'
+        $r.Freeze=(Get-SystemRepairDeepFreezeState).State
+        if ($r.Freeze -notin @('Thawed','NotInstalled')) {return}
+        $r.Reason='Sunday maintenance window unavailable or closed'
+        $policy4173=Get-MaintenancePolicy -Path 'C:\Scripts\Maintenance.Policy.json' -ErrorAction Stop
+        $win=Test-MaintenanceWindow -ScriptName '08_System_Repair.ps1' -Policy $policy4173
+        if ($true -ne $win.Allowed -or (Get-Date).DayOfWeek -ne 'Sunday') {return}
+        $r.Status='Unverified'
+        $r.Reason='Cleanup result unavailable'
+        $result=Invoke-WindowsCleanup -TimeoutSec 300
+        if (!$result.Success -or $null -eq $result.ExitCode -or $result.ExitCode -ne 0) {
+            $r.Status='Check log'
+            $r.Reason='Disk Cleanup failed, timed out or returned no verified exit code'
+            Warn-Step -Name 'TempCleanup' -Reason $r.Reason
+            return
+        }
+        $r.Reason='Post-cleanup reading unavailable'
+        $after=Get-Capacity4173
+        $r.AfterGB=$after.FreeGB
+        $r.AfterUsed=$after.Used
+        if ($after.Low) {$r.Status='Still low';$r.Reason='Review the largest directories in Script 08'}
+        else {$r.Status='Within target';$r.Reason='Immediate follow-up reading met both targets'}
+    } catch {Write-Log ("Capacity check stopped. "+$r.Reason) 'WARNING'}
+    finally {Write-Log ('CAPACITY4173|'+($r | ConvertTo-Json -Compress)) 'INFO'}
+}
+
 function Invoke-TempCleanup {
     [int64]$totalSpaceFreed = 0
     $cleanupResults = New-Object System.Collections.Generic.List[object]
@@ -2763,29 +2887,8 @@ function Invoke-TempCleanup {
         Message     = if ($deepFreezeCleanup) { $deepFreezeCleanup.Message } else { 'Deep Freeze retention cleanup returned no result.' }
     }) | Out-Null
 
-    $windowsCleanup = Invoke-WindowsCleanup -TimeoutSec 300
-    if ($windowsCleanup.Success) {
-        Write-Log 'Windows Disk Cleanup completed successfully.' 'OK'
-        $cleanupResults.Add([PSCustomObject]@{
-            Path        = 'cleanmgr.exe'
-            Description = 'Windows Disk Cleanup'
-            ItemCount   = 0
-            SpaceFreed  = [int64]0
-            Status      = 'Success'
-            Message     = "Exit code $($windowsCleanup.ExitCode)"
-        }) | Out-Null
-    }
-    else {
-        Warn-Step -Name 'TempCleanup' -Reason "Windows Disk Cleanup failed: $($windowsCleanup.Error)"
-        $cleanupResults.Add([PSCustomObject]@{
-            Path        = 'cleanmgr.exe'
-            Description = 'Windows Disk Cleanup'
-            ItemCount   = 0
-            SpaceFreed  = [int64]0
-            Status      = 'Warning'
-            Message     = $windowsCleanup.Error
-        }) | Out-Null
-    }
+    Invoke-Capacity4173
+    $cleanupResults.Add([PSCustomObject]@{Path='cleanmgr.exe';Description='Windows Disk Cleanup';ItemCount=0;SpaceFreed=0;Status=$script:Capacity4173.Status;Message=$script:Capacity4173.Reason}) | Out-Null
 
     $cleanupTargets = New-Object System.Collections.Generic.List[object]
 
@@ -2949,84 +3052,69 @@ function Test-RepairVolumeScanIndicatesCorruption {
     return $false
 }
 
-function Invoke-SystemRepairDeepFreezeQuery {
-    [CmdletBinding()]
-    param([Parameter(Mandatory)][string]$Path)
-    $process = $null
+function Get-CCFreeze41 {
+    $script:FreezeNote='DFC unavailable'
+    $script:Dfc421=$null
+    $script:Exit421=$null
+    $found=$false
     try {
-        # Faronics documents this password-free query: 0=Thawed, 1=Frozen.
-        $process = Start-Process -FilePath $Path -ArgumentList @('get','/ISFROZEN') -PassThru -NoNewWindow -ErrorAction Stop
-        $null = $process.Handle
-        if (-not $process.WaitForExit(10000)) {
-            try { $process.Kill() } catch {}
-            return [pscustomobject]@{State='Unknown';ExitCode=$null;Reason='DFC state query timed out.'}
-        }
-        $process.WaitForExit()
-        $exitCode = $process.ExitCode
-        $state = if ($null -eq $exitCode) { 'Unknown' } elseif ($exitCode -eq 0) { 'Thawed' } elseif ($exitCode -eq 1) { 'Frozen' } else { 'Unknown' }
-        return [pscustomobject]@{State=$state;ExitCode=$exitCode;Reason='DFC get /ISFROZEN state query.'}
-    }
-    catch { return [pscustomobject]@{State='Unknown';ExitCode=$null;Reason="DFC query failed: $($_.Exception.Message)"} }
-    finally { if ($null -ne $process) { $process.Dispose() } }
-}
-
-function Get-SystemRepairDeepFreezeState {
-    [CmdletBinding()]
-    param()
-    $installed = $false
-    $reliable = $true
-    $reasons = New-Object 'System.Collections.Generic.List[string]'
-    try {
-        $services = @(Get-CimInstance -ClassName Win32_Service -Filter "Name='DFServ'" -ErrorAction Stop)
-        $drivers = @(Get-CimInstance -ClassName Win32_SystemDriver -Filter "Name='DeepFrz' OR Name='DfDiskLo'" -ErrorAction Stop)
-        if ($services.Count -gt 0 -or $drivers.Count -gt 0) { $installed = $true }
-    }
-    catch { $reliable = $false; $reasons.Add('Deep Freeze service/driver detection was unavailable.') | Out-Null }
-    foreach ($name in @('DFServ','DeepFrz','DfDiskLo')) {
-        try {
-            $key = Get-Item -LiteralPath "HKLM:\SYSTEM\CurrentControlSet\Services\$name" -ErrorAction Stop
-            if ($null -ne $key) { $installed = $true }
-        }
-        catch {
-            if ($_.CategoryInfo.Category -ne [Management.Automation.ErrorCategory]::ObjectNotFound) {
-                $reliable = $false
-                $reasons.Add("Deep Freeze registry detection failed for $name.") | Out-Null
-            }
-        }
-    }
-    $candidates = New-Object 'System.Collections.Generic.List[string]'
-    if ($env:WINDIR) {
-        $candidates.Add((Join-Path $env:WINDIR 'SysWOW64\DFC.exe')) | Out-Null
-        $candidates.Add((Join-Path $env:WINDIR 'System32\DFC.exe')) | Out-Null
-    }
-    foreach ($root in @($env:ProgramFiles,${env:ProgramFiles(x86)})) {
-        if (-not [string]::IsNullOrWhiteSpace($root)) {
-            foreach ($relative in @('Faronics\Deep Freeze\DFC.exe','Faronics\Deep Freeze\Install C-0\DFC.exe')) {
+        if (![Environment]::Is64BitProcess) {throw 'Use 64-bit Windows PowerShell'}
+        $dirs=@("$env:ProgramFiles\Faronics\Deep Freeze","$env:SystemDrive\Program Files (x86)\Faronics\Deep Freeze")
+        $files=@("$env:WINDIR\SysWOW64\DFC.exe","$env:WINDIR\System32\DFC.exe") + @($dirs | ForEach-Object {"$_\Install C-0\DFC.exe";"$_\DFC.exe"})
+        foreach ($file in $files) {
+            if (!(Test-Path -LiteralPath $file -PathType Leaf -ErrorAction Stop)) {continue}
+            $script:Dfc421=$file
+            $found=$true
+            try {
+                $p=Start-Process -FilePath $file -ArgumentList 'get /ISFROZEN' -PassThru -WindowStyle Hidden -ErrorAction Stop
                 try {
-                    if (Test-Path -LiteralPath (Join-Path $root 'Faronics\Deep Freeze\Install C-0\DFServ.exe') -PathType Leaf -ErrorAction Stop) { $installed = $true }
-                    $candidates.Add((Join-Path $root $relative)) | Out-Null
-                } catch { $reliable = $false }
+                    $null=$p.Handle
+                    if (!$p.WaitForExit(8000)) {throw 'DFC timed out'}
+                    $p.Refresh()
+                    $code=$p.ExitCode
+                    $script:Exit421=$code
+                    if ($null -eq $code) {throw 'No DFC exit code'}
+                    $script:FreezeNote="DFC exit $code"
+                    if ($code -eq 0) {return 'Thawed'}
+                    if ($code -eq 1) {return 'Frozen'}
+                } finally {$p.Dispose()}
+            } catch {$script:FreezeNote=$_.Exception.Message}
+            break
+        }
+        $full=$false
+        $reason='Protection components detected without a usable DFC status'
+        $pattern='DeepFrz|DfDisk|FarDisk|DFVol'
+        $drivers=@(Get-CimInstance -ClassName Win32_SystemDriver -OperationTimeoutSec 15 -ErrorAction Stop)
+        if (!$drivers.Count) {throw 'Driver inventory returned no records'}
+        foreach ($driver in $drivers) {
+            if ($driver.Name -match "^($pattern)" -or "$($driver.DisplayName) $($driver.PathName)" -match "Deep\s*Freez|$pattern") {
+                $full=$true
+                $reason="Protection driver $($driver.Name) detected without a usable DFC status"
             }
         }
-    }
-    $dfc = $null
-    foreach ($candidate in $candidates) {
-        try {
-            if (Test-Path -LiteralPath $candidate -PathType Leaf -ErrorAction Stop) { $dfc = $candidate; break }
-        } catch { $reliable = $false }
-    }
-    if ($dfc) {
-        $installed = $true
-        $query = Invoke-SystemRepairDeepFreezeQuery -Path $dfc
-        return [pscustomobject]@{Installed=$true;State=$query.State;DfcPath=$dfc;ExitCode=$query.ExitCode;Reason=$query.Reason}
-    }
-    $state = if (-not $installed -and $reliable) { 'NotInstalled' } else { 'Unknown' }
-    $reason = if ($installed) { 'Deep Freeze detected, but DFC.exe was not available in a supported local path.' } elseif (-not $reliable) { $reasons -join ' ' } else { 'No Deep Freeze service, driver, installation file or DFC was detected.' }
-    return [pscustomobject]@{Installed=$installed;State=$state;DfcPath=$null;ExitCode=$null;Reason=$reason}
+        foreach ($file in (Get-ChildItem -LiteralPath "$env:WINDIR\System32\drivers" -Filter '*.sys' -ErrorAction Stop)) {
+            if ($file.Name -match "^($pattern)") {$full=$true;$reason="Protection driver file $($file.Name) found"}
+        }
+        foreach ($entry in (Get-ChildItem -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Services' -ErrorAction Stop)) {
+            if ($entry.PSChildName -match "^($pattern)") {$full=$true;$reason="Protection driver registration $($entry.PSChildName) found"}
+        }
+        foreach ($dir in $dirs) {
+            if (Test-Path -LiteralPath "$dir\Install C-0\FrzState2k.exe" -PathType Leaf -ErrorAction Stop) {$full=$true;$reason='FrzState2k.exe present without a usable DFC status'}
+        }
+        if ($found) {return 'Unknown'}
+        if ($full) {$script:FreezeNote=$reason;return 'Unknown'}
+        $script:FreezeNote='No DFC or Deep Freeze protection markers detected'
+        return 'NotInstalled'
+    } catch {$script:FreezeNote=$_.Exception.Message;return 'Unknown'}
+}
+function Get-SystemRepairDeepFreezeState {
+    $state=Get-CCFreeze41
+
+    [pscustomobject]@{Installed=($state -ne 'NotInstalled');State=$state;DfcPath=$script:Dfc421;ExitCode=$script:Exit421;Reason=$script:FreezeNote}
 }
 
 function Invoke-PnrpKeyAccessRepair {
-    # Bounded repair for the failure confirmed on IB2-224-AV. No key deletion,
+    # Bounded repair for the failure confirmed on DEMO-682. No key deletion,
     # startup-type change, reboot, service dependency restart or ACL reset.
     $data = [ordered]@{
         Outcome='NotChecked'; ServiceName='PNRPsvc'; ExitCodeBefore=$null
@@ -3118,7 +3206,7 @@ function Invoke-PnrpKeyAccessRepair {
         $originalSddl = $acl.GetSecurityDescriptorSddlForm(
             [System.Security.AccessControl.AccessControlSections]::Access)
         # Keep ACL backups outside routine C:\Logs retention cleanup.
-        $backupDirectory = Join-Path $env:ProgramData 'Compton\SystemRepair\PermissionBackups'
+        $backupDirectory = Join-Path $env:ProgramData 'Example\SystemRepair\PermissionBackups'
         New-Item -ItemType Directory -Path $backupDirectory -Force -ErrorAction Stop | Out-Null
         $data.BackupPath = Join-Path $backupDirectory ("MachineKeys-PNRP-{0}.json" -f $script:RunId)
         [ordered]@{
@@ -3213,7 +3301,7 @@ function Test-SystemRepairDiskOperationAllowed {
     }
     if ($reason) {
         $script:Summary.DiskMaintenanceDeferred = $true
-        if ($Operation -eq 'Scan') { $script:Summary.DiskScanStatus = 'Deferred' }
+        if ($Operation -eq 'Scan') { $script:Summary.DiskScanStatus = 'Deferred'; $script:Policy412=$reason }
         Write-Log "DISK_MAINTENANCE_DEFERRED|Operation=$Operation|DeepFreezeState=$($state.State)|Reason=$reason" 'WARN'
         Warn-Step -Name "DiskGuard-$Operation" -Reason $reason
         Add-DetailedResult -Step "DiskGuard-$Operation" -Status 'Skipped' -Message $reason -Data @{
@@ -3282,6 +3370,7 @@ function Invoke-RepairVolumeSpotFix {
     Write-Log "Attempting a brief-offline spot fix on $($env:SystemDrive) with Repair-Volume -SpotFix." 'WARN'
 
     try {
+        $script:FsSpotAttempt410=$true
         Repair-Volume -DriveLetter $systemDrive -SpotFix -ErrorAction Stop | Out-Null
         $script:Summary.RepairVolumeSpotFixSucceeded = $true
         Add-RepairAttempt 'Repair-Volume -SpotFix'
@@ -3310,6 +3399,7 @@ function Invoke-RepairVolumeOfflineFix {
 }
 
 function Invoke-DismDetection {
+    $script:Dism412='Unknown'
     Write-Log "Running DISM CheckHealth..." 'INFO'
     $check = Invoke-DismCommand -Arguments @('/Online','/Cleanup-Image','/CheckHealth')
 
@@ -3317,6 +3407,10 @@ function Invoke-DismDetection {
     $scan = Invoke-DismCommand -Arguments @('/Online','/Cleanup-Image','/ScanHealth')
 
     $combined = (($check.StdOut, $scan.StdOut, $check.StdErr, $scan.StdErr) -join "`n")
+    if ($scan.ExitCode -eq 0 -and $check.ExitCode -eq 0) {
+        if ($scan.StdOut -match 'No component store corruption (was )?detected') { $script:Dism412='Clear' }
+        elseif ($scan.StdOut -match 'component store is repairable|component store cannot be repaired|component store corruption detected') { $script:Dism412='Detected' }
+    }
 
     if ($check.ExitCode -ne 0 -or $scan.ExitCode -ne 0) {
         $script:Summary.DismCorruptionDetected = $true
@@ -3342,6 +3436,7 @@ function Invoke-DismDetection {
 }
 
 function Invoke-DismRepair {
+    $script:Attempt412=$true
     Write-Log "Running DISM RestoreHealth..." 'WARN'
     $repair = Invoke-DismCommand -Arguments @('/Online','/Cleanup-Image','/RestoreHealth')
     if ($repair.ExitCode -ne 0) {
@@ -3719,7 +3814,7 @@ function Test-WindowsInPlaceRepairApproval {
         $lookupUri = '{0}?computerName={1}&fingerprint={2}' -f $endpoint.AbsoluteUri,
             [uri]::EscapeDataString($computer), [uri]::EscapeDataString($fingerprint)
         $response = Invoke-RestMethod -Method Get -Uri $lookupUri -Headers @{
-            'x-compton-remediation-key' = $apiKey
+            'x-Example-remediation-key' = $apiKey
         } -TimeoutSec $ApprovalLookupTimeoutSeconds -MaximumRedirection 0 -ErrorAction Stop
 
         $expiry = [DateTimeOffset]::MinValue
@@ -5845,7 +5940,7 @@ function Show-Summary {
     Write-Log "Warnings:   $($script:Summary.Warnings)" 'INFO'
     Write-Log "Pending Reboot Detected: $($script:Summary.PendingRebootDetected)" 'INFO'
     Write-Log "Reboot Required: $($script:Summary.RebootRequired)" 'INFO'
-    Write-Log "Disk Corruption Suspected: $($script:Summary.DiskCorruptionSuspected)" 'INFO'
+    Write-Log "Disk assessment: $($script:Summary.DiskScanStatus)" 'INFO'
     Write-Log "DISM Corruption Detected: $($script:Summary.DismCorruptionDetected)" 'INFO'
     Write-Log "SFC Integrity Violations: $($script:Summary.SfcIntegrityViolations)" 'INFO'
     Write-Log "SFC Repair Attempted: $($script:Summary.SfcRepairAttempted)" 'INFO'
@@ -6565,7 +6660,7 @@ function New-SystemRepairTelemetryEvent {
                     DeepFreezeDiskState         = [string]$script:Summary.DeepFreezeDiskState
                     AllowDiskRepair             = [bool]$AllowDiskRepair
                     ThawedMaintenanceWindowConfirmed = [bool]$ConfirmThawedMaintenanceWindow
-                    DiskCorruptionSuspected     = [bool]$script:Summary.DiskCorruptionSuspected
+                    DiskCorruptionSuspected     = (Get-ScanResult412)
                     WmiHealthy                  = $wmiHealthy
                     StorageHealthy              = $storageHealthy
                     ExplorerInstabilityDetected = [bool]$script:Summary.ExplorerInstabilityDetected
@@ -6581,7 +6676,7 @@ function New-SystemRepairTelemetryEvent {
                 PendingRebootReasonsAfter = $reasonsAfter
                 RebootRequired        = $effectiveRebootRequired
                 RebootInitiated       = [bool]$script:RebootInitiated
-                DiskCorruptionSuspected = [bool]$script:Summary.DiskCorruptionSuspected
+                DiskCorruptionSuspected = (Get-ScanResult412)
                 RepairVolumeSpotFixSucceeded = [bool]$script:Summary.RepairVolumeSpotFixSucceeded
                 DismCorruptionDetected = [bool]$script:Summary.DismCorruptionDetected
                 SfcIntegrityViolations = [bool]$script:Summary.SfcIntegrityViolations
@@ -6668,6 +6763,15 @@ function Write-SystemRepairTelemetry {
         catch { }
         $compact = $event | ConvertTo-Json -Depth 12 -Compress
         $pretty = $event | ConvertTo-Json -Depth 12
+        try {
+            $fs=Get-CCFilesystem410
+            if (Get-Variable FsSpotAttempt410 -Scope Script -ValueOnly -ErrorAction SilentlyContinue) {
+                $fs.Repair=if ($script:Summary.RepairVolumeSpotFixSucceeded) {'Spot Fix returned success, verify after restart'} else {'Spot Fix failed or incomplete'}
+            }
+            $fs['Trace412']=@{Steps=$script:Steps412.ToArray();Scan=$script:Summary.DiskScanStatus;Reason=$script:Policy412;Initial=$script:Initial412;Attempt=$script:Attempt412;Post=$script:Post412;Capacity4173=$script:Capacity4173}
+            $side=[ordered]@{'@timestamp'=$fs.Utc;ComputerName=$env:COMPUTERNAME;EventType='endpoint.filesystem';ScriptName=$script:ScriptName;ScriptVersion=$script:ScriptVersion;StartTime=$script:RunStart.ToUniversalTime().ToString('o');EndTime=$fs.Utc;Filesystem410=($fs|ConvertTo-Json -Depth 7 -Compress)}
+            Write-MaintenanceTelemetryLine -Path $script:TelemetryNdjsonPath -JsonLine ($side|ConvertTo-Json -Compress)
+        } catch { Write-Warning 'Additional filesystem telemetry unavailable' }
         Write-MaintenanceTelemetryLine -Path $script:TelemetryNdjsonPath -JsonLine $compact
         [System.IO.File]::WriteAllText($script:LatestTelemetryPath, $pretty + [Environment]::NewLine, (New-Object System.Text.UTF8Encoding($false)))
         $script:TelemetryWritten = $true
@@ -6715,7 +6819,7 @@ catch {
     Write-Warning "Unable to initialize staged Script 08 logging: $($_.Exception.Message)"
     # Last-resort fallback also stays under ProgramData so Script 08 cleanup
     # cannot remove its own active log.
-    $fallbackRoot = 'C:\ProgramData\Compton\Maintenance-Logs\Fallback'
+    $fallbackRoot = 'C:\ProgramData\Example\Maintenance-Logs\Fallback'
     if (-not (Test-Path -LiteralPath $fallbackRoot)) {
         New-Item -Path $fallbackRoot -ItemType Directory -Force | Out-Null
     }
@@ -6796,7 +6900,7 @@ try {
     } -WarnOnly | Out-Null
 
     Invoke-Safely -Name 'RepairVolumeScan' -ScriptBlock { Invoke-RepairVolumeScan } -WarnOnly | Out-Null
-    Invoke-Safely -Name 'DISMDetection' -ScriptBlock { Invoke-DismDetection } -WarnOnly | Out-Null
+    Invoke-Safely -Name 'DISMDetection' -ScriptBlock { Invoke-DismDetection; $script:Initial412=$script:Dism412 } -WarnOnly | Out-Null
     Invoke-Safely -Name 'SFCDetection' -ScriptBlock { Invoke-SfcDetection } -WarnOnly | Out-Null
     Invoke-Safely -Name 'WmiRepositoryCheck' -ScriptBlock { Invoke-WmiCheck } -WarnOnly | Out-Null
     Invoke-Safely -Name 'DnsFlush' -ScriptBlock { Invoke-DnsFlushOnly } -WarnOnly | Out-Null
@@ -6817,6 +6921,7 @@ try {
             Write-Log 'COMPONENT_STORE_POST_REPAIR_VERIFY|Status=Starting|Checks=DISMScanHealth,SFCVerifyOnly' 'INFO'
             Invoke-Safely -Name 'ComponentStorePostRepairVerification' -ScriptBlock {
                 Invoke-DismDetection
+                $script:Post412=$script:Dism412
                 Invoke-SfcDetection
             } -WarnOnly | Out-Null
 

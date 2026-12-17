@@ -1,9 +1,13 @@
 ﻿# TechConsoleForcePatch: 1.0.0
 # =====================================================================
 # ScriptName: 06_Weekend_Windows_Updates.ps1
-# ScriptVersion: 2.1.15
-# LastUpdated: 2026-10-27
-# Changes: v2.1.14 waits for MSI availability, retries confirmed installer-busy
+# ScriptVersion: 2.3.7
+# Deep Freeze: check live status, and protection drivers.
+# LastUpdated: 2026-12-15
+# Changes: verified module repair and structured failure diagnostics.
+# Previous: v2.3.1 targets offered KB5121794 and logs wave decisions and outcomes.
+# Previous: v2.2.0 gates 26H2 offers by hostname and Sunday rollout wave.
+# Previous: v2.1.14 waits for MSI availability, retries confirmed installer-busy
 #          failures, uses direct Microsoft Update snapshots, and retains diagnostics.
 # Previous: v2.1.13 clarifies direct automatic restart ownership after installation.
 #          Script 15 no longer suppresses this restart.
@@ -49,7 +53,7 @@ $ErrorActionPreference = 'Stop'
 if ($AllowReboot -and $NoReboot) { throw '-AllowReboot and -NoReboot cannot be combined.' }
 
 $script:ScriptName       = '06_Weekend_Windows_Updates.ps1'
-$script:ScriptVersion    = '2.1.15'
+$script:ScriptVersion    = '2.3.7'
 $script:RunId            = [guid]::NewGuid().Guid
 $script:RunStart         = Get-Date
 $script:ComputerName     = $env:COMPUTERNAME
@@ -79,6 +83,12 @@ $script:BuildBefore      = $null
 $script:BuildAfter       = $null
 $script:LastUpdateBefore = $null
 $script:LastUpdateAfter  = $null
+$script:Wave26 = [ordered]@{
+    Cap=100; Bucket=$null; ScheduledPercent=$null; SourceBuildEligible=$null
+    InWave=$null; InWindow=$null; Allowed=$false; Decision='NotEvaluated'
+    OfferedBefore=$null; TargetRequested=$false; Outcome='NotAttempted'
+    ObservedLocal=$null
+}
 $script:UpdatesBefore    = @()
 $script:UpdatesAfter     = @()
 $script:ResetResult      = [ordered]@{
@@ -108,6 +118,53 @@ if ($currentFrameworkVersion -lt $requiredFrameworkVersion) {
 
 # Normalizes either a PowerShell array or a generic .NET collection into a
 # plain PowerShell Object[] for Windows PowerShell 5.1 compatibility.
+# Phase 4.10. Observation only. Never schedule a repair from this function.
+function Get-CCFilesystem410 {
+    param([switch]$History)
+    $s=[ordered]@{Utc=[datetime]::UtcNow.ToString('o'); State='Unknown'; Reason='C: unavailable'; Dirty=$null; Boot='Unknown'; Repair='No attempt recorded'}
+    try {
+        $vol=Get-CimInstance -ClassName Win32_Volume -Filter "DriveLetter='C:'" -OperationTimeoutSec 10 -ErrorAction Stop
+        if ($null -ne $vol.DirtyBitSet) { $s.Dirty=[bool]$vol.DirtyBitSet }
+    } catch {}
+    $health='Unknown'; $op='Unknown'
+    try {
+        $v=Get-Volume -DriveLetter C -ErrorAction Stop
+        $health=[string]$v.HealthStatus
+        $op=($v.OperationalStatus -join ', ')
+    } catch {}
+    try {
+        $boot=(Get-ItemProperty -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager' -Name BootExecute -ErrorAction Stop).BootExecute
+        if ($boot) {
+            $s.Boot='No explicit C: check seen'
+            if (@($boot | Where-Object {$_ -match '\bautochk\b.*\bC:' -and $_ -notmatch '/k:'}).Count) { $s.Boot='Explicit C: autochk entry' }
+        }
+    } catch {}
+    $s.Reason="C: $health / $op"
+    if ($op -match 'Spot\s*Fix|Full\s*Repair|Repair\s*Needed' -or $health -eq 'Unhealthy') { $s.State='Attention' }
+    elseif ($s.Dirty -eq $true -or $health -eq 'Warning' -or $op -match 'Scan\s*Needed' -or $s.Boot -like 'Explicit*') { $s.State='Review' }
+    elseif ($s.Dirty -eq $false -and $health -eq 'Healthy' -and $op -eq 'OK') { $s.State='Clear' }
+    if ($s.Dirty -eq $true) { $s.Reason+=' / dirty' }
+    elseif ($null -eq $s.Dirty) { $s.Reason+=' / dirty bit unavailable' }
+    if ($History) {
+        $s['Collected']=$false
+        try {
+            $xpath="*[System[(Provider[@Name='Ntfs'] or Provider[@Name='Microsoft-Windows-Ntfs']) and (EventID=55 or EventID=98) and (Level=1 or Level=2 or Level=3) and TimeCreated[timediff(@SystemTime) <= 1209600000]]]"
+            $hits=@(Get-WinEvent -LogName System -FilterXPath $xpath -MaxEvents 65 -ErrorAction Stop)
+            $s['Limited']=($hits.Count -gt 64)
+            $s['Events']=@(foreach ($e in ($hits | Select-Object -First 64)) {
+                $m=[string]$e.Message
+                $hint=''
+                if ($m -match '\bvolume\s+([a-z]:)') { $hint='Volume '+$Matches[1] }
+                if ($m -match 'spot\s*fix') { $hint+=' Spot Fix' }
+                if ($m -match '\\Windows\\WinSxS\\Temp\\InFlight') { $hint+=' \Windows\WinSxS\Temp\InFlight' }
+                [ordered]@{Id=$e.Id;Utc=$e.TimeCreated.ToUniversalTime().ToString('o');Hint=$hint;Level=$e.Level}
+            })
+            $s.Collected=$true
+        } catch { if ($_.FullyQualifiedErrorId -match 'NoMatchingEventsFound') { $s.Collected=$true } }
+    }
+    return $s
+}
+
 function ConvertTo-NormalArray {
     [CmdletBinding()]
     param(
@@ -323,101 +380,71 @@ function Get-PendingRebootState {
     }
 }
 
+
+$script:WUStage='Startup'
+$script:WURepair='NotNeeded'
+$script:WUError=$null
+$script:WUModulePath=$null
+$script:WUInitialError=$null
+function Get-LabWUFailure($Record) {
+    $msg=$Record.Exception.Message
+    $class=switch -Regex ($msg) {
+        'DFC=1\)' {'Frozen';break}
+        'DFC is unavailable' {'DfcMissing';break}
+        'Deep Freeze|DFC=' {'FreezeCheckUnknown';break}
+        'NuGet' {'NuGet';break}
+        'expected range' {'RangeException';break}
+        default {$script:WUStage}
+    }
+    $inner=if($Record.Exception.InnerException){$Record.Exception.InnerException.Message}
+    [ordered]@{Stage=$script:WUStage;Kind=$class;Command=[string]$Record.InvocationInfo.MyCommand
+      Line=$Record.InvocationInfo.ScriptLineNumber;ExceptionType=$Record.Exception.GetType().FullName
+      HResult=('0x{0:X8}' -f $Record.Exception.HResult);InnerMessage=$inner
+      ErrorId=$Record.FullyQualifiedErrorId;Stack=[string]$Record.ScriptStackTrace}
+}
+function Import-LabVerifiedWU {
+    $m=Get-Module -ListAvailable -Name PSWindowsUpdate | Where-Object { $_.ModuleBase -like "$env:ProgramFiles\WindowsPowerShell\Modules\PSWindowsUpdate\*" } | Sort-Object Version -Descending | Select-Object -First 1
+    if(!$m){throw 'Machine-wide PSWindowsUpdate manifest unavailable'}
+    $manifest=Join-Path $m.ModuleBase 'PSWindowsUpdate.psd1'
+    $dll=Join-Path $m.ModuleBase 'PSWindowsUpdate.dll'
+    if(!(Test-Path -LiteralPath $dll -PathType Leaf)){throw 'PSWindowsUpdate.dll unavailable'}
+    $null=Test-ModuleManifest -Path $manifest -ErrorAction Stop
+    Import-Module -Name $manifest -Global -Force -ErrorAction Stop
+    foreach($name in 'Get-WindowsUpdate','Install-WindowsUpdate'){
+        $cmd=Get-Command $name -Module PSWindowsUpdate -ErrorAction Stop | Select-Object -First 1
+        if(!$cmd){throw "Missing PSWindowsUpdate command $name"}
+    }
+    $script:WUModulePath=$manifest
+    $script:ModuleVersion=$m.Version.ToString()
+}
 function Ensure-PSWindowsUpdate {
-    
-# Ensure the NuGet PackageManagement provider exists before PowerShellGet
-# attempts to install PSWindowsUpdate. This prevents unattended runs from
-# stopping at the interactive NuGet bootstrap prompt.
-function Ensure-NuGetProvider {
-    [CmdletBinding()]
-    param()
-
+    $script:WUStage='ModuleValidation'
+    try { Import-LabVerifiedWU; return } catch { $script:WUInitialError=$_.Exception.Message;Write-Log $script:WUInitialError 'WARN' }
+    $script:WURepair='CheckingDefender'
+    $log='Microsoft-Windows-Windows Defender/Operational'
+    $null=Get-WinEvent -ListLog $log -ErrorAction Stop
     try {
-        $nuget = Get-PackageProvider -Name NuGet -ListAvailable -ErrorAction SilentlyContinue |
-            Sort-Object Version -Descending |
-            Select-Object -First 1
-
-        if ($nuget) {
-            Write-Log ("NuGet PackageManagement provider is already available. Version: {0}" -f $nuget.Version) 'OK'
-            return $true
-        }
-
-        Write-Log 'NuGet PackageManagement provider is not installed. Installing silently...' 'INFO'
-
-        [Net.ServicePointManager]::SecurityProtocol = `
-            [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
-
-        $gallery = Get-PSRepository -Name PSGallery -ErrorAction SilentlyContinue
-        if ($gallery -and $gallery.InstallationPolicy -ne 'Trusted') {
-            Set-PSRepository -Name PSGallery -InstallationPolicy Trusted -ErrorAction Stop
-            Write-Log 'PSGallery installation policy set to Trusted for unattended maintenance.' 'INFO'
-        }
-
-        Install-PackageProvider `
-            -Name NuGet `
-            -MinimumVersion '2.8.5.201' `
-            -Force `
-            -ForceBootstrap `
-            -Scope AllUsers `
-            -Confirm:$false `
-            -ErrorAction Stop | Out-Null
-
-        Import-PackageProvider -Name NuGet -Force -ErrorAction SilentlyContinue | Out-Null
-
-        $nuget = Get-PackageProvider -Name NuGet -ListAvailable -ErrorAction SilentlyContinue |
-            Sort-Object Version -Descending |
-            Select-Object -First 1
-
-        if (-not $nuget) {
-            throw 'NuGet provider installation completed but the provider could not be detected afterward.'
-        }
-
-        Write-Log ("NuGet PackageManagement provider installed successfully. Version: {0}" -f $nuget.Version) 'OK'
-        return $true
+        $hits=@(Get-WinEvent -FilterHashtable @{LogName=$log;Id=1116,1117,1121,1123;StartTime=(Get-Date).AddDays(-7)} -ErrorAction Stop | Where-Object { $_.Message -match 'PSWindowsUpdate' -or $_.ToXml() -match 'PSWindowsUpdate' })
+    } catch { if($_.FullyQualifiedErrorId -notlike 'NoMatchingEventsFound*'){throw};$hits=@() }
+    if($hits.Count){$script:WURepair='SecurityReview';throw 'Recent Defender event references PSWindowsUpdate. Review before repair.'}
+    $script:WUStage='ModuleRepair'
+    $script:WURepair='ValidatingSource'
+    $repo=Get-PSRepository -Name PSGallery -ErrorAction Stop
+    if($repo.SourceLocation.TrimEnd('/') -ne 'https://www.powershellgallery.com/api/v2'){throw 'Unexpected PSGallery source'}
+    $last=Get-Module -Name PSWindowsUpdate -ListAvailable | Sort-Object Version -Descending | Select-Object -First 1
+    if($last -and $last.Version -gt [version]'2.2.1.5'){throw 'Newer PSWindowsUpdate detected. Automatic downgrade refused.'}
+    [Net.ServicePointManager]::SecurityProtocol=[Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+    $script:WURepair='NuGetValidation'
+    if(!(Get-PackageProvider -Name NuGet -ListAvailable -ErrorAction SilentlyContinue | Where-Object { [version]$_.Version -ge [version]'2.8.5.201' })){
+        Install-PackageProvider -Name NuGet -MinimumVersion 2.8.5.201 -Scope AllUsers -ForceBootstrap -Force -Confirm:$false -ErrorAction Stop | Out-Null
     }
-    catch {
-        Write-Log ("Unable to install or verify the NuGet PackageManagement provider: {0}" -f $_.Exception.Message) 'ERROR'
-        return $false
-    }
+    Import-PackageProvider -Name NuGet -MinimumVersion 2.8.5.201 -Force -ErrorAction Stop | Out-Null
+    $script:WURepair='Installing'
+    Install-Module -Repository PSGallery -Name PSWindowsUpdate -RequiredVersion 2.2.1.5 -Scope AllUsers -Force -Confirm:$false -ErrorAction Stop
+    $script:WURepair='Revalidating'
+    Import-LabVerifiedWU
+    $script:WURepair='Verified'
 }
-
-Write-Log 'Ensuring the PSWindowsUpdate module is available...' 'INFO'
-
-if (-not (Ensure-NuGetProvider)) {
-    throw 'PSWindowsUpdate prerequisites could not be prepared because the NuGet provider is unavailable.'
-}
-
-
-    try { [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 } catch {}
-
-    if (-not (Get-PackageProvider -Name NuGet -ErrorAction SilentlyContinue)) {
-        Write-Log 'Installing the NuGet package provider...' 'INFO'
-        Install-PackageProvider -Name NuGet -Force -Scope AllUsers | Out-Null
-    }
-
-    try {
-        $repo = Get-PSRepository -Name PSGallery -ErrorAction Stop
-        if ($repo.InstallationPolicy -ne 'Trusted') {
-            Write-Log 'Setting PSGallery to Trusted...' 'INFO'
-            Set-PSRepository -Name PSGallery -InstallationPolicy Trusted
-        }
-    }
-    catch {
-        Write-Log "Could not validate PSGallery settings: $($_.Exception.Message)" 'WARN'
-    }
-
-    if (-not (Get-Module -ListAvailable -Name PSWindowsUpdate)) {
-        Write-Log 'Installing PSWindowsUpdate...' 'INFO'
-        Install-Module -Name PSWindowsUpdate -Force -AllowClobber -Scope AllUsers
-    }
-
-    Import-Module PSWindowsUpdate -Force
-    $module = Get-Module -Name PSWindowsUpdate | Sort-Object Version -Descending | Select-Object -First 1
-    if ($module) { $script:ModuleVersion = $module.Version.ToString() }
-
-    Write-Log "PSWindowsUpdate imported successfully. Version: $($script:ModuleVersion)" 'OK'
-}
-
 function Convert-WUItem {
     param(
         [Parameter(Mandatory)][object]$Item,
@@ -559,6 +586,8 @@ function Convert-WUItem {
     }
 
     return [pscustomobject]@{
+        Severity = $(try { [string]$Item.MsrcSeverity } catch { $null })
+        UpdateId = $(try { [string]$Item.Identity.UpdateID } catch { $null })
         Phase = $Phase
         Title = $title
         KB = $kb
@@ -570,6 +599,8 @@ function Convert-WUItem {
     }
 }
 
+$script:P4BeforeOK=$false
+$script:P4AfterOK=$false
 function Get-AvailableUpdateSnapshot {
     param([Parameter(Mandatory)][string]$Phase)
 
@@ -583,12 +614,46 @@ function Get-AvailableUpdateSnapshot {
         $searcher = $session.CreateUpdateSearcher()
         $searcher.ServerSelection = 3
         $searcher.ServiceID = '7971f918-a847-4430-9279-4a52d1efe18d'
-        $search = $searcher.Search('IsInstalled=0 and IsHidden=0')
+        $delays=@(30,60)
+        for($attempt414=0;;$attempt414++){
+            try {
+                $search = $searcher.Search('IsInstalled=0 and IsHidden=0')
+                break
+            } catch {
+                $cause=$_.Exception.GetBaseException()
+                $hr=$cause.HResult.ToString('X8')
+                if ($env:EXAMPLE_SCAN414 -notmatch '^[0-9a-f]{32}$' -or $attempt414 -ge 2 -or
+                    ($cause -isnot [TimeoutException] -and $hr -notin '80072EE2','80072EE7','80072EFD','80072EFE','8024402C','8024401C')) {throw}
+                $pause=$delays[$attempt414]
+                $future=(Get-Date).AddSeconds($pause)
+                if ($future.DayOfWeek -ne 'Sunday' -or $future.TimeOfDay -ge [timespan]'20:45:00'){throw}
+                Write-Log "SCAN_RETRY414 $Phase $hr waiting $pause seconds" 'WARN'
+                Start-Sleep -Seconds $pause
+                $now414=Get-Date
+                if ($now414.DayOfWeek -ne 'Sunday' -or $now414.TimeOfDay -ge [timespan]'20:45:00'){throw}
+                $policy414=Get-MaintenancePolicy -Path 'C:\Scripts\Maintenance.Policy.json' -ErrorAction Stop
+                if (!(Test-MaintenanceWindow -ScriptName '06_Weekend_Windows_Updates.ps1' -Policy $policy414).Allowed){throw}
+                try {
+                    $path414=Join-Path ([Environment]::GetFolderPath('ProgramFiles')) ('ExampleMaintenanceQueue\'+$now414.ToString('yyyy-MM-dd')+'\'+$env:EXAMPLE_SCAN414+'.retry')
+                    [IO.File]::AppendAllText($path414,($Phase+' '+$hr+' '+[datetime]::UtcNow.ToString('o')+[Environment]::NewLine))
+                }catch{Write-Log 'Retry reporting unavailable' 'WARN'}
+            }
+        }
         if ([int]$search.ResultCode -ne 2) { throw "Microsoft Update scan result: $($search.ResultCode)" }
         $results = @(for ($i = 0; $i -lt $search.Updates.Count; $i++) { $search.Updates.Item($i) })
         foreach ($item in $results) {
             $converted = Convert-WUItem -Item $item -Phase $Phase
-            if ($converted) { $items += $converted }
+            if ($converted) {
+                try {
+                    $kind=switch ([int]$item.Type) {1 {'Software'} 2 {'Driver'} default {'Unknown'}}
+                    $converted | Add-Member -Force -NotePropertyName P4Kind -NotePropertyValue $kind
+                    if ($kind -eq 'Driver') {
+                        $converted | Add-Member -Force -NotePropertyName P4DriverModel -NotePropertyValue ([string]$item.DriverModel)
+                        $converted | Add-Member -Force -NotePropertyName P4DriverDate -NotePropertyValue (([datetime]$item.DriverVerDate).ToString('yyyy-MM-dd'))
+                    }
+                } catch {}
+                $items += $converted
+            }
         }
 
         Write-Log "Available updates found during $Phase scan: $($items.Count)" 'INFO'
@@ -673,16 +738,108 @@ function Reset-WUComponentsSafe {
     Write-Log 'Windows Update component reset completed.' 'OK'
 }
 
+# Set this to 0 on the deployment copy to pause new 26H2 installations.
+# A value between 1 and 100 caps cumulative eligibility at that percentage.
+$script:Rollout26H2Cap = 100
+
+function Get-26H2RolloutDecision {
+    param([string]$ComputerName, [datetime]$Now, $Build)
+    $start = [datetime]::new(2026,12,6)
+    $thresholds = @(1,5,15,30,45,60,80,100)
+    $days = ($Now.Date - $start).Days
+    $threshold = 0
+    if ($days -ge 0) {
+        $week = [int][math]::Min(7,[math]::Floor($days / 7))
+        $threshold = [math]::Min($script:Rollout26H2Cap,$thresholds[$week])
+    }
+    $bucket = 101
+    if (-not [string]::IsNullOrWhiteSpace($ComputerName)) {
+        $sha = [Security.Cryptography.SHA256]::Create()
+        try {
+            $bytes = [Text.Encoding]::UTF8.GetBytes($ComputerName.Trim().ToUpperInvariant())
+            $hash = $sha.ComputeHash($bytes)
+            $bucket = 1 + ((256 * [int]$hash[0] + [int]$hash[1]) % 100)
+        } finally { $sha.Dispose() }
+    }
+    $window = $Now.DayOfWeek -eq 'Sunday' -and $Now.TimeOfDay -ge [timespan]'01:00:00' -and $Now.TimeOfDay -lt [timespan]'20:45:00'
+    $source = $Build.Caption -match 'Windows 11' -and $Build.BuildNumber -in @('26100','26200')
+    $reason=if ($Build.BuildNumber -eq '26300') {'Already26H2'}
+        elseif (!$source) {'OtherSourceBuild'}
+        elseif ($bucket -gt $threshold) {'DeferredByWave'}
+        elseif (!$window) {'OutsideSundayWindow'}
+        else {'Selected'}
+    [pscustomobject]@{ Bucket=$bucket; Percent=$threshold; Allow=($reason -eq 'Selected')
+        Source=$source; Window=$window; Reason=$reason }
+}
+
+function Test-Lab26Offer {
+    param($Row)
+    if (!$Row) { return $false }
+    return ([string]$Row.KB -match '(?i)\b(?:KB)?5121794\b' -or
+        [string]$Row.Title -match '(?i)\bKB5121794\b|^Windows 11,? (?:version )?26H2\b|feature update.*26H2|enablement package.*26H2|26H2.*enablement package')
+}
+
+function Set-Lab26Decision {
+    $now=Get-Date
+    $d=Get-26H2RolloutDecision -ComputerName $script:ComputerName -Now $now -Build $script:BuildBefore
+    $w=$script:Wave26
+    $w.ObservedLocal=$now.ToString('o')
+    $w.Cap=$script:Rollout26H2Cap
+    $w.Bucket=$d.Bucket
+    $w.ScheduledPercent=$d.Percent
+    $w.SourceBuildEligible=$d.Source
+    $w.InWave=($d.Source -and $d.Bucket -le $d.Percent)
+    $w.InWindow=$d.Window
+    $w.Decision=$d.Reason
+    return $d
+}
+
+function Assert-Lab26Thawed {
+    try { Assert-UpdateRebootThawed }
+    catch {
+        $script:Wave26.Decision='ThawCheckFailed'
+        $script:Wave26.Allowed=$false
+        throw
+    }
+}
+
 function Invoke-WindowsUpdateInstallPass {
     param([string[]]$OnlyKB = @())
     Write-Log 'Starting Windows Update installation job...' 'INFO'
 
-    $job = Start-Job -ArgumentList (,$OnlyKB) -ScriptBlock {
-        param([string[]]$OnlyKB)
+    $decision=Set-Lab26Decision
+    if ($decision.Allow) { Assert-Lab26Thawed }
+    $script:Wave26.Allowed=$decision.Allow
+    $target=($decision.Allow -and !$OnlyKB.Count -and $script:Wave26.OfferedBefore)
+    if ($target) {
+        $script:Wave26.TargetRequested=$true
+        Write-Log '26H2: requesting applicable 26H2 enablement update through Microsoft Update.' 'INFO'
+    }
+    Write-Log "26H2 rollout: bucket=$($decision.Bucket); eligible percent=$($decision.Percent); allow feature offer=$($decision.Allow)." 'INFO'
+    $byKB=(@($script:UpdatesBefore | Where-Object { $_.KB -match '\b(?:KB)?5121794\b' }).Count -gt 0)
+    $job = Start-Job -ArgumentList $OnlyKB,$decision.Allow,$target,$byKB,$script:WUModulePath -ScriptBlock {
+        param([string[]]$OnlyKB, [bool]$Allow26H2, [bool]$TargetKB, [bool]$UseKB,[string]$VerifiedPath)
         $ErrorActionPreference = 'Stop'
-        Import-Module PSWindowsUpdate -Force
+        Import-Module -Name $VerifiedPath -Force -ErrorAction Stop
         $arguments = @{MicrosoftUpdate=$true;AcceptAll=$true;IgnoreReboot=$true;Verbose=$true}
         if ($OnlyKB.Count -gt 0) { $arguments.KBArticleID = $OnlyKB }
+        if ($Allow26H2 -and $TargetKB) {
+            try {
+                $match26='(?i)\bKB5121794\b|^Windows 11,? (?:version )?26H2\b|feature update.*26H2|enablement package.*26H2|26H2.*enablement package'
+                $targetArgs=@{MicrosoftUpdate=$true;AcceptAll=$true;IgnoreReboot=$true;Verbose=$true}
+                if ($UseKB) { $targetArgs.KBArticleID='KB5121794' }
+                else { $targetArgs.Title=$match26 }
+                Install-WindowsUpdate @targetArgs -ErrorAction Stop *>&1
+                if ($UseKB) { $arguments.NotKBArticleID='KB5121794' }
+                else { $arguments.NotTitle=$match26 }
+            } catch {
+                Write-Warning "Targeted 26H2 request failed: $($_.Exception.Message). Continuing normal scan." 3>&1
+            }
+        }
+        if (-not $Allow26H2) {
+            $arguments.NotKBArticleID = 'KB5121794'
+            $arguments.NotTitle = '(?i)(?:^Windows 11,? (?:version )?26H2(?:\s|$|[,(])|feature update.*26H2|enablement package.*26H2|26H2.*enablement package|KB5121794)'
+        }
         Install-WindowsUpdate @arguments *>&1
     }
 
@@ -1087,8 +1244,19 @@ function Write-Telemetry {
         $end = Get-Date
         $summary = Get-UpdateSummary
 
+        try {
+            $w=$script:Wave26
+            $w.Outcome=if (@($summary.FailedUpdates | Where-Object { Test-Lab26Offer $_ }).Count) {'InstallFailed'}
+                elseif (@($summary.InstalledUpdates | Where-Object { Test-Lab26Offer $_ }).Count) {'InstallReportedVerifyAfterRestart'}
+                elseif (!$w.Allowed) { $w.Decision }
+                elseif ($w.OfferedBefore -eq $false) {'NotOfferedAtPreScan'}
+                else {'OfferedNoConfirmedInstall'}
+        } catch { $script:Wave26.Outcome='Unknown' }
         $event = [ordered]@{
+            UpdateDiagnostics=[ordered]@{Stage=$script:WUStage;Repair=$script:WURepair;InitialError=$script:WUInitialError;Failure=$script:WUError}
+            Rollout26H2 = $script:Wave26
             EventType = 'maintenance.execution'
+            Filesystem410 = (Get-Variable -Name Fs410 -Scope Script -ValueOnly -ErrorAction SilentlyContinue | ConvertTo-Json -Compress)
             ComputerName = $script:ComputerName
             Domain = $script:Domain
             ScriptName = $script:ScriptName
@@ -1141,6 +1309,9 @@ function Write-Telemetry {
             InstallerWaitSeconds = $InstallerWaitSeconds
             InstallerBusyRetryCount = $InstallerBusyRetryCount
             UpdateResults = (ConvertTo-NormalArray -InputObject $script:UpdateEntries)
+            P4Schema = 4
+            P4BeforeComplete = $script:P4BeforeOK
+            P4AfterComplete = $script:P4AfterOK
             AvailableUpdatesBefore = (ConvertTo-NormalArray -InputObject $script:UpdatesBefore)
             RemainingUpdatesAfter = (ConvertTo-NormalArray -InputObject $script:UpdatesAfter)
         }
@@ -1198,20 +1369,65 @@ function Test-UpdateRebootAllowed {
         $finish.TimeOfDay -lt [timespan]'20:45:00')
 }
 
-function Assert-UpdateRebootThawed {
-    $services = @(Get-CimInstance Win32_Service -ErrorAction Stop | Where-Object { $_.Name -in @('DFServ','DeepFrz') })
-    $drivers = @(Get-CimInstance Win32_SystemDriver -ErrorAction Stop | Where-Object { $_.Name -match '^(DfDiskLo|DeepFrz)' })
-    if ($services.Count -eq 0 -and $drivers.Count -eq 0) { return }
-    $paths = @("$env:WINDIR\System32\DFC.exe", "$env:WINDIR\SysWOW64\DFC.exe", "${env:ProgramFiles(x86)}\Faronics\Deep Freeze\Install C-0\DFC.exe")
-    $exe = $paths | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
-    if (-not $exe) { throw 'Deep Freeze detected but DFC is unavailable; thawed state cannot be verified.' }
-    $process = Start-Process -FilePath $exe -ArgumentList @('get','/ISFROZEN') -PassThru -WindowStyle Hidden
+function Get-CCFreeze41 {
+    $script:FreezeNote='DFC unavailable'
+    $script:Dfc421=$null
+    $script:Exit421=$null
+    $found=$false
     try {
-        if (-not $process.WaitForExit(10000)) { try { $process.Kill() } catch {}; throw 'Deep Freeze state query timed out.' }
-        $process.Refresh()
-        if ($process.ExitCode -ne 0) { throw "Deep Freeze is frozen or unknown (DFC=$($process.ExitCode)); automatic update reboot refused." }
-    }
-    finally { $process.Dispose() }
+        if (![Environment]::Is64BitProcess) {throw 'Use 64-bit Windows PowerShell'}
+        $dirs=@("$env:ProgramFiles\Faronics\Deep Freeze","$env:SystemDrive\Program Files (x86)\Faronics\Deep Freeze")
+        $files=@("$env:WINDIR\SysWOW64\DFC.exe","$env:WINDIR\System32\DFC.exe") + @($dirs | ForEach-Object {"$_\Install C-0\DFC.exe";"$_\DFC.exe"})
+        foreach ($file in $files) {
+            if (!(Test-Path -LiteralPath $file -PathType Leaf -ErrorAction Stop)) {continue}
+            $script:Dfc421=$file
+            $found=$true
+            try {
+                $p=Start-Process -FilePath $file -ArgumentList 'get /ISFROZEN' -PassThru -WindowStyle Hidden -ErrorAction Stop
+                try {
+                    $null=$p.Handle
+                    if (!$p.WaitForExit(8000)) {throw 'DFC timed out'}
+                    $p.Refresh()
+                    $code=$p.ExitCode
+                    $script:Exit421=$code
+                    if ($null -eq $code) {throw 'No DFC exit code'}
+                    $script:FreezeNote="DFC exit $code"
+                    if ($code -eq 0) {return 'Thawed'}
+                    if ($code -eq 1) {return 'Frozen'}
+                } finally {$p.Dispose()}
+            } catch {$script:FreezeNote=$_.Exception.Message}
+            break
+        }
+        $full=$false
+        $reason='Protection components detected without a usable DFC status'
+        $pattern='DeepFrz|DfDisk|FarDisk|DFVol'
+        $drivers=@(Get-CimInstance -ClassName Win32_SystemDriver -OperationTimeoutSec 15 -ErrorAction Stop)
+        if (!$drivers.Count) {throw 'Driver inventory returned no records'}
+        foreach ($driver in $drivers) {
+            if ($driver.Name -match "^($pattern)" -or "$($driver.DisplayName) $($driver.PathName)" -match "Deep\s*Freez|$pattern") {
+                $full=$true
+                $reason="Protection driver $($driver.Name) detected without a usable DFC status"
+            }
+        }
+        foreach ($file in (Get-ChildItem -LiteralPath "$env:WINDIR\System32\drivers" -Filter '*.sys' -ErrorAction Stop)) {
+            if ($file.Name -match "^($pattern)") {$full=$true;$reason="Protection driver file $($file.Name) found"}
+        }
+        foreach ($entry in (Get-ChildItem -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Services' -ErrorAction Stop)) {
+            if ($entry.PSChildName -match "^($pattern)") {$full=$true;$reason="Protection driver registration $($entry.PSChildName) found"}
+        }
+        foreach ($dir in $dirs) {
+            if (Test-Path -LiteralPath "$dir\Install C-0\FrzState2k.exe" -PathType Leaf -ErrorAction Stop) {$full=$true;$reason='FrzState2k.exe present without a usable DFC status'}
+        }
+        if ($found) {return 'Unknown'}
+        if ($full) {$script:FreezeNote=$reason;return 'Unknown'}
+        $script:FreezeNote='No DFC or Deep Freeze protection markers detected'
+        return 'NotInstalled'
+    } catch {$script:FreezeNote=$_.Exception.Message;return 'Unknown'}
+}
+function Assert-UpdateRebootThawed {
+    $df421=Get-CCFreeze41
+    if ($df421 -notin 'Thawed','NotInstalled') {throw "Deep Freeze $df421 ($script:FreezeNote)"}
+
 }
 
 # Main
@@ -1229,26 +1445,37 @@ try {
     Write-Log "Active staged text log path: $($script:RuntimeLogPath)" 'INFO'
     Write-Log "Completed text log publish path: $($script:PublishedLogPath)" 'INFO'
 
-    if (Test-UpdateRebootAllowed) { Assert-UpdateRebootThawed }
-    Ensure-PSWindowsUpdate
-
+    $script:WUStage='Preflight'
+    $script:Fs410=Get-CCFilesystem410
+    Write-Log ("Filesystem preflight: "+$script:Fs410.Reason) 'INFO'
     $script:BuildBefore = Get-WindowsBuildSnapshot
+    if ($script:BuildBefore) { $null=Set-Lab26Decision }
+    if (Test-UpdateRebootAllowed) { Assert-Lab26Thawed }
+    Ensure-PSWindowsUpdate
+    $script:WUStage='BeforeScan'
     $script:LastUpdateBefore = Get-LastSuccessfulUpdate
     $script:RebootBefore = Get-PendingRebootState
     $script:UpdatesBefore = @(Get-AvailableUpdateSnapshot -Phase 'Before')
+    $script:P4BeforeOK=$true
+    $script:Wave26.OfferedBefore=(@($script:UpdatesBefore | Where-Object { Test-Lab26Offer $_ }).Count -gt 0)
 
     if ($ResetWUComponentsFirst) {
+    $script:WUStage='Reset'
         Reset-WUComponentsSafe
-        Import-Module PSWindowsUpdate -Force
+        Import-LabVerifiedWU
     }
 
+    $script:WUStage='Install'
     Install-AvailableWindowsUpdates
 
     $script:BuildAfter = Get-WindowsBuildSnapshot
     $script:LastUpdateAfter = Get-LastSuccessfulUpdate
+    $script:WUStage='AfterScan'
     $script:UpdatesAfter = @(Get-AvailableUpdateSnapshot -Phase 'After')
+    $script:P4AfterOK=$true
     $script:RebootAfter = Get-PendingRebootState
 
+    $script:WUStage='Summary'
     $summary = Get-UpdateSummary
 
     if ($summary.AvailableBeforeScan -lt $summary.AvailableBefore) {
@@ -1310,6 +1537,7 @@ try {
     Complete-Run -Status $status -Code $code
 }
 catch {
+    $script:WUError=Get-LabWUFailure $_
     $script:FailureMessage = $_.Exception.Message
     Write-Log "Script failed: $($script:FailureMessage)" 'ERROR'
 
@@ -1324,6 +1552,7 @@ catch {
 # The completed text log has been published; do not append to it again.
 if ($requestReboot) {
     try {
+    $script:WUStage='Reboot'
         Assert-UpdateRebootThawed
         if (-not (Test-UpdateRebootAllowed)) {
             $script:RebootRequested = $false
@@ -1346,7 +1575,8 @@ if ($requestReboot) {
         Write-Host "Restart scheduled in $RebootDelaySeconds seconds. Keep the computer thawed until updates finish."
     }
     catch {
-        $script:FailureMessage = $_.Exception.Message
+        $script:WUError=Get-LabWUFailure $_
+    $script:FailureMessage = $_.Exception.Message
         $script:OverallResult = 'RebootRequestFailed'
         $script:ExitCode = 2
         $script:ErrorCount++

@@ -1,8 +1,9 @@
+﻿# TechConsoleForcePatch: 1.0.0
 #requires -Version 5.1
 #requires -RunAsAdministrator
 # =====================================================================
 # ScriptName:    Repair-MicrosoftEdgeUpdate.ps1
-# ScriptVersion: 1.0.0
+# ScriptVersion: 1.0.1
 # LastUpdated:   2026-09-21
 # Purpose:       Detection-first Microsoft Edge Update servicing repair for
 #                approved automated remediation. This script does not modify
@@ -41,6 +42,9 @@
 .PARAMETER ForceInstallerRepair
     Runs the trusted MSI repair even when Edge Update servicing appears present.
 
+.PARAMETER Force
+    Equivalent to BypassMaintenanceWindow; does not enable ForceInstallerRepair.
+
 .PARAMETER BypassMaintenanceWindow
     Allows an authorized technician to test outside the configured window. The
     bypass is recorded in the structured result.
@@ -70,15 +74,20 @@ param(
     [ValidateRange(60, 7200)][int]$InstallerTimeoutSeconds = 1800,
     [ValidateRange(0, 300)][int]$PostRepairWaitSeconds = 20,
     [string]$LogDirectory = 'C:\Logs',
-    [string]$WorkingRoot = 'C:\ProgramData\Compton\Remediation\MicrosoftEdgeUpdate'
+    [string]$WorkingRoot = 'C:\ProgramData\Example\Remediation\MicrosoftEdgeUpdate'
+,
+    [switch]$Force
 )
+
+# Force selects only the existing calendar bypass, not forced installer repair.
+if ($Force) { $BypassMaintenanceWindow = $true }
 
 Set-StrictMode -Version 2.0
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 
 $script:ScriptName = 'Repair-MicrosoftEdgeUpdate.ps1'
-$script:ScriptVersion = '1.0.0'
+$script:ScriptVersion = '1.0.1'
 $script:RemediationClass = 'MicrosoftEdgeUpdateRepair'
 $script:StartTime = Get-Date
 $script:RunId = [guid]::NewGuid().Guid
@@ -626,13 +635,8 @@ try {
         Write-RepairLog 'An authorized maintenance-window bypass was requested.' 'WARN'
     }
 
-    # Use a remediation-specific lock. The allowlisted launcher already owns the
-    # global maintenance lock when this is orchestrated, while direct technician
-    # runs still need protection against duplicate Edge repairs.
-    $script:Lock = Enter-MaintenanceExecutionLock `
-        -Name 'Global\Compton_MicrosoftEdgeUpdateRepair' `
-        -TimeoutSeconds 120
-    Write-RepairLog 'Microsoft Edge Update remediation lock acquired.' 'INFO'
+    $script:Lock = Enter-MaintenanceExecutionLock -TimeoutSeconds 120
+    Write-RepairLog 'Global maintenance execution lock acquired.' 'INFO'
 
     $script:BeforeState = Get-EdgeServicingState
     Write-RepairLog ("Before repair: EdgeInstalled={0}; Version={1}; UpdaterPresent={2}; ServicingPresent={3}; UpdatesDisabled={4}; Healthy={5}" -f `
@@ -759,7 +763,7 @@ catch {
 finally {
     if ($script:Lock) {
         Exit-MaintenanceExecutionLock -Lock $script:Lock
-        try { Write-RepairLog 'Microsoft Edge Update remediation lock released.' 'INFO' } catch {}
+        try { Write-RepairLog 'Global maintenance execution lock released.' 'INFO' } catch {}
     }
 
     if (-not $script:AfterState) {

@@ -1,7 +1,7 @@
-# TechConsoleForcePatch: 1.0.0
+﻿# TechConsoleForcePatch: 1.0.0
 # ScriptName: 05_Weekend_HP_Drivers_Update.ps1
-# ScriptVersion: 3.4.5
-# LastUpdated: 2026-11-06
+# ScriptVersion: 3.4.14
+# LastUpdated: 2026-12-11
 # Purpose: Weekend vendor driver update script with clean HP + Dell support,
 #          HP-only HPCMSL maintenance after vendor detection,
 #          YAML logging, colored output,
@@ -11,6 +11,14 @@
 #          Dell wired Wake-on-LAN BIOS and Ethernet-adapter verification,
 #          and staged per-run text logs that are published to C:\Logs only after completion,
 #          with automatic archival of prior script 05 logs.
+# ChangeLog: v3.4.13 verifies BIOS administrator password state and reports it in Elastic.
+# ChangeLog: v3.4.12 also checks structured HPIA reports for recommended Realtek HD Audio extensions.
+# ChangeLog: v3.4.11 records BIOS reference and Dell BIOS scan evidence.
+# ChangeLog: v3.4.10 identifies extracted HP reference XML by content.
+# ChangeLog: v3.4.9 uses the HP platform list and exact-release CAB for releases rejected by CMSL.
+# ChangeLog: v3.4.8 handles older CMSL release validation during HP reference collection.
+# ChangeLog: v3.4.7 records model-specific HP and Windows Update driver evidence.
+# ChangeLog: v3.4.6 removes MSI-installed Dell Command Update from HP systems.
 # ChangeLog: v3.4.5 applies HP Wake-on-LAN/S5 and Dell shared BIOS settings.
 #            v3.3.1 supports both combined and separate HP BIOS scheduled-power-on
 #            time fields, including HP ProOne models that expose writable integer
@@ -40,7 +48,7 @@ param([string]$WorkingRoot = 'C:\Temp\DriverUpdates',
     [string]$HpiaSourceFolder = '\\SERVER\DeploymentShare\HPImageAssistant',
     [string]$HpiaInstallerSharePath = '\\SERVER\DeploymentShare\HPImageAssistant.exe',
     [string]$HpiaInternetLandingPage = 'https://ftp.ext.hp.com/pub/caps-softpaq/cmit/HPIA.html',
-    [string]$LocalHpiaFolder = 'C:\ProgramData\Compton\HPImageAssistant',
+    [string]$LocalHpiaFolder = 'C:\ProgramData\Example\HPImageAssistant',
     [string]$DellCommandUpdateSharePath = '\\SERVER\DeploymentShare\Dell-Command-Update-Windows-Universal-Application.exe',
     [string]$DotNetDesktopRuntimeSharePath = '\\SERVER\DeploymentShare\windowsdesktop-runtime-8.0.25-win-x64.exe',
     [string]$DotNetDesktopRuntimeInternetUrl = 'https://aka.ms/dotnet/8.0/windowsdesktop-runtime-win-x64.exe',
@@ -57,7 +65,7 @@ $ErrorActionPreference = 'Stop'
 # Script metadata
 # -----------------------------
 $script:ScriptName        = '05_Weekend_HP_Drivers_Update.ps1'
-$script:ScriptVersion     = '3.4.5'
+$script:ScriptVersion     = '3.4.14'
 $script:StartTime         = Get-Date
 $script:RunFailures       = New-Object System.Collections.Generic.List[string]
 $script:InstalledList     = New-Object System.Collections.Generic.List[string]
@@ -65,6 +73,10 @@ $script:SkippedList       = New-Object System.Collections.Generic.List[string]
 $script:YamlActionLines   = New-Object System.Collections.Generic.List[string]
 $script:DriverResults     = New-Object System.Collections.Generic.List[object]
 $script:FailedInstallDetails = New-Object System.Collections.Generic.List[object]
+$script:DriverComparison = $null
+$script:BiosAdminPassword = [ordered]@{
+    Before='Unknown'; State='Unknown'; IsSet=$null; Result='NotChecked'; CheckedUtc=$null
+}
 $script:DetectedVendor    = $null
 $script:YamlPath          = $null
 $script:ComputerName      = $env:COMPUTERNAME
@@ -79,14 +91,14 @@ $script:StorageInventory   = @()
 $script:VendorUtilities    = $null
 $script:BaselineChanges    = @()
 $script:PreviousBaseline   = $null
-$script:BaselineFolder     = 'C:\ProgramData\Compton\Telemetry'
+$script:BaselineFolder     = 'C:\ProgramData\Example\Telemetry'
 $script:BaselinePath       = Join-Path $script:BaselineFolder '05_Hardware_Baseline.json'
 $script:TelemetryNdjson    = Join-Path $YamlLogFolder 'Maintenance-Telemetry.ndjson'
 $script:LatestTelemetry    = Join-Path $YamlLogFolder '05_Weekend_HP_Drivers_Update.latest.json'
 $script:OldLogsFolder       = Join-Path $YamlLogFolder 'Old Logs'
 $script:RunTimestamp        = Get-Date -Format 'yyyy-MM-dd_HHmmss'
 $script:TextLogPath         = Join-Path $YamlLogFolder ("{0}-05_Weekend_HP_Drivers_Update-{1}.log" -f $script:ComputerName, $script:RunTimestamp)
-$script:TextLogStagingRoot  = 'C:\Temp\Compton-Script05-Logs'
+$script:TextLogStagingRoot  = 'C:\Temp\Example-Script05-Logs'
 $script:WorkingTextLogPath  = Join-Path $script:TextLogStagingRoot ([System.IO.Path]::GetFileName($script:TextLogPath))
 $script:DriverInventoryBefore = @()
 $script:DriverInventoryAfter  = @()
@@ -484,6 +496,170 @@ function Remove-WorkingFolderRobust {
 # -----------------------------
 # Vendor detection
 # -----------------------------
+function Expand-HpReferenceXml {
+    param([string]$Cab, [string]$RequiredXPath)
+    $ErrorActionPreference = 'Stop'
+    $out = New-Item -ItemType Directory -Path ($Cab + '.extracted')
+    $expandExe = Join-Path $env:SystemRoot 'System32\expand.exe'
+    $trace = @(& $expandExe $Cab '-F:*' $out.FullName 2>&1)
+    $code = $LASTEXITCODE
+    $files = @(Get-ChildItem -LiteralPath $out.FullName -File -Recurse)
+    if (!$files.Count) {
+        # Some HP downloads expand as a single compressed stream with an explicit destination.
+        $dest = Join-Path $out.FullName 'payload.xml'
+        $trace += @(& $expandExe $Cab $dest 2>&1)
+        $code = $LASTEXITCODE
+        $files = @(Get-ChildItem -LiteralPath $out.FullName -File -Recurse)
+    }
+    $valid = @(foreach ($candidate in $files) {
+        $doc = New-Object System.Xml.XmlDocument
+        $doc.XmlResolver = $null
+        try { $doc.Load($candidate.FullName) } catch { continue }
+        if ($doc.SelectSingleNode($RequiredXPath)) { $candidate.FullName }
+    })
+    if ($valid.Count -ne 1) {
+        $names = ($files | ForEach-Object { $_.Name }) -join ', '
+        $detail = ($trace | Select-Object -Last 6) -join ' '
+        throw "HP archive $([IO.Path]::GetFileName($Cab)): expected one XML containing $RequiredXPath; found $($valid.Count). Extracted files: [$names]. expand.exe exit $code. $detail"
+    }
+    return $valid[0]
+}
+
+function Get-DirectHpReference {
+    param([string]$Platform, [string]$Release, [string]$Family, [string]$Cache)
+    $ErrorActionPreference = 'Stop'
+    if ($Platform -notmatch '^[0-9a-f]{4}$' -or $Release -notmatch '^(\d{4}|\d{2}H[12])$') { throw 'Invalid platform or release.' }
+    $base = 'https://hpia.hpcloud.hp.com/ref'
+    $platformCab = Join-Path $Cache 'platformList.cab'
+    Invoke-WebRequest "$base/platformList.cab" -UseBasicParsing -OutFile $platformCab -TimeoutSec 60
+    $listPath = Expand-HpReferenceXml $platformCab '/ImagePal/Platform'
+    $list = New-Object System.Xml.XmlDocument
+    $list.XmlResolver = $null
+    $list.Load($listPath)
+    $systems = @($list.SelectNodes('/ImagePal/Platform') | Where-Object { $_.SystemID -eq $Platform })
+    if (!$systems.Count) { throw "HP platform list has no entry for $Platform." }
+    $osName = if ($Family -eq 'win11') { '11' } else { '10' }
+    $rows = @($systems | ForEach-Object { $_.SelectNodes('OS') } | Where-Object {
+        [string]$_.OSDescription -match ("Windows\s+" + $osName + "\b")
+    })
+    $exact = @($rows | Where-Object { $_.OSReleaseIdDisplay -eq $Release })
+    if (!$exact.Count) {
+        $available = ($rows | ForEach-Object { $_.OSReleaseIdDisplay } | Sort-Object -Unique) -join ', '
+        throw "HP platform list has no Windows $osName $Release entry for $Platform. Releases found: $available"
+    }
+    $pidText = $Platform.ToLowerInvariant()
+    $bits = if ([Environment]::Is64BitOperatingSystem) { '64' } else { '32' }
+    $stem = ("${pidText}_${bits}_${osName}.0." + $Release.ToLowerInvariant())
+    $cab = Join-Path $Cache "$stem.cab"
+    Invoke-WebRequest "$base/$pidText/$stem.cab" -UseBasicParsing -OutFile $cab -TimeoutSec 90
+    $reference = Expand-HpReferenceXml $cab '/ImagePal/Devices/Device'
+    return $reference
+}
+
+function Get-DriverComparisonEvidence {
+    $e = [ordered]@{
+        Computer = $env:COMPUTERNAME
+        CheckedUtc = [datetime]::UtcNow.ToString('o')
+        Platform = ''
+        Release = ''
+        HpStatus = 'Not applicable'
+        HpRows = @()
+        ReferenceBios = ''
+        DellBiosCurrent = $false
+        WuStatus = 'Unavailable'
+        WuRows = @()
+    }
+    if ($script:DetectedVendor -eq 'HP') {
+        $cache = Join-Path $WorkingRoot ('Reference-' + [guid]::NewGuid())
+        try {
+            $e.Platform = ([string](Get-HPDeviceProductID -ErrorAction Stop)).Trim()
+            $os = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion' -ErrorAction Stop
+            $e.Release = $os.DisplayVersion
+            if ($e.Platform -notmatch '^[0-9A-F]{4}$' -or !$e.Release) { throw 'Missing platform or OS release' }
+            $family = if ([int]$os.CurrentBuild -ge 22000) { 'win11' } else { 'win10' }
+            New-Item -Path $cache -ItemType Directory -ErrorAction Stop | Out-Null
+            $lookup = Get-Command Get-HPSoftpaqList -ErrorAction Stop
+            $query = @{ Platform=$e.Platform; Os=$family; CacheDir=$cache; Overwrite='Yes'; ErrorAction='Stop' }
+            $allowed = @($lookup.Parameters['OsVer'].Attributes |
+                Where-Object { $_ -is [System.Management.Automation.ValidateSetAttribute] } |
+                ForEach-Object { $_.ValidValues })
+            if (!$allowed.Count -or $e.Release -in $allowed) {
+                $query.OsVer = $e.Release
+            } else {
+                Write-Log "Using HP's direct reference for $($e.Platform) / $($e.Release)." 'INFO'
+            }
+            if ($query.ContainsKey('OsVer')) {
+                & $lookup @query | Out-Null
+                $refs = @(Get-ChildItem $cache -Recurse -File -Filter '*.xml' | Where-Object {
+                    $_.BaseName -match [regex]::Escape($e.Platform) -and $_.BaseName -match [regex]::Escape($e.Release)
+                })
+            } else {
+                $path = Get-DirectHpReference $e.Platform $e.Release $family $cache
+                $refs = @(Get-Item -LiteralPath $path -ErrorAction Stop)
+            }
+            $catalogs = 0
+            foreach ($ref in $refs) {
+                $xml = New-Object System.Xml.XmlDocument
+                $xml.XmlResolver = $null
+                $xml.Load($ref.FullName)
+                $devices = $xml.SelectNodes('/ImagePal/Devices/Device')
+                if (!$devices.Count) { continue }
+                $catalogs++
+                $biosNode = $xml.SelectSingleNode('/ImagePal/SystemInfo/System/BiosVersion2 | /ImagePal/SystemInfo/System/@BiosVersion2 | /ImagePal/SystemInfo/System/BIOSVersion2')
+                if ($biosNode) { $e.ReferenceBios = $biosNode.InnerText.Trim() }
+                $e.HpRows = @(foreach ($d in $devices) {
+                    $id = ([string]$d.DeviceID).Trim()
+                    $version = ([string]$d.DriverVersion).Trim()
+                    if ($id -and $version -match '^\d+(\.\d+){1,3}$') {
+                        [pscustomobject]@{ Id=$id; Version=$version }
+                    }
+                })
+            }
+            if ($catalogs -ne 1 -or !$e.HpRows.Count) { throw "No unique exact-release HP reference with driver versions for $($e.Platform) / $($e.Release)" }
+            $e.HpStatus = 'Success'
+        } catch {
+            $e.HpRows = @()
+            $e.HpStatus = $_.Exception.Message
+            Write-Log ("HP driver reference unavailable: " + $e.HpStatus) 'WARN'
+        }
+    }
+    if ($script:DetectedVendor -eq 'Dell') {
+        if ($script:DellScanExitCode -eq 500) { $e.DellBiosCurrent = $true }
+        else {
+            try {
+                $cli = Join-Path $env:ProgramFiles 'Dell\CommandUpdate\dcu-cli.exe'
+                $scan = Start-Process -FilePath $cli -ArgumentList '/scan -silent -updateType=bios' -Wait -PassThru -ErrorAction Stop
+                $e.DellBiosCurrent = $scan.ExitCode -eq 500
+            } catch { Write-Log ("Dell BIOS comparison unavailable: " + $_.Exception.Message) 'WARN' }
+        }
+    }
+    try {
+        $job = Start-Job -ErrorAction Stop -ScriptBlock {
+            $ErrorActionPreference = 'Stop'
+            $session = New-Object -ComObject Microsoft.Update.Session
+            $search = $session.CreateUpdateSearcher()
+            $search.Online = $true
+            $result = $search.Search("IsInstalled=0 and Type='Driver'")
+            if ([int]$result.ResultCode -ne 2) { throw "Search result $($result.ResultCode)" }
+            foreach ($u in $result.Updates) {
+                if (!$u.DriverHardwareID) { throw 'Offer without a device identifier' }
+                [pscustomobject]@{ Id=[string]$u.DriverHardwareID; Title=[string]$u.Title }
+            }
+        }
+        try {
+            if (!(Wait-Job $job -Timeout 300)) { throw 'Driver scan timed out after five minutes' }
+            $e.WuRows = @(Receive-Job $job -ErrorAction Stop | Select-Object Id,Title)
+            if ($job.State -ne 'Completed') { throw 'Driver search did not complete' }
+        } finally { Remove-Job $job -Force -ErrorAction SilentlyContinue }
+        $e.WuStatus = 'Success'
+    } catch {
+        $e.WuRows = @()
+        $e.WuStatus = $_.Exception.Message
+        Write-Log ("Windows Update driver search unavailable: " + $e.WuStatus) 'WARN'
+    }
+    return [pscustomobject]$e
+}
+
 function Get-SystemManufacturer {
     try {
         return (Get-CimInstance Win32_ComputerSystem -ErrorAction Stop).Manufacturer
@@ -554,7 +730,7 @@ function Get-ExistingHPIAExecutable {
         'C:\Program Files\HP\HP Image Assistant',
         'C:\Program Files (x86)\HP\HP Image Assistant',
         'C:\SWSetup\HPImageAssistant',
-        'C:\ProgramData\Compton\HPImageAssistant'
+        'C:\ProgramData\Example\HPImageAssistant'
     )) {
         if (-not $candidateFolders.Contains($folder)) {
             $candidateFolders.Add($folder) | Out-Null
@@ -794,7 +970,7 @@ function Expand-HpiaSoftPaq {
 
         # Some HP SoftPaq builds ignore -f and extract to C:\SWSetup\SPxxxxx.
         # If that occurs, locate a newly extracted HPIA instance and copy its
-        # complete folder into the managed Compton destination.
+        # complete folder into the managed Example destination.
         $recentHpiaExe = Get-ChildItem `
             -Path 'C:\SWSetup' `
             -Filter 'HPImageAssistant.exe' `
@@ -1154,6 +1330,26 @@ function Get-HpiaRecommendationObjects {
         }) | Out-Null
     }
 
+    # Some reports nest recommendations by component class. Read only explicitly
+    # named Realtek audio entries with their own SoftPaq identity in these groups.
+    function Add-NestedAudioRecommendation {
+        param($Node, [string]$Report, [int]$Depth = 0)
+        if ($null -eq $Node -or $Depth -gt 12 -or $Node -is [string] -or $Node -is [ValueType]) { return }
+        if ($Node -is [array]) {
+            foreach ($child in $Node) { Add-NestedAudioRecommendation $child $Report ($Depth + 1) }
+            return
+        }
+        $title = Get-HpiaRecommendationValue $Node @('Name','Title','ComponentName','SoftPaqName')
+        if ($title -match '^Realtek(?:\(R\))? (?:HD|High Definition) Audio Driver$' -and
+            (Get-HpiaSoftPaqNumber -Recommendation $Node)) {
+            Add-StructuredRecommendation $Node $Report 'JSON'
+            return
+        }
+        foreach ($prop in $Node.PSObject.Properties) {
+            Add-NestedAudioRecommendation $prop.Value $Report ($Depth + 1)
+        }
+    }
+
     function Find-JsonRecommendationCollections {
         param(
             [AllowNull()]$Value,
@@ -1179,6 +1375,7 @@ function Get-HpiaRecommendationObjects {
                 $parserState.StructuredCandidateCount += @($property.Value).Count
                 foreach ($recommendation in @($property.Value)) {
                     if ($null -ne $recommendation) {
+                        Add-NestedAudioRecommendation $recommendation $SourceReport
                         Add-StructuredRecommendation `
                             -Value $recommendation `
                             -SourceReport $SourceReport `
@@ -1221,16 +1418,7 @@ function Get-HpiaRecommendationObjects {
     Write-Log ("HPIA structured report collections contained {0} recommendation candidate(s)." -f $parserState.StructuredCandidateCount) 'INFO'
     Add-YamlAction ("HPIA structured report collections contained {0} recommendation candidate(s)." -f $parserState.StructuredCandidateCount)
 
-    if ($parserState.StructuredCandidateCount -gt 0 -and $results.Count -eq 0) {
-        throw ("HPIA report contained {0} recommendation candidate(s), but the structured parser retained none. Installation is blocked to prevent a false-success result." -f $parserState.StructuredCandidateCount)
-    }
-
-    if ($results.Count -gt 0) {
-        Write-Log ("HPIA structured JSON parser produced {0} unique recommendation(s)." -f $results.Count) 'INFO'
-        Add-YamlAction ("HPIA structured JSON parser produced {0} unique recommendation(s)." -f $results.Count)
-        return $results.ToArray()
-    }
-
+    $hasJsonResults = $results.Count -gt 0
     # XML fallback. Only parse Recommendation elements, never their individual
     # child Id/Url/SoftPaq nodes. This prevents one recommendation from becoming
     # many duplicate/malformed records.
@@ -1246,7 +1434,11 @@ function Get-HpiaRecommendationObjects {
 
             foreach ($node in $nodes) {
                 $softPaqNode = $node.SelectSingleNode(".//*[local-name()='Softpaq' or local-name()='SoftPaq']")
-                if ($null -eq $softPaqNode) { continue }
+                if ($hasJsonResults) {
+                    $audioName = Get-HpiaRecommendationName -Recommendation $node
+                    if ($audioName -notmatch '^Realtek(?:\(R\))? (?:HD|High Definition) Audio Driver$') { continue }
+                }
+                if ($null -eq $softPaqNode -and !(Get-HpiaRecommendationValue $node @('SoftPaqId','SoftPaqNumber'))) { continue }
 
                 Add-StructuredRecommendation `
                     -Value $node `
@@ -1258,6 +1450,10 @@ function Get-HpiaRecommendationObjects {
             Write-Log ("Unable to parse HPIA XML report {0}: {1}" -f $xmlFile.FullName, $_.Exception.Message) 'WARN'
             Add-YamlAction ("Unable to parse HPIA XML report {0}: {1}" -f $xmlFile.FullName, $_.Exception.Message)
         }
+    }
+
+    if ($parserState.StructuredCandidateCount -gt 0 -and $results.Count -eq 0) {
+        throw ("HPIA report contained {0} recommendation candidate(s), but the structured parser retained none. Installation is blocked to prevent a false-success result." -f $parserState.StructuredCandidateCount)
     }
 
     Write-Log ("HPIA parser produced {0} unique recommendation(s)." -f $results.Count) 'INFO'
@@ -1314,7 +1510,7 @@ function Get-HpiaSoftPaqNumber {
         'SoftPaqId','SoftpaqId','SoftPaq','Softpaq','SoftPaqNumber','SoftpaqNumber','SP','Id','ID','Number'
     )
 
-    if ($candidate -match '(?i)sp?(\d{5,6})') {
+    if ($candidate -match '(?i)^\s*(?:sp)?(\d{5,6})(?:\.exe)?\s*$') {
         return $matches[1]
     }
 
@@ -1914,6 +2110,11 @@ function Invoke-HpiaPostInstallVerification {
     $verifyProc = Start-Process -FilePath $HpiaExe -ArgumentList ($verifyArgs -join ' ') -Wait -PassThru -NoNewWindow
     Write-Log ("Post-install HPIA verification exit code: {0}" -f $verifyProc.ExitCode) 'INFO'
 
+    if ($verifyProc.ExitCode -notin @(0,256) -or
+        !(Get-ChildItem -LiteralPath $verifyFolder -Recurse -File | Where-Object { $_.Extension -in @('.json','.xml') -and $_.Length -gt 0 })) {
+        Write-Log 'HPIA post-install scan did not supply a successful verification report.' 'WARN'
+        return
+    }
     $remaining = @{}
     try {
         foreach ($rec in @(Get-HpiaRecommendationObjects -ReportFolder $verifyFolder -NotOlderThan $verifyStart)) {
@@ -2211,6 +2412,45 @@ function Get-HpManagementDriverPackages {
     })
 }
 
+function Invoke-HpDellCommandUpdateCleanup {
+    Write-Section 'HP cleanup of Dell Command Update'
+    try {
+        $root = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall'
+        $wowRoot = 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall'
+        $found = $false
+        foreach ($view in @($root, $wowRoot)) {
+            if (-not (Test-Path -LiteralPath $view -ErrorAction Stop)) { continue }
+            foreach ($key in Get-ChildItem -LiteralPath $view -ErrorAction Stop) {
+                $name = [string]$key.GetValue('DisplayName')
+                if ($name.Trim() -notmatch '^Dell Command\s*\|?\s*Update(?: for Windows Universal)?$') { continue }
+                $found = $true
+                $code = $key.PSChildName
+                if ($key.GetValue('WindowsInstaller') -ne 1 -or $code -notmatch '^\{[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\}$') {
+                    Add-RunFailure "Found $name without a registered MSI product code. Review manually."
+                    continue
+                }
+                Write-Log "Removing $name ($code) from this HP computer." 'INFO'
+                $process = Start-Process -FilePath "$env:SystemRoot\System32\msiexec.exe" -ArgumentList @('/x', $code, '/qn', '/norestart') -Wait -PassThru -ErrorAction Stop
+                if ($process.ExitCode -in @(3010,1641)) {
+                    Write-Log "$name uninstall reported a reboot requirement (exit $($process.ExitCode)). Verify after restart." 'WARN'
+                    Add-YamlAction "$name uninstall requires reboot."
+                }
+                elseif ($process.ExitCode -notin @(0,1605,1614) -or (Test-Path -LiteralPath $key.PSPath -ErrorAction Stop)) {
+                    Add-RunFailure "$name removal was not verified (MSI exit $($process.ExitCode))."
+                }
+                else {
+                    Write-Log "Verified removal of $name ($code)." 'OK'
+                    Add-YamlAction "Verified removal of $name ($code)."
+                }
+            }
+        }
+        if (-not $found) { Write-Log 'Dell Command Update is absent from the uninstall registry.' 'INFO' }
+    }
+    catch {
+        Add-RunFailure "Dell Command Update cleanup failed: $($_.Exception.Message)"
+    }
+}
+
 function Invoke-DellHpSoftwareCleanup {
     [CmdletBinding()]
     param()
@@ -2340,7 +2580,7 @@ function Invoke-DellHpSoftwareCleanup {
             $_.InfName
         } | ForEach-Object { ([string]$_.InfName).ToLowerInvariant() } | Sort-Object -Unique)
 
-        $backupBase = Join-Path 'C:\ProgramData\Compton\DriverBackups\HP-Management' (Get-Date -Format 'yyyyMMdd-HHmmss')
+        $backupBase = Join-Path 'C:\ProgramData\Example\DriverBackups\HP-Management' (Get-Date -Format 'yyyyMMdd-HHmmss')
         $script:DellHpCleanup.BackupRoot = $backupBase
         foreach ($package in $packages) {
             if ($activeInfNames -contains $package.PublishedName.ToLowerInvariant()) {
@@ -2487,14 +2727,14 @@ function Get-DcuReportXmlSafely {
 
 function Get-DellNodeText {
     param(
-        [Parameter(Mandatory)][xml]$Node,
+        [Parameter(Mandatory)][System.Xml.XmlNode]$Node,
         [Parameter(Mandatory)][string[]]$Names
     )
 
     foreach ($name in $Names) {
         try {
             $xpath = './/*[local-name()="' + $name + '"]'
-            $child = $Node.SelectSingleNode($xpath)
+            $child = @($Node.ChildNodes | Where-Object { $_.LocalName -ieq $name } | Select-Object -First 1)[0]; if (!$child) { $child = $Node.SelectSingleNode($xpath) }
             if ($child -and -not [string]::IsNullOrWhiteSpace($child.InnerText)) {
                 return $child.InnerText.Trim()
             }
@@ -2505,13 +2745,14 @@ function Get-DellNodeText {
     return $null
 }
 
+# Console driver version evidence v1
 function Get-DellReportItems {
     param([Parameter(Mandatory)][xml]$Xml)
 
     $items = @()
     try {
         $xpath = '//*[local-name()="Update" or local-name()="Package" or local-name()="SoftwareComponent" or local-name()="component" or local-name()="Device"]'
-        $nodes = $Xml.SelectNodes($xpath)
+        $nodes = $Xml.SelectNodes("//*[translate(local-name(), 'UPDATE', 'update')='update']"); if (!$nodes.Count) { $nodes = $Xml.SelectNodes($xpath) }
         foreach ($node in $nodes) {
             $name = Get-DellNodeText -Node $node -Names @('Name','Title','PackageName')
             $version = Get-DellNodeText -Node $node -Names @('Version','PackageVersion')
@@ -2523,6 +2764,8 @@ function Get-DellReportItems {
                     Id       = $id
                     Name     = $name
                     Version  = $version
+                    CurrentVersion = Get-DellNodeText -Node $node -Names @('InstalledVersion','CurrentVersion')
+                    UpdateKind = Get-UpdateKind -Category (Get-DellNodeText -Node $node -Names @('Type','Category')) -Name $name
                     Category = $category
                 }
             }
@@ -2767,54 +3010,57 @@ function Invoke-DellDriverUpdates {
     Write-Log ("Dell update types selected: {0}" -f $dellUpdateTypes) 'INFO'
     Add-YamlAction ("Dell update types selected: {0}" -f $dellUpdateTypes)
 
-    $scanArgs = "/scan -silent -updateType=$dellUpdateTypes -outputLog=""$dcuScanLog"" -report=""$dcuReport"""
-    $dellScanProc = Invoke-DellDCUCommandWithRetry -DcuCli $dcuCli -Arguments $scanArgs -OperationName 'Scan' -MaxAttempts 2
+    $scanArgs = "/scan -silent -updateType=$( if ($script:InstallAllUpdates) { 'bios,firmware,driver,application,others' } else { 'bios,firmware,driver,application' } ) -outputLog=""$dcuScanLog"" -report=""$dcuReport"""
+    $dellScanProc = Invoke-DellDCUCommandWithRetry -DcuCli $dcuCli -Arguments $scanArgs -OperationName 'Scan' -MaxAttempts 2 -AcceptableExitCodes @(0,500)
     $script:DellScanExitCode = [int]$dellScanProc.ExitCode
-    Write-Log 'Waiting for Dell Command | Update to finish writing the report...' 'INFO'
+    if ($script:DellScanExitCode -ne 500) {
+        Write-Log 'Waiting for Dell Command | Update to finish writing the report...' 'INFO'
 
-    try {
-        $xml = Get-DcuReportXmlSafely -Path $dcuReport
-        # Force Object[] semantics because PowerShell unwraps a one-item function
-        # result, and strict mode then rejects the scalar object's missing Count.
-        $items = @(Get-DellReportItems -Xml $xml)
+        try {
+            $xml = Get-DcuReportXmlSafely -Path $dcuReport
+            # Force Object[] semantics because PowerShell unwraps a one-item function
+            # result, and strict mode then rejects the scalar object's missing Count.
+            $items = @(Get-DellReportItems -Xml $xml)
 
-        if ($items.Count -gt 0) {
-            Add-YamlAction ("Dell DCU report parsed successfully. Updates detected: {0}" -f $items.Count)
+            if ($items.Count -gt 0) {
+                Add-YamlAction ("Dell DCU report parsed successfully. Updates detected: {0}" -f $items.Count)
 
-            $total = $items.Count
-            $index = 0
+                $total = $items.Count
+                $index = 0
 
-            foreach ($item in $items) {
-                $index++
-                $percent = 35 + [math]::Floor(($index / $total) * 35)
-                $label = if ($item.Name) { $item.Name } elseif ($item.Id) { $item.Id } else { 'Dell update' }
+                foreach ($item in $items) {
+                    $index++
+                    $percent = 35 + [math]::Floor(($index / $total) * 35)
+                    $label = if ($item.Name) { $item.Name } elseif ($item.Id) { $item.Id } else { 'Dell update' }
 
-                Write-Progress -Activity 'Dell Driver Update Workflow' -Status ("Parsing report: {0}" -f $label) -PercentComplete $percent
+                    Write-Progress -Activity 'Dell Driver Update Workflow' -Status ("Parsing report: {0}" -f $label) -PercentComplete $percent
 
-                if (-not $script:InstallBiosFirmware -and $item.Category -match 'BIOS|Firmware') {
-                    $script:SkippedList.Add($label) | Out-Null
-                    Add-DriverResult -Vendor 'Dell' -Name $item.Name -Id $item.Id -Category $item.Category -Status 'Blocked' -Message 'BIOS/Firmware update blocked by default script policy. Use -IncludeBIOS or -All to permit it.'
-                    Write-Log ("Blocking Dell BIOS/Firmware update: {0}" -f $label) 'WARN'
-                }
-                else {
-                    Add-DriverResult -Vendor 'Dell' -Name $item.Name -Id $item.Id -Category $item.Category -Status 'Detected' -Message 'Detected and permitted by the selected update policy.'
+                    if (-not $script:InstallBiosFirmware -and $item.UpdateKind -in @('BIOS','Firmware')) {
+                        $script:SkippedList.Add($label) | Out-Null
+                        Add-DriverResult -Vendor 'Dell' -Name $item.Name -Id $item.Id -Category $item.Category -Status 'Blocked' -CurrentVersion $item.CurrentVersion -AvailableVersion $item.Version -UpdateKind $item.UpdateKind -Message 'BIOS/Firmware update blocked by default script policy. Use -IncludeBIOS or -All to permit it.'
+                        Write-Log ("Blocking Dell BIOS/Firmware update: {0}" -f $label) 'WARN'
+                    }
+                    else {
+                        Add-DriverResult -Vendor 'Dell' -Name $item.Name -Id $item.Id -Category $item.Category -Status 'Detected' -CurrentVersion $item.CurrentVersion -AvailableVersion $item.Version -UpdateKind $item.UpdateKind -Message 'Detected and permitted by the selected update policy.'
+                    }
                 }
             }
+            else {
+                Add-YamlAction 'Dell DCU report parsed but returned no identifiable updates.'
+            }
         }
-        else {
-            Add-YamlAction 'Dell DCU report parsed but returned no identifiable updates.'
+        catch {
+            Write-Log ("Failed to parse Dell DCU report: {0}" -f $_.Exception.Message) 'WARN'
+            Add-YamlAction ("Failed to parse Dell DCU report: {0}" -f $_.Exception.Message)
         }
-    }
-    catch {
-        Write-Log ("Failed to parse Dell DCU report: {0}" -f $_.Exception.Message) 'WARN'
-        Add-YamlAction ("Failed to parse Dell DCU report: {0}" -f $_.Exception.Message)
-    }
 
-    Write-Log ("Dell DCU ApplyUpdates using update types: {0}" -f $dellUpdateTypes) 'INFO'
-    Write-Progress -Activity 'Dell Driver Update Workflow' -Status 'Applying updates' -PercentComplete 85
-    $applyArgs = "/applyUpdates -silent -updateType=$dellUpdateTypes -reboot=disable -outputLog=""$dcuApplyLog"""
-    $dellApplyProc = Invoke-DellDCUCommandWithRetry -DcuCli $dcuCli -Arguments $applyArgs -OperationName 'ApplyUpdates' -MaxAttempts 2
-    $script:DellApplyExitCode = [int]$dellApplyProc.ExitCode
+        Write-Log ("Dell DCU ApplyUpdates using update types: {0}" -f $dellUpdateTypes) 'INFO'
+        Write-Progress -Activity 'Dell Driver Update Workflow' -Status 'Applying updates' -PercentComplete 85
+        $applyArgs = "/applyUpdates -silent -updateType=$dellUpdateTypes -reboot=disable -outputLog=""$dcuApplyLog"""
+        $dellApplyProc = Invoke-DellDCUCommandWithRetry -DcuCli $dcuCli -Arguments $applyArgs -OperationName 'ApplyUpdates' -MaxAttempts 2
+        $script:DellApplyExitCode = [int]$dellApplyProc.ExitCode
+
+    }
 
     Write-Log (("Dell DCU logs/report: {0} ; {1} ; {2}") -f $dcuScanLog, $dcuApplyLog, $dcuReport) 'OK'
 
@@ -3313,7 +3559,7 @@ function Write-MaintenanceTelemetry {
 
         $event = [pscustomobject][ordered]@{
             EventType                  = 'maintenance.execution'
-            EventDataset               = 'compton.maintenance.script05'
+            EventDataset               = 'Example.maintenance.script05'
             ComputerName               = $script:ComputerName
             SerialNumber               = if ($script:HardwareInventory) { [string]$script:HardwareInventory.SerialNumber } else { $null }
             Domain                     = $domain
@@ -3333,6 +3579,7 @@ function Write-MaintenanceTelemetry {
             IncludeSoftware            = [bool]$IncludeSoftware
             IncludeBIOS                = [bool]$script:InstallBiosFirmware
             HpNetworkBiosUpdate        = $script:HpNetworkBiosUpdate
+            BiosAdminPassword          = $script:BiosAdminPassword
             DellWakeOnLan              = $script:DellWakeOnLan
             DellHpSoftwareCleanup      = $script:DellHpCleanup
             AvAutoPowerOn              = $script:AvAutoPowerOn
@@ -3340,6 +3587,7 @@ function Write-MaintenanceTelemetry {
             Hardware                   = $script:HardwareInventory
             CurrentBIOSVersion         = if ($script:HardwareInventory) { [string]$script:HardwareInventory.BIOSVersion } else { $null }
             VendorUtilities            = $script:VendorUtilities
+            DriverComparison = $script:DriverComparison
             VendorOperationResults     = [pscustomobject][ordered]@{
                 HPIAListExitCode      = $script:HPIAListExitCode
                 HPIAInstallExitCode   = $script:HPIAInstallExitCode
@@ -3352,6 +3600,14 @@ function Write-MaintenanceTelemetry {
             Storage                    = @($script:StorageInventory)
             BaselineChangeCount        = @($script:BaselineChanges).Count
             BaselineChanges            = @($script:BaselineChanges)
+            P4Schema = 4
+            P4Scan = [ordered]@{
+                HPListCode = $script:HPIAListExitCode
+                DellScanCode = $script:DellScanExitCode
+                Excluded = @($excludedCategories)
+                Records = @($driverResults).Count
+                WithTargetVersion = @($driverResults | Where-Object { $_ -and $_.AvailableVersion }).Count
+            }
             DriversDetected            = $statusCounts.Detected
             DriversDownloaded          = $statusCounts.Downloaded
             DriversInstalled           = $statusCounts.Installed
@@ -3693,6 +3949,60 @@ function Invoke-HpWakeOnLanBiosSettings {
             Remove-Item -LiteralPath $local -Recurse -Force -ErrorAction SilentlyContinue
         }
     }
+}
+
+function Get-VendorAdminPasswordState {
+    param([string]$Vendor)
+    if ($Vendor -eq 'HP') {
+        $rows = @(Get-CimInstance -Namespace 'root\HP\InstrumentedBIOS' -ClassName HP_BIOSPassword -Filter "Name='Setup Password'" -OperationTimeoutSec 20 -ErrorAction Stop)
+        $field = 'IsSet'
+    } else {
+        $rows = @(Get-CimInstance -Namespace 'root\dcim\sysman\wmisecurity' -ClassName PasswordObject -Filter "NameId='Admin'" -OperationTimeoutSec 20 -ErrorAction Stop)
+        $field = 'IsPasswordSet'
+    }
+    if ($rows.Count -eq 1) {
+        switch ([string]$rows[0].$field) {
+            { $_ -in @('1','True') } { return 'Set' }
+            { $_ -in @('0','False') } { return 'NotSet' }
+        }
+    }
+    return 'Unknown'
+}
+
+function Invoke-VendorAdminPasswordCheck {
+    param([string]$Vendor)
+    $report = $script:BiosAdminPassword
+    try { $report.Before = Get-VendorAdminPasswordState $Vendor } catch { $report.Before = 'Unknown' }
+    $report.State = $report.Before
+    $report.Result = 'AlreadySet'
+    try {
+        if ($Vendor -eq 'Dell') {
+            # The shared settings script independently checks Admin before provisioning.
+            Invoke-DellSharedBiosSettings
+        } elseif ($report.Before -eq 'NotSet') {
+            $tool = Join-Path $HpBiosConfigShare 'BIOSConfigUtility64.exe'
+            $passwordFile = Join-Path $HpBiosConfigShare 'password.bin'
+            if (!(Test-Path -LiteralPath $passwordFile -PathType Leaf)) { throw 'HP password file unavailable.' }
+            $null = & $tool "/nspwdfile:$passwordFile" 2>&1
+            if ($LASTEXITCODE -ne 0) { throw "HP password provisioning returned exit $LASTEXITCODE." }
+        }
+    } catch {
+        Add-RunFailure "BIOS administrator password provisioning did not complete ($Vendor)."
+    }
+    try { $report.State = Get-VendorAdminPasswordState $Vendor } catch { $report.State = 'Unknown' }
+    $report.CheckedUtc = [datetime]::UtcNow.ToString('o')
+    switch ($report.State) {
+        'Set' {
+            $report.IsSet = $true
+            if ($report.Before -eq 'NotSet') { $report.Result = 'SetAndVerified' }
+            elseif ($report.Before -eq 'Unknown') { $report.Result = 'VerifiedSet' }
+        }
+        'NotSet' { $report.IsSet = $false; $report.Result = 'Missing'; Add-RunFailure "$Vendor BIOS administrator password is not set." }
+        default { $report.Result = 'VerificationUnavailable'; Add-RunFailure "$Vendor BIOS administrator password state could not be verified." }
+    }
+    $message = "$Vendor BIOS administrator password: Before=$($report.Before), State=$($report.State), Result=$($report.Result)"
+    Write-Log $message 'INFO'
+    Add-YamlAction $message
 }
 
 function Invoke-DellSharedBiosSettings {
@@ -4123,11 +4433,13 @@ try {
     Write-Log ("Working root: {0}" -f $WorkingRoot) 'INFO'
 
     if ($script:DetectedVendor -eq 'HP') {
+        Invoke-VendorAdminPasswordCheck HP
+        Invoke-HpDellCommandUpdateCleanup
         Invoke-HpNetworkBiosUpdatePolicy
         Invoke-HpWakeOnLanBiosSettings
     }
     elseif ($script:DetectedVendor -eq 'Dell') {
-        Invoke-DellSharedBiosSettings
+        Invoke-VendorAdminPasswordCheck Dell
     }
 
     Invoke-AvAutoPowerOn
@@ -4141,6 +4453,7 @@ try {
         Invoke-DellWakeOnLanPolicy
         Invoke-DellDriverUpdates
     }
+    $script:DriverComparison = Get-DriverComparisonEvidence
 
 }
 catch {

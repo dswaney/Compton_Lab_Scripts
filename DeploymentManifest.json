@@ -1,164 +1,164 @@
-{
-  "SchemaVersion": 1,
-  "ManifestVersion": "3.0.23",
-  "PackageVersion": "3.0.23",
-  "GeneratedUtc": "2026-11-23T21:29:15Z",
-  "Files": [
-    {
-      "Name": "00_Update-Scripts-FromShare.ps1",
-      "Role": "Updater",
-      "Version": "4.12.7",
-      "SHA256": "BFFC95771736957920D4EE8427AFFC26FAFB17BAB8D7BC4EC9EC3000574FDE65"
-    },
-    {
-      "Name": "01_Enable_Windows_Update_Services.ps1",
-      "Role": "ManagedFile",
-      "Version": "2.8.11",
-      "SHA256": "54F5C2F6DEDBD19B06B88B629B6F6DBD9CAF2CEB57B2CF7DB6603781B824EBE1"
-    },
-    {
-      "Name": "02_Remove_User_Profiles.ps1",
-      "Role": "ManagedFile",
-      "Version": "2.5.26",
-      "SHA256": "4F0C636089BCB08D6E810D72B89C36737FF3CD474D51538F08EFFCDD286884D7"
-    },
-    {
-      "Name": "03_Weekend_Apps_Update.ps1",
-      "Role": "ManagedFile",
-      "Version": "2.3.5",
-      "SHA256": "A269AA8D23C6979D3DE1D2188C0E3BEC9F1B9944BD20EE296D35D12B2BDA5210"
-    },
-    {
-      "Name": "04_Sunday_Lab_Application_Maintenance.ps1",
-      "Role": "MaintenanceScript",
-      "Version": "1.19.25",
-      "SHA256": "F9432C685F4393A8D4EE857489BD7FED78A945BA1AC69EBF20AD6E8441A01068"
-    },
-    {
-      "Name": "05_Weekend_HP_Drivers_Update.ps1",
-      "Role": "ManagedFile",
-      "Version": "3.4.5",
-      "SHA256": "2F2DF132AEFD974EA6049F55ADFE835C42DBB39A28F1559409A032AE8EA3A3F9"
-    },
-    {
-      "Name": "06_Weekend_Windows_Updates.ps1",
-      "Role": "ManagedFile",
-      "Version": "2.1.15",
-      "SHA256": "B99B111413B1CC37E1D62BFE4831178681A5C572CC3F52B6E6E9CCDBA2910FC1"
-    },
-    {
-      "Name": "07_Force_Reboot_Install_Updates.ps1",
-      "Role": "ManagedFile",
-      "Version": "2.3.2",
-      "SHA256": "BC581B9AED48FA5D234D0985BD6178E2FB1BFA8D6878D507D4DE11F20013F097"
-    },
-    {
-      "Name": "08_System_Repair.ps1",
-      "Role": "ManagedFile",
-      "Version": "4.14.2",
-      "SHA256": "1CC1D32DDE250E4E52D9CD5DA7431E1FE9286A67869B83145F2794D9D4BEF7F6"
-    },
-    {
-      "Name": "09_Disable_Windows_Update_Services.ps1",
-      "Role": "ManagedFile",
-      "Version": "2.0.10",
-      "SHA256": "0D8CD821E88BE5B464BECBFFF6C97D530E9931252B824BE6295BEC67C60F2E10"
-    },
-    {
-      "Name": "10_Sync_System_Time.ps1",
-      "Role": "ManagedFile",
-      "Version": "2.0.12",
-      "SHA256": "FADED8D94F304D88965D3E2E7ACD0F1B0B69D37F5D68C784549075C0F715007B"
-    },
-    {
-      "Name": "14_Endpoint_Health_Inventory.ps1",
-      "Role": "ManagedFile",
-      "Version": "1.15.1",
-      "SHA256": "9DD97919CAE347CE669BDE48983404923F477919A341E3F2F99BC5A0DFC8884B"
-    },
-    {
-      "Name": "15_Sunday_Update_Closeout.ps1",
-      "Role": "MaintenanceScript",
-      "Version": "1.1.8",
-      "SHA256": "82F860A8DAB0C66725EF7129B39D256E41B6153DC76280F04F142F1F79ECC98B"
-    },
-    {
-      "Name": "16_Check_Deep_Freeze_Status.ps1",
-      "Role": "ManagedFile",
-      "Version": "1.3.1",
-      "SHA256": "342FA1692E4F80F0C6C253F9D50B39E16868301ED93015533FD06B3F8FDE0CFE"
-    },
-    {
-      "Name": "Get-MaintenanceFleetStatus.ps1",
-      "Role": "ManagedFile",
-      "Version": "1.0.0",
-      "SHA256": "E2D8974A9AA5605E7F042036AA9DDAF65C71FEAB7C30140A1AC1E577DDED42D9"
-    },
-    {
-      "Name": "Invoke-MaintenanceScript.ps1",
-      "Role": "Launcher",
-      "Version": "2.3.3",
-      "SHA256": "80CF2D3C0A0E9C093BEBC5EEE7241A428BE05ADE09CDEC9C53A9A9EB785EB2AB"
-    },
-    {
-      "Name": "Maintenance.Copilot.psm1",
-      "Role": "Framework",
-      "Version": "1.2.5",
-      "SHA256": "D9AE972C4212C39CBB494EFFB55D51D433288E2630A8F7D09363528F7850549E"
-    },
-    {
-      "Name": "Maintenance.Framework.psm1",
-      "Role": "Framework",
-      "Version": "2.4.0",
-      "SHA256": "CB58F10E2FE56A038757E4FAF5C0293BFA93F0021BF35F00D9D778A17D80FC40"
-    },
-    {
-      "Name": "Maintenance.Policy.json",
-      "Role": "Policy",
-      "Version": "1.3.0",
-      "SHA256": "C4E2EF3E367995A2FEDA1DC8E2DDAA7F15FEE270DD580AE0A03BA3D2FA2D9C91"
-    },
-    {
-      "Name": "SoftwareInventory.Policy.json",
-      "Role": "Policy",
-      "Version": "1.0.0",
-      "SHA256": "473AB10A960C5F7799739635383ACE4A72B1C06E7C7D16D52BACCBCFBCBDF806"
-    },
-    {
-      "Name": "Repair-MicrosoftEdgeUpdate.ps1",
-      "Role": "Remediation",
-      "Version": "1.0.0",
-      "SHA256": "C2F1DFA0DB889388064A021FDC04D21FE97FDA0C136DD03447C1661B0581B337"
-    },
-    {
-      "Name": "Repair-Windows-ComponentStore.ps1",
-      "Role": "Remediation",
-      "Version": "2.2.0",
-      "SHA256": "35717DF3E1DFD91B890A6C0A5C2DC638A8170F52F6E5F3766D30F910354F7AD6"
-    },
-    {
-      "Name": "Register-Tasks_SYSTEM.ps1",
-      "Role": "TaskRegistration",
-      "Version": "4.14.2",
-      "SHA256": "4D174679E415BA8CBA453E7FFFBA3C6B2DEB0E3576AA3F7B7F27D60E6679D2ED"
-    },
-    {
-      "Name": "Watch-RebootRecovery.ps1",
-      "Role": "RecoveryWatchdog",
-      "Version": "1.5.4",
-      "SHA256": "2DF61B8467F68AF89122297B3CFBD18B52A0D77E1C2BFFF5E453B956C47C7021"
-    },
-    {
-      "Name": "Show-RecoveryNotice.ps1",
-      "Role": "RecoveryNotice",
-      "Version": "1.5.4",
-      "SHA256": "F82AD34ED00E87F5430DE3B0D490B6CBBD1E0905F8EF1157888FC72D6F45D420"
-    },
-    {
-      "Name": "RepairScreen.psm1",
-      "Role": "RecoveryDisplayModule",
-      "Version": "1.5.3",
-      "SHA256": "847BD374590292E5E336C00BBA42B703906E15BE2F75DECC4BBCB80B1B0D337E"
-    }
-  ]
+﻿{
+    "SchemaVersion": 1,
+    "ManifestVersion": "3.0.24",
+    "PackageVersion": "3.0.24",
+    "GeneratedUtc": "2026-12-17T22:31:11Z",
+    "Files": [
+        {
+            "Name": "00_Update-Scripts-FromShare.ps1",
+            "Role": "Updater",
+            "Version": "4.12.7",
+            "SHA256": "BFFC95771736957920D4EE8427AFFC26FAFB17BAB8D7BC4EC9EC3000574FDE65"
+        },
+        {
+            "Name": "01_Enable_Windows_Update_Services.ps1",
+            "Role": "ManagedFile",
+            "Version": "2.8.11",
+            "SHA256": "54F5C2F6DEDBD19B06B88B629B6F6DBD9CAF2CEB57B2CF7DB6603781B824EBE1"
+        },
+        {
+            "Name": "02_Remove_User_Profiles.ps1",
+            "Role": "ManagedFile",
+            "Version": "2.5.26",
+            "SHA256": "4F0C636089BCB08D6E810D72B89C36737FF3CD474D51538F08EFFCDD286884D7"
+        },
+        {
+            "Name": "03_Weekend_Apps_Update.ps1",
+            "Role": "ManagedFile",
+            "Version": "2.3.5",
+            "SHA256": "A269AA8D23C6979D3DE1D2188C0E3BEC9F1B9944BD20EE296D35D12B2BDA5210"
+        },
+        {
+            "Name": "04_Sunday_Lab_Application_Maintenance.ps1",
+            "Role": "MaintenanceScript",
+            "Version": "1.19.25",
+            "SHA256": "F9432C685F4393A8D4EE857489BD7FED78A945BA1AC69EBF20AD6E8441A01068"
+        },
+        {
+            "Name": "05_Weekend_HP_Drivers_Update.ps1",
+            "Role": "ManagedFile",
+            "Version": "3.4.14",
+            "SHA256": "5BBF40BDFDD03FD322ECA57C56DC9409CB426135BBFA749D48D04EE867C7494C"
+        },
+        {
+            "Name": "06_Weekend_Windows_Updates.ps1",
+            "Role": "ManagedFile",
+            "Version": "2.3.7",
+            "SHA256": "811874E18EC0B7FD394A2BAD19AA46937A1B45B4DB1ADC06B90566F9F3E599C9"
+        },
+        {
+            "Name": "07_Force_Reboot_Install_Updates.ps1",
+            "Role": "ManagedFile",
+            "Version": "2.3.6",
+            "SHA256": "7027952AF37CB0D3F03E56321A1DABB7A1ABA141C6584A727BCB123A2ACF2E54"
+        },
+        {
+            "Name": "08_System_Repair.ps1",
+            "Role": "ManagedFile",
+            "Version": "4.14.7",
+            "SHA256": "A9A3A218100FB15BFA9496AB3E647565F76DC4B52B571975CF6D7ABB348921DB"
+        },
+        {
+            "Name": "09_Disable_Windows_Update_Services.ps1",
+            "Role": "ManagedFile",
+            "Version": "2.0.10",
+            "SHA256": "0D8CD821E88BE5B464BECBFFF6C97D530E9931252B824BE6295BEC67C60F2E10"
+        },
+        {
+            "Name": "10_Sync_System_Time.ps1",
+            "Role": "ManagedFile",
+            "Version": "2.0.13",
+            "SHA256": "2408075FE5EEA0349EDB414D4A42B678B579D3716D42A8D275F17BF24B66D604"
+        },
+        {
+            "Name": "14_Endpoint_Health_Inventory.ps1",
+            "Role": "ManagedFile",
+            "Version": "1.15.1",
+            "SHA256": "9DD97919CAE347CE669BDE48983404923F477919A341E3F2F99BC5A0DFC8884B"
+        },
+        {
+            "Name": "15_Sunday_Update_Closeout.ps1",
+            "Role": "MaintenanceScript",
+            "Version": "1.1.12",
+            "SHA256": "3868B1AC3708F146A758CE61E0AC1CC3B275D188F8A3C22E70823A69AC01B6A4"
+        },
+        {
+            "Name": "16_Check_Deep_Freeze_Status.ps1",
+            "Role": "ManagedFile",
+            "Version": "1.3.6",
+            "SHA256": "0DD7C7A7B134115A3FD0E81E811AC42669D9A0F0538249608F5C5A0D76D33401"
+        },
+        {
+            "Name": "Get-MaintenanceFleetStatus.ps1",
+            "Role": "ManagedFile",
+            "Version": "1.0.0",
+            "SHA256": "E2D8974A9AA5605E7F042036AA9DDAF65C71FEAB7C30140A1AC1E577DDED42D9"
+        },
+        {
+            "Name": "Invoke-MaintenanceScript.ps1",
+            "Role": "Launcher",
+            "Version": "2.3.3",
+            "SHA256": "80CF2D3C0A0E9C093BEBC5EEE7241A428BE05ADE09CDEC9C53A9A9EB785EB2AB"
+        },
+        {
+            "Name": "Maintenance.Copilot.psm1",
+            "Role": "Framework",
+            "Version": "1.2.5",
+            "SHA256": "D9AE972C4212C39CBB494EFFB55D51D433288E2630A8F7D09363528F7850549E"
+        },
+        {
+            "Name": "Maintenance.Framework.psm1",
+            "Role": "Framework",
+            "Version": "2.4.0",
+            "SHA256": "CB58F10E2FE56A038757E4FAF5C0293BFA93F0021BF35F00D9D778A17D80FC40"
+        },
+        {
+            "Name": "Maintenance.Policy.json",
+            "Role": "Policy",
+            "Version": "1.3.0",
+            "SHA256": "C4E2EF3E367995A2FEDA1DC8E2DDAA7F15FEE270DD580AE0A03BA3D2FA2D9C91"
+        },
+        {
+            "Name": "SoftwareInventory.Policy.json",
+            "Role": "Policy",
+            "Version": "1.0.0",
+            "SHA256": "473AB10A960C5F7799739635383ACE4A72B1C06E7C7D16D52BACCBCFBCBDF806"
+        },
+        {
+            "Name": "Repair-MicrosoftEdgeUpdate.ps1",
+            "Role": "Remediation",
+            "Version": "1.0.1",
+            "SHA256": "DA1FEA610DC3F2EAD8A7F9A0637FF95AC162FD06D1614C83F4A932C09EAC34B3"
+        },
+        {
+            "Name": "Repair-Windows-ComponentStore.ps1",
+            "Role": "Remediation",
+            "Version": "2.2.0",
+            "SHA256": "35717DF3E1DFD91B890A6C0A5C2DC638A8170F52F6E5F3766D30F910354F7AD6"
+        },
+        {
+            "Name": "Register-Tasks_SYSTEM.ps1",
+            "Role": "TaskRegistration",
+            "Version": "4.14.2",
+            "SHA256": "4D174679E415BA8CBA453E7FFFBA3C6B2DEB0E3576AA3F7B7F27D60E6679D2ED"
+        },
+        {
+            "Name": "Watch-RebootRecovery.ps1",
+            "Role": "RecoveryWatchdog",
+            "Version": "1.5.4",
+            "SHA256": "2DF61B8467F68AF89122297B3CFBD18B52A0D77E1C2BFFF5E453B956C47C7021"
+        },
+        {
+            "Name": "Show-RecoveryNotice.ps1",
+            "Role": "RecoveryNotice",
+            "Version": "1.5.4",
+            "SHA256": "F82AD34ED00E87F5430DE3B0D490B6CBBD1E0905F8EF1157888FC72D6F45D420"
+        },
+        {
+            "Name": "RepairScreen.psm1",
+            "Role": "RecoveryDisplayModule",
+            "Version": "1.5.3",
+            "SHA256": "847BD374590292E5E336C00BBA42B703906E15BE2F75DECC4BBCB80B1B0D337E"
+        }
+    ]
 }

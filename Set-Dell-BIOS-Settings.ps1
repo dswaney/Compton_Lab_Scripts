@@ -4,20 +4,21 @@
 .SYNOPSIS
     Verifies and configures Dell Sunday-midnight BIOS power-on and wired Wake-on-LAN.
 .DESCRIPTION
-    Version 2.3.0 uses Dell's direct agentless CIM interface. No DellBIOSProvider,
+    Version 2.4.1 uses Dell's direct agentless CIM interface. No DellBIOSProvider,
     Visual C++ installer, module replacement or network dependency is required.
     Designed for unattended elevated/SYSTEM Insight execution on each computer.
     Only incorrect settings are written. All eleven settings must pass final read-back.
     Does not prompt, reboot, update firmware, or change BitLocker/Secure Boot settings.
     A BIOS password can be supplied as a SecureString from a trusted local caller.
-    No password is embedded, requested interactively, changed, or logged.
+    Set $SetupPassword below to provision an unset admin password and require it for BIOS Setup.
+    Existing admin passwords are retained. An empty field skips password management.
     Exit 0: all desired values verified (or non-Dell skipped); 1: error/incomplete;
     2: audit found differences; 20: another instance is active.
     Reports: C:\Logs\<computer>-Dell-BIOS-Power-WOL-<run>.json/.log,
     and C:\Logs\Set-Dell-BIOS-Settings.latest.json.
     AuditOnly makes no BIOS changes but still writes local reports.
 .NOTES
-    ScriptVersion: 2.3.0
+    ScriptVersion: 2.4.1
     Source: https://downloads.dell.com/manuals/common/dell-agentless-client-manageability.pdf
 #>
 [CmdletBinding()]
@@ -25,8 +26,13 @@ param(
     [switch]$AuditOnly,
     [Security.SecureString]$BiosAdminPassword,
     [string]$LogRoot='C:\Logs',
-    [string]$StagingLogRoot='C:\Temp\Compton-DellBIOS-Logs'
+    [string]$StagingLogRoot='C:\Temp\Example-DellBIOS-Logs'
 )
+# BIOS SETUP PASSWORD: enter the password between the single quotes.
+# Double an embedded apostrophe (example: can''t). Empty skips setup protection.
+# Restrict access to the edited file: it contains the password in plain text.
+$SetupPassword = ''
+
 Set-StrictMode -Version Latest
 $ErrorActionPreference='Stop'
 $script:RunId=[guid]::NewGuid().ToString('N')
@@ -41,7 +47,33 @@ $script:DesiredBiosValues=[ordered]@{
     AutoOnHr='0'; AutoOnMn='0';
     AutoOnMon='Disabled'; AutoOnTue='Disabled'; AutoOnWed='Disabled';
     AutoOnThur='Disabled'; AutoOnFri='Disabled'; AutoOnSat='Disabled';
-    AutoOnSun='Enabled'; AutoOn='SelectDays'; WakeOnLan='LanOnly'
+    AutoOnSun='Enabled'; AutoOn='SelectDays'; WakeOnLan='LanOnly'; DeepSleepCtrl='Disabled'
+}
+
+if ($SetupPassword.Length -gt 0) {
+    $script:DesiredBiosValues['AdminSetupLockout'] = 'Enabled'
+}
+
+function Test-DellAdminPasswordSet {
+    $rows = @(Get-CimInstance -Namespace 'root\dcim\sysman\wmisecurity' -ClassName PasswordObject -Filter "NameId='Admin'" -OperationTimeoutSec 20 -ErrorAction Stop)
+    if ($rows.Count -ne 1 -or [string]$rows[0].IsPasswordSet -notin @('0','1')) {
+        throw 'Dell BIOS administrator password state is unavailable.'
+    }
+    return ([int]$rows[0].IsPasswordSet -eq 1)
+}
+
+function Install-DellAdminPassword {
+    $interfaces = @(Get-CimInstance -Namespace 'root\dcim\sysman\wmisecurity' -ClassName SecurityInterface -OperationTimeoutSec 20 -ErrorAction Stop)
+    if ($interfaces.Count -ne 1) { throw 'Expected exactly one Dell SecurityInterface.' }
+    $argsMap = @{ SecType=[uint32]0; SecHndCount=[uint32]0; SecHandle=[byte[]]@()
+                  NameId='Admin'; OldPassword=''; NewPassword=$SetupPassword }
+    try {
+        $reply = Invoke-CimMethod -InputObject $interfaces[0] -MethodName SetNewPassword -Arguments $argsMap -OperationTimeoutSec 20 -ErrorAction Stop
+    } catch { throw 'Dell BIOS administrator password creation failed during the CIM call.' }
+    if ($null -eq $reply.Status -or [int]$reply.Status -ne 0) {
+        throw ('Dell rejected administrator password creation. Firmware status: ' + $reply.Status)
+    }
+    if (!(Test-DellAdminPasswordSet)) { throw 'Dell did not confirm the administrator password was set.' }
 }
 
 function Write-Log {
@@ -155,13 +187,27 @@ function Set-DellCimAttribute {
 }
 function Invoke-DellPowerConfiguration {
     param([switch]$CheckOnly,[Security.SecureString]$Password)
-    $result=[ordered]@{ComputerName=$env:COMPUTERNAME;RunId=$script:RunId;ScriptVersion='2.3.0';StartTime=(Get-Date).ToUniversalTime().ToString('o');EndTime=$null;Model=$null;BIOSVersion=$null;Backend='DirectCIM';AuditOnly=[bool]$CheckOnly;Status='Running';Compliant=$false;SettingsChanged=0;FailureMessage=$null;Settings=@()}
+    $result=[ordered]@{ComputerName=$env:COMPUTERNAME;RunId=$script:RunId;ScriptVersion='2.4.1';StartTime=(Get-Date).ToUniversalTime().ToString('o');EndTime=$null;Model=$null;BIOSVersion=$null;Backend='DirectCIM';AuditOnly=[bool]$CheckOnly;Status='Running';Compliant=$false;AdminPasswordState='NotRequested';SettingsChanged=0;FailureMessage=$null;Settings=@()}
     [byte[]]$passwordBytes=@()
     try {
         $system=Get-CimInstance -ClassName Win32_ComputerSystem -OperationTimeoutSec 20 -ErrorAction Stop
         $result.ComputerName=[string]$system.Name;$result.Model=[string]$system.Model
         if([string]$system.Manufacturer -notmatch 'Dell'){$result.Status='SkippedNonDell';return $result}
         $result.BIOSVersion=[string](Get-CimInstance -ClassName Win32_BIOS -OperationTimeoutSec 20 -ErrorAction Stop).SMBIOSBIOSVersion
+        if ($SetupPassword.Length -gt 0) {
+            if (Test-DellAdminPasswordSet) {
+                $result.AdminPasswordState = 'AlreadySet'
+            } elseif ($CheckOnly) {
+                $result.AdminPasswordState = 'NeedsPassword'
+            } else {
+                Install-DellAdminPassword
+                $result.AdminPasswordState = 'CreatedAndVerified'
+            }
+            Write-Log -Message ('BIOS administrator password: ' + $result.AdminPasswordState)
+            if (!$CheckOnly -and ($null -eq $Password -or $result.AdminPasswordState -eq 'CreatedAndVerified')) {
+                $Password = ConvertTo-SecureString -String $SetupPassword -AsPlainText -Force
+            }
+        }
         $attributes=Get-DellCimAttributes
         $plan=@(New-DellBiosPlan -Attributes $attributes);$result.Settings=$plan
         foreach($entry in $plan){Write-Log -Message ("{0}: before={1}; desired={2}; status={3}" -f $entry.Name,$entry.Before,$entry.Desired,$entry.Status)}
@@ -205,8 +251,8 @@ function Invoke-DellPowerConfiguration {
             if($entry.After -ieq $entry.Desired -and $entry.Status -eq 'AlreadyCompliant'){Write-Log -Level OK -Message ('Already correct: '+$entry.Name+'='+$entry.After)}
         }
         $bad=@($plan|Where-Object {$_.After -ine $_.Desired -or $_.Status -eq 'Failed'})
-        $result.Compliant=($bad.Count -eq 0)
-        if($result.Compliant){$result.Status='Verified';Write-Log -Level OK -Message 'All BIOS settings verified: Sunday 00:00 only; WakeOnLan=LanOnly.'}
+        $result.Compliant=($bad.Count -eq 0 -and $result.AdminPasswordState -ne 'NeedsPassword')
+        if($result.Compliant){$result.Status='Verified';Write-Log -Level OK -Message 'All BIOS settings verified: Sunday 00:00 only; WakeOnLan=LanOnly; DeepSleepCtrl=Disabled.'}
         elseif($CheckOnly){$result.Status='NeedsChanges';Write-Log -Level WARN -Message 'Audit found BIOS settings requiring correction.'}
         else{$result.Status='Incomplete';$result.FailureMessage='One or more BIOS settings failed or remain incorrect.'}
     }catch{$result.Status='Failed';$result.FailureMessage=$_.Exception.Message;Write-Log -Level ERROR -Message $result.FailureMessage}
@@ -217,9 +263,9 @@ function Invoke-DellPowerConfiguration {
 $mutex=$null;$held=$false;$exitCode=1
 try {
     foreach($directory in @($LogRoot,$StagingLogRoot)){if(!(Test-Path -LiteralPath $directory -PathType Container)){New-Item -Path $directory -ItemType Directory -Force|Out-Null}}
-    Write-Log -Message ('Starting Dell BIOS power configuration. ScriptVersion=2.3.0; Backend=DirectCIM; ScriptPath='+$PSCommandPath)
+    Write-Log -Message ('Starting Dell BIOS power configuration. ScriptVersion=2.4.1; Backend=DirectCIM; ScriptPath='+$PSCommandPath)
     if(![Environment]::Is64BitProcess -and [Environment]::Is64BitOperatingSystem){throw 'Use native 64-bit Windows PowerShell for this script.'}
-    $mutex=New-Object Threading.Mutex($false,'Global\Compton_DellBiosPowerConfiguration')
+    $mutex=New-Object Threading.Mutex($false,'Global\Example_DellBiosPowerConfiguration')
     try{$held=$mutex.WaitOne(0)}catch [Threading.AbandonedMutexException]{$held=$true}
     if(!$held){$exitCode=20;throw 'Another Dell BIOS power configuration process is running.'}
     $result=Invoke-DellPowerConfiguration -CheckOnly:$AuditOnly -Password $BiosAdminPassword

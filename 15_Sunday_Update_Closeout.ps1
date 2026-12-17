@@ -1,8 +1,10 @@
 ﻿# TechConsoleForcePatch: 1.0.0
 #requires -Version 5.1
 #requires -RunAsAdministrator
-# ScriptVersion: 1.1.8
-# LastUpdated: 2026-11-02
+# ScriptVersion: 1.1.12
+# Deep Freeze: check live status, and protection drivers.
+# Changes: Record visible security and critical offers during the existing closeout scan.
+# LastUpdated: 2026-12-15
 # Changes: v1.1.7 uses unique per-run logs and retries temporary log sharing violations.
 # Previous: Manual -Force bypasses the closeout calendar gate; thaw/servicing/Secure Boot safeguards remain.
 # Previous: Bounded servicing assessment replaces process-presence-only closeout block.
@@ -12,9 +14,56 @@
 param([string]$ScriptsRoot='C:\Scripts',[switch]$VerifyOnly,[string]$LogDirectory='C:\Logs',[switch]$SecureBootOnly,[switch]$SecureBootAuditOnly,[switch]$SecureBootStartup,[switch]$Force)
 $ErrorActionPreference='Stop'
 New-Item -Path $LogDirectory -ItemType Directory -Force|Out-Null
-$start=Get-Date;$result=[ordered]@{ComputerName=$env:COMPUTERNAME;ScriptVersion='1.1.8';StartTime=$start.ToString('o');Status='Running';ReadyToFreeze=$false;RemainingUpdates=$null;RebootRequired=$null;FailureMessage=$null;FreezeScheduleControlled=$false;ForceRequested=[bool]$Force}
+$start=Get-Date;$result=[ordered]@{ComputerName=$env:COMPUTERNAME;ScriptVersion='1.1.12';StartTime=$start.ToString('o');Status='Running';ReadyToFreeze=$false;RemainingUpdates=$null;RebootRequired=$null;FailureMessage=$null;FreezeScheduleControlled=$false;ForceRequested=[bool]$Force}
 $logRunId=[guid]::NewGuid().ToString('N')
 $log=Join-Path $LogDirectory ($env:COMPUTERNAME+'-15_Sunday_Update_Closeout-'+$start.ToString('yyyyMMdd-HHmmss')+'-'+$PID+'-'+$logRunId+'.log')
+# Phase 4.10. Observation only. Never schedule a repair from this function.
+function Get-CCFilesystem410 {
+    param([switch]$History)
+    $s=[ordered]@{Utc=[datetime]::UtcNow.ToString('o'); State='Unknown'; Reason='C: unavailable'; Dirty=$null; Boot='Unknown'; Repair='No attempt recorded'}
+    try {
+        $vol=Get-CimInstance -ClassName Win32_Volume -Filter "DriveLetter='C:'" -OperationTimeoutSec 10 -ErrorAction Stop
+        if ($null -ne $vol.DirtyBitSet) { $s.Dirty=[bool]$vol.DirtyBitSet }
+    } catch {}
+    $health='Unknown'; $op='Unknown'
+    try {
+        $v=Get-Volume -DriveLetter C -ErrorAction Stop
+        $health=[string]$v.HealthStatus
+        $op=($v.OperationalStatus -join ', ')
+    } catch {}
+    try {
+        $boot=(Get-ItemProperty -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager' -Name BootExecute -ErrorAction Stop).BootExecute
+        if ($boot) {
+            $s.Boot='No explicit C: check seen'
+            if (@($boot | Where-Object {$_ -match '\bautochk\b.*\bC:' -and $_ -notmatch '/k:'}).Count) { $s.Boot='Explicit C: autochk entry' }
+        }
+    } catch {}
+    $s.Reason="C: $health / $op"
+    if ($op -match 'Spot\s*Fix|Full\s*Repair|Repair\s*Needed' -or $health -eq 'Unhealthy') { $s.State='Attention' }
+    elseif ($s.Dirty -eq $true -or $health -eq 'Warning' -or $op -match 'Scan\s*Needed' -or $s.Boot -like 'Explicit*') { $s.State='Review' }
+    elseif ($s.Dirty -eq $false -and $health -eq 'Healthy' -and $op -eq 'OK') { $s.State='Clear' }
+    if ($s.Dirty -eq $true) { $s.Reason+=' / dirty' }
+    elseif ($null -eq $s.Dirty) { $s.Reason+=' / dirty bit unavailable' }
+    if ($History) {
+        $s['Collected']=$false
+        try {
+            $xpath="*[System[(Provider[@Name='Ntfs'] or Provider[@Name='Microsoft-Windows-Ntfs']) and (EventID=55 or EventID=98) and (Level=1 or Level=2 or Level=3) and TimeCreated[timediff(@SystemTime) <= 1209600000]]]"
+            $hits=@(Get-WinEvent -LogName System -FilterXPath $xpath -MaxEvents 65 -ErrorAction Stop)
+            $s['Limited']=($hits.Count -gt 64)
+            $s['Events']=@(foreach ($e in ($hits | Select-Object -First 64)) {
+                $m=[string]$e.Message
+                $hint=''
+                if ($m -match '\bvolume\s+([a-z]:)') { $hint='Volume '+$Matches[1] }
+                if ($m -match 'spot\s*fix') { $hint+=' Spot Fix' }
+                if ($m -match '\\Windows\\WinSxS\\Temp\\InFlight') { $hint+=' \Windows\WinSxS\Temp\InFlight' }
+                [ordered]@{Id=$e.Id;Utc=$e.TimeCreated.ToUniversalTime().ToString('o');Hint=$hint;Level=$e.Level}
+            })
+            $s.Collected=$true
+        } catch { if ($_.FullyQualifiedErrorId -match 'NoMatchingEventsFound') { $s.Collected=$true } }
+    }
+    return $s
+}
+
 function Log([string]$Text){
  $line=(Get-Date -Format s)+' '+$Text
  # Shared append allows log readers; unique names prevent separate runs colliding.
@@ -34,20 +83,67 @@ function Log([string]$Text){
  }
  Write-Host $line
 }
+function Get-CCFreeze41 {
+    $script:FreezeNote='DFC unavailable'
+    $script:Dfc421=$null
+    $script:Exit421=$null
+    $found=$false
+    try {
+        if (![Environment]::Is64BitProcess) {throw 'Use 64-bit Windows PowerShell'}
+        $dirs=@("$env:ProgramFiles\Faronics\Deep Freeze","$env:SystemDrive\Program Files (x86)\Faronics\Deep Freeze")
+        $files=@("$env:WINDIR\SysWOW64\DFC.exe","$env:WINDIR\System32\DFC.exe") + @($dirs | ForEach-Object {"$_\Install C-0\DFC.exe";"$_\DFC.exe"})
+        foreach ($file in $files) {
+            if (!(Test-Path -LiteralPath $file -PathType Leaf -ErrorAction Stop)) {continue}
+            $script:Dfc421=$file
+            $found=$true
+            try {
+                $p=Start-Process -FilePath $file -ArgumentList 'get /ISFROZEN' -PassThru -WindowStyle Hidden -ErrorAction Stop
+                try {
+                    $null=$p.Handle
+                    if (!$p.WaitForExit(8000)) {throw 'DFC timed out'}
+                    $p.Refresh()
+                    $code=$p.ExitCode
+                    $script:Exit421=$code
+                    if ($null -eq $code) {throw 'No DFC exit code'}
+                    $script:FreezeNote="DFC exit $code"
+                    if ($code -eq 0) {return 'Thawed'}
+                    if ($code -eq 1) {return 'Frozen'}
+                } finally {$p.Dispose()}
+            } catch {$script:FreezeNote=$_.Exception.Message}
+            break
+        }
+        $full=$false
+        $reason='Protection components detected without a usable DFC status'
+        $pattern='DeepFrz|DfDisk|FarDisk|DFVol'
+        $drivers=@(Get-CimInstance -ClassName Win32_SystemDriver -OperationTimeoutSec 15 -ErrorAction Stop)
+        if (!$drivers.Count) {throw 'Driver inventory returned no records'}
+        foreach ($driver in $drivers) {
+            if ($driver.Name -match "^($pattern)" -or "$($driver.DisplayName) $($driver.PathName)" -match "Deep\s*Freez|$pattern") {
+                $full=$true
+                $reason="Protection driver $($driver.Name) detected without a usable DFC status"
+            }
+        }
+        foreach ($file in (Get-ChildItem -LiteralPath "$env:WINDIR\System32\drivers" -Filter '*.sys' -ErrorAction Stop)) {
+            if ($file.Name -match "^($pattern)") {$full=$true;$reason="Protection driver file $($file.Name) found"}
+        }
+        foreach ($entry in (Get-ChildItem -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Services' -ErrorAction Stop)) {
+            if ($entry.PSChildName -match "^($pattern)") {$full=$true;$reason="Protection driver registration $($entry.PSChildName) found"}
+        }
+        foreach ($dir in $dirs) {
+            if (Test-Path -LiteralPath "$dir\Install C-0\FrzState2k.exe" -PathType Leaf -ErrorAction Stop) {$full=$true;$reason='FrzState2k.exe present without a usable DFC status'}
+        }
+        if ($found) {return 'Unknown'}
+        if ($full) {$script:FreezeNote=$reason;return 'Unknown'}
+        $script:FreezeNote='No DFC or Deep Freeze protection markers detected'
+        return 'NotInstalled'
+    } catch {$script:FreezeNote=$_.Exception.Message;return 'Unknown'}
+}
 function Test-Window {
  $now=Get-Date
  if(!$Force -and ($now.DayOfWeek -ne 'Sunday' -or $now.TimeOfDay -ge [timespan]'20:45:00')){throw 'Outside Sunday closeout window; no update or reboot action permitted.'}
- $df=@(Get-CimInstance Win32_Service -ErrorAction Stop|Where-Object Name -in @('DFServ','DeepFrz'))
- $driver=@(Get-CimInstance Win32_SystemDriver -ErrorAction Stop|Where-Object Name -match '^(DfDiskLo|DeepFrz)')
- if($df.Count -or $driver.Count){
-  $paths=@("$env:WINDIR\System32\DFC.exe","$env:WINDIR\SysWOW64\DFC.exe","${env:ProgramFiles(x86)}\Faronics\Deep Freeze\Install C-0\DFC.exe")
-  $exe=$paths|Where-Object {Test-Path -LiteralPath $_}|Select-Object -First 1
-  if(!$exe){throw 'Deep Freeze detected; DFC state query unavailable. Closeout deferred.'}
-  $p=Start-Process -FilePath $exe -ArgumentList @('get','/ISFROZEN') -PassThru -WindowStyle Hidden
-  if(!$p.WaitForExit(10000)){try{$p.Kill()}catch{};throw 'Deep Freeze state query timed out.'}
-  $p.Refresh();$code=$p.ExitCode;$p.Dispose()
-  if($code -ne 0){throw "Deep Freeze is frozen or unknown (DFC=$code); closeout deferred."}
- }
+    $df421=Get-CCFreeze41
+    if ($df421 -notin 'Thawed','NotInstalled') {throw "Deep Freeze $df421 ($script:FreezeNote)"}
+
 }
 function Run-Script([string]$Name,[string[]]$Extra=@()){
  Test-Window
@@ -205,7 +301,7 @@ function Assert-SecureBootWindow($Policy,[switch]$NewUpdate) {
  if($NewUpdate -and $now.TimeOfDay -ge [timespan]::Parse([string]$Policy.LatestStart)){throw 'Too late to begin a new Secure Boot update this Sunday.'}
 }
 function Initialize-SecureBootStateDirectory {
- $dir=Join-Path $env:ProgramData 'Compton-SecureBootMaintenance'
+ $dir=Join-Path $env:ProgramData 'Example-SecureBootMaintenance'
  if(Test-Path -LiteralPath $dir){
   $item=Get-Item -LiteralPath $dir -Force
   if($item.Attributes -band [IO.FileAttributes]::ReparsePoint){throw 'Secure Boot state directory must not be a reparse point.'}
@@ -235,10 +331,10 @@ function Register-SecureBootResumeTask {
  $deadline=New-ScheduledTaskTrigger -Daily -At '20:15'
  $settings=New-ScheduledTaskSettingsSet -ExecutionTimeLimit (New-TimeSpan -Minutes 10) -MultipleInstances IgnoreNew
  $principal=New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount -RunLevel Highest
- Register-ScheduledTask -TaskName 'Compton Secure Boot Update Resume' -Action $action -Trigger @($trigger,$deadline) -Settings $settings -Principal $principal -Force|Out-Null
+ Register-ScheduledTask -TaskName 'Example Secure Boot Update Resume' -Action $action -Trigger @($trigger,$deadline) -Settings $settings -Principal $principal -Force|Out-Null
 }
 function Remove-SecureBootResumeTask {
- if(Get-ScheduledTask -TaskName 'Compton Secure Boot Update Resume' -ErrorAction SilentlyContinue){Unregister-ScheduledTask -TaskName 'Compton Secure Boot Update Resume' -Confirm:$false -ErrorAction Stop}
+ if(Get-ScheduledTask -TaskName 'Example Secure Boot Update Resume' -ErrorAction SilentlyContinue){Unregister-ScheduledTask -TaskName 'Example Secure Boot Update Resume' -Confirm:$false -ErrorAction Stop}
 }
 function Resume-OwnedSecureBootProtection($State,[string]$StatePath) {
  if($State -and $State.OwnsSuspension){
@@ -260,12 +356,12 @@ function Request-SecureBootReboot($State,$Policy,[string]$StatePath) {
  $State.RebootsRequested=[int]$State.RebootsRequested+1;$State.LastRequestedBoot=$boot
  Save-SecureBootState $State $StatePath
  Assert-SecureBootWindow $Policy
- & "$env:WINDIR\System32\shutdown.exe" /r /t 30 /c 'Compton Sunday Secure Boot certificate maintenance'|Out-Null
+ & "$env:WINDIR\System32\shutdown.exe" /r /t 30 /c 'Example Sunday Secure Boot certificate maintenance'|Out-Null
  if($LASTEXITCODE -ne 0){throw "Secure Boot reboot request failed: $LASTEXITCODE"}
  return 'RebootRequested'
 }
 function Invoke-SecureBootMaintenance {
- $report=[ordered]@{EventType='maintenance.secure_boot';ComputerName=$env:COMPUTERNAME;ScriptName='15_Sunday_Update_Closeout.ps1';ScriptVersion='1.1.8';'@timestamp'=(Get-Date).ToUniversalTime().ToString('o');Status='Checking';Ready=$false;Message=$null;Snapshot=$null;BitLockerProtection=$null;DeepFreezeVersion=$null;Phase=$null;RebootsRequested=0;FreezeScheduleControlled=$false}
+ $report=[ordered]@{EventType='maintenance.secure_boot';ComputerName=$env:COMPUTERNAME;ScriptName='15_Sunday_Update_Closeout.ps1';ScriptVersion='1.1.12';'@timestamp'=(Get-Date).ToUniversalTime().ToString('o');Status='Checking';Ready=$false;Message=$null;Snapshot=$null;BitLockerProtection=$null;DeepFreezeVersion=$null;Phase=$null;RebootsRequested=0;FreezeScheduleControlled=$false}
  $state=$null;$statePath=$null;$held=$false;$mutex=$null
  try{
   if(![Environment]::Is64BitProcess -and [Environment]::Is64BitOperatingSystem){throw 'Run the coordinator in native 64-bit Windows PowerShell.'}
@@ -280,11 +376,10 @@ function Invoke-SecureBootMaintenance {
   $encrypted=([string]$volume.VolumeStatus -ne 'FullyDecrypted')
   if($encrypted -and [string]$volume.VolumeStatus -ne 'FullyEncrypted'){throw 'Encryption/decryption is in progress; defer Secure Boot servicing.'}
   $dfPath=Join-Path $env:WINDIR 'System32\drivers\DeepFrz.sys'
-  $dfServices=@(Get-CimInstance Win32_Service -ErrorAction Stop|Where-Object Name -in @('DFServ','DeepFrz'))
-  $dfDrivers=@(Get-CimInstance Win32_SystemDriver -ErrorAction Stop|Where-Object Name -match '^(DfDiskLo|DeepFrz)')
-  $dfDetected=((Test-Path -LiteralPath $dfPath) -or $dfServices.Count -gt 0 -or $dfDrivers.Count -gt 0)
+  $df421=Get-CCFreeze41
+  $dfDetected=$df421 -notin 'NotInstalled'
   if(Test-Path -LiteralPath $dfPath){$report.DeepFreezeVersion=((Get-Item -LiteralPath $dfPath).VersionInfo.FileVersion -replace ',\s*','.').Trim()}
-  $existing=Join-Path $env:ProgramData 'Compton-SecureBootMaintenance\state.json'
+  $existing=Join-Path $env:ProgramData 'Example-SecureBootMaintenance\state.json'
   # Audit mode never takes ownership, changes protection, starts tasks, or writes update flags.
   if($SecureBootAuditOnly){
    if(Test-Path -LiteralPath $existing){$report.Status='Audit_PendingState';$report.Message='An earlier maintenance transaction exists; inspect normal coordinator output.'}
@@ -296,7 +391,7 @@ function Invoke-SecureBootMaintenance {
    else{$report.Status='NeedsUpdate'}
    return $report
   }
-  $mutex=New-Object Threading.Mutex($false,'Global\Compton_SecureBootMaintenance')
+  $mutex=New-Object Threading.Mutex($false,'Global\Example_SecureBootMaintenance')
   try{$held=$mutex.WaitOne(0)}catch [Threading.AbandonedMutexException]{$held=$true}
   if(!$held){throw 'Another Secure Boot coordinator is running.'}
   $stateDir=Initialize-SecureBootStateDirectory;$statePath=Join-Path $stateDir 'state.json'
@@ -437,6 +532,29 @@ try{
   $scan=$searcher.Search("IsInstalled=0 and IsHidden=0 and Type='Software'")
   if([int]$scan.ResultCode -ne 2){throw "Final update scan was not successful: ResultCode=$($scan.ResultCode)"}
   $result.RemainingUpdates=$scan.Updates.Count
+  try {
+   $result['VisibleScanUtc']=[datetime]::UtcNow.ToString('o')
+
+            $items=@()
+            $critical=0; $security=0
+            for($i=0;$i -lt $scan.Updates.Count;$i++) {
+                $u=$scan.Updates.Item($i)
+                $ids=@(for($j=0;$j -lt $u.Categories.Count;$j++) { [string]$u.Categories.Item($j).CategoryID })
+                $c=$ids -contains 'E6CF1350-C01B-414D-A61F-263D14D133B4'
+                $sec=$ids -contains '0FA1201D-4330-4FA8-8AE9-B877473B6441'
+                if($c){$critical++}
+                if($sec){$security++}
+                if($c -or $sec){
+                    $kb=@(for($j=0;$j -lt $u.KBArticleIDs.Count;$j++){[string]$u.KBArticleIDs.Item($j)})
+                    $items += [pscustomobject]@{Title=[string]$u.Title;KBs=$kb;UpdateId=[string]$u.Identity.UpdateID;Security=$sec;Critical=$c;Hidden=[bool]$u.IsHidden;Severity=[string]$u.MsrcSeverity}
+                }
+            }
+
+   $result['VisibleSecurityCount']=$security
+   $result['VisibleCriticalCount']=$critical
+   $result['VisibleMissingItems']=$items
+  } catch { $result['VisibleScanError']=$_.Exception.Message }
+
   Test-Window
   $result.RebootRequired=Servicing-RebootRequired
   $servicing=$null
@@ -466,6 +584,12 @@ try{
    Test-Window
    if(Servicing-RebootRequired){$result.Status='RebootStillRequired'}elseif(!$secureBootResult.Ready){throw ('Secure Boot verification incomplete: '+$secureBootResult.Status+'; '+$secureBootResult.Message)}elseif(!(Get-SecureBootSnapshot).Complete){throw 'Secure Boot completion changed during closeout.'}else{$result.Status='ReadyToFreeze';$result.ReadyToFreeze=$true}
   }
+ }
+ $fs=Get-CCFilesystem410
+ $result['Filesystem410']=($fs | ConvertTo-Json -Compress)
+ if ($result.ReadyToFreeze -and $fs.State -in @('Attention','Review')) {
+    $result.ReadyToFreeze=$false
+    $result.Status='FilesystemReviewRequired'
  }
  Log "Status=$($result.Status); ReadyToFreeze=$($result.ReadyToFreeze). External freeze schedule is not controlled."
 }catch{if($result.Status -ne 'RebootStillRequired'){$result.Status='VerificationFailed'};$result.FailureMessage=$_.Exception.Message;Log $_.Exception.Message}

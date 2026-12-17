@@ -1,16 +1,18 @@
-# TechConsoleForcePatch: 1.0.0
+﻿# TechConsoleForcePatch: 1.0.0
+# ScriptVersion: 1.3.6
+# Deep Freeze: check live status, and protection drivers.
 #requires -Version 5.1
 <#
 .SYNOPSIS
     Checks Faronics Deep Freeze state and writes one Elastic-friendly JSON event file per run.
 .NOTES
     Script: 16_Check_Deep_Freeze_Status.ps1
-    Version: 1.3.1
+    Version: 1.3.6
     Updated: 2026-09-09
     Changes: 1.3.0 tracks the first observation of the current state and publishes
              ThawedSinceUtc, ThawedForDays, ThawedForHours, PreviousState, and
              StateChanged fields for an Elastic/Kibana latest-state dashboard.
-             Systems without DFC.exe publish Installed=false/NotInstalled so a
+             Systems without protection publish Installed=false/NotInstalled so a
              latest-state dashboard can remove stale prior records, while its
              Installed=true filter excludes those computers from all totals.
              1.2.2 adds unified Maintenance-Telemetry.ndjson and latest-event telemetry while preserving the existing atomic Deep Freeze JSON events.
@@ -25,10 +27,10 @@ Set-StrictMode -Version 2.0
 $ErrorActionPreference = 'Stop'
 
 $ScriptName = '16_Check_Deep_Freeze_Status.ps1'
-$ScriptVersion = '1.3.1'
+$ScriptVersion = '1.3.6'
 $LogDirectory = 'C:\Logs'
 $DeepFreezeLogDirectory = Join-Path $LogDirectory 'DeepFreeze'
-$DeepFreezeStateDirectory = Join-Path $env:ProgramData 'Compton\DeepFreeze'
+$DeepFreezeStateDirectory = Join-Path $env:ProgramData 'Example\DeepFreeze'
 $DeepFreezeStatePath = Join-Path $DeepFreezeStateDirectory '16_Check_Deep_Freeze_Status.state.json'
 $ComputerName = $env:COMPUTERNAME
 $RunId = [guid]::NewGuid().ToString()
@@ -39,6 +41,53 @@ $StartTime = Get-Date
 $script:CurrentStage = 'Initialization'
 $dfcPath = $null
 
+
+# Phase 4.10. Observation only. Never schedule a repair from this function.
+function Get-CCFilesystem410 {
+    param([switch]$History)
+    $s=[ordered]@{Utc=[datetime]::UtcNow.ToString('o'); State='Unknown'; Reason='C: unavailable'; Dirty=$null; Boot='Unknown'; Repair='No attempt recorded'}
+    try {
+        $vol=Get-CimInstance -ClassName Win32_Volume -Filter "DriveLetter='C:'" -OperationTimeoutSec 10 -ErrorAction Stop
+        if ($null -ne $vol.DirtyBitSet) { $s.Dirty=[bool]$vol.DirtyBitSet }
+    } catch {}
+    $health='Unknown'; $op='Unknown'
+    try {
+        $v=Get-Volume -DriveLetter C -ErrorAction Stop
+        $health=[string]$v.HealthStatus
+        $op=($v.OperationalStatus -join ', ')
+    } catch {}
+    try {
+        $boot=(Get-ItemProperty -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager' -Name BootExecute -ErrorAction Stop).BootExecute
+        if ($boot) {
+            $s.Boot='No explicit C: check seen'
+            if (@($boot | Where-Object {$_ -match '\bautochk\b.*\bC:' -and $_ -notmatch '/k:'}).Count) { $s.Boot='Explicit C: autochk entry' }
+        }
+    } catch {}
+    $s.Reason="C: $health / $op"
+    if ($op -match 'Spot\s*Fix|Full\s*Repair|Repair\s*Needed' -or $health -eq 'Unhealthy') { $s.State='Attention' }
+    elseif ($s.Dirty -eq $true -or $health -eq 'Warning' -or $op -match 'Scan\s*Needed' -or $s.Boot -like 'Explicit*') { $s.State='Review' }
+    elseif ($s.Dirty -eq $false -and $health -eq 'Healthy' -and $op -eq 'OK') { $s.State='Clear' }
+    if ($s.Dirty -eq $true) { $s.Reason+=' / dirty' }
+    elseif ($null -eq $s.Dirty) { $s.Reason+=' / dirty bit unavailable' }
+    if ($History) {
+        $s['Collected']=$false
+        try {
+            $xpath="*[System[(Provider[@Name='Ntfs'] or Provider[@Name='Microsoft-Windows-Ntfs']) and (EventID=55 or EventID=98) and (Level=1 or Level=2 or Level=3) and TimeCreated[timediff(@SystemTime) <= 1209600000]]]"
+            $hits=@(Get-WinEvent -LogName System -FilterXPath $xpath -MaxEvents 65 -ErrorAction Stop)
+            $s['Limited']=($hits.Count -gt 64)
+            $s['Events']=@(foreach ($e in ($hits | Select-Object -First 64)) {
+                $m=[string]$e.Message
+                $hint=''
+                if ($m -match '\bvolume\s+([a-z]:)') { $hint='Volume '+$Matches[1] }
+                if ($m -match 'spot\s*fix') { $hint+=' Spot Fix' }
+                if ($m -match '\\Windows\\WinSxS\\Temp\\InFlight') { $hint+=' \Windows\WinSxS\Temp\InFlight' }
+                [ordered]@{Id=$e.Id;Utc=$e.TimeCreated.ToUniversalTime().ToString('o');Hint=$hint;Level=$e.Level}
+            })
+            $s.Collected=$true
+        } catch { if ($_.FullyQualifiedErrorId -match 'NoMatchingEventsFound') { $s.Collected=$true } }
+    }
+    return $s
+}
 
 function New-StringArrayForJson {
     [CmdletBinding()]
@@ -158,6 +207,38 @@ function Remove-ExpiredDeepFreezeLogs {
         Remove-Item -Force -ErrorAction SilentlyContinue
 }
 
+
+function Get-UpdateBootEvidence {
+    try {
+        $os=Get-CimInstance Win32_OperatingSystem -ErrorAction Stop
+        $boot=$os.LastBootUpTime.ToUniversalTime()
+        $data=[ordered]@{BootUtc=$boot.ToString('o');State='NoRecentRun';AfterRun=$null;RunId=$null;MatchedKBs=@();UnconfirmedKBs=@();PendingNow=$null}
+        try { $data.PendingNow=[bool](New-Object -ComObject Microsoft.Update.SystemInfo).RebootRequired } catch {}
+        $file='C:\Logs\06_Weekend_Windows_Updates.latest.json'
+        if(!(Test-Path -LiteralPath $file)){return $data}
+        $r=Get-Content -Raw -LiteralPath $file | ConvertFrom-Json
+        $t=[datetimeoffset]::Parse($r.EndTime).UtcDateTime
+        if($r.ComputerName -ne $env:COMPUTERNAME -or $t -lt [datetime]::UtcNow.AddDays(-7) -or $t -gt [datetime]::UtcNow){return $data}
+        $data.RunId=[string]$r.RunId
+        $data.AfterRun=($boot -gt $t)
+        $data['RebootInitiated']=$r.RebootInitiated
+        $data['RunEndUtc']=$t.ToString('o')
+        $data.State='NoLaterBoot'
+        if($data.AfterRun){
+            $data.State='LaterBoot'
+            $want=@([regex]::Matches(($r.InstalledKBs -join ' '),'(?i)\b(?:KB)?(\d{6,8})\b') | ForEach-Object { 'KB'+$_.Groups[1].Value } | Sort-Object -Unique)
+            if($want.Count){
+                $data.State='HotfixQueryUnavailable'
+                $have=@(Get-HotFix -ErrorAction Stop | Select-Object -ExpandProperty HotFixID)
+                $data.MatchedKBs=@($want | Where-Object { $_ -in $have })
+                $data.UnconfirmedKBs=@($want | Where-Object { $_ -notin $have })
+                $data.State=if($data.UnconfirmedKBs.Count){'IncompleteHotfixEvidence'}else{'AllListedHotfixesObserved'}
+            }
+        }
+        return $data
+    } catch { return [ordered]@{State='Unavailable';Reason=$_.Exception.Message} }
+}
+
 function Write-DeepFreezeLog {
     param(
         [ValidateSet('INFO','WARN','ERROR')][string]$Level,
@@ -240,6 +321,11 @@ function Write-DeepFreezeLog {
     }
     catch { }
 
+    $monday415=Get-CCFilesystem410
+    $monday415['Freeze415']=$State
+    $monday415['Phase415']='Monday'
+    $monday415['Slot4153']='16'
+    try{$monday415['BootUtc']=(Get-CimInstance Win32_OperatingSystem -ErrorAction Stop).LastBootUpTime.ToUniversalTime().ToString('o')}catch{}
     $maintenanceEvent = [ordered]@{
         '@timestamp'    = $eventTime.ToUniversalTime().ToString('o')
         EventType       = 'maintenance.deep_freeze'
@@ -258,6 +344,9 @@ function Write-DeepFreezeLog {
         FailureStage    = $FailureStage
         FailureMessage  = if ($ScriptExitCode -ne 0) { $Message } else { $null }
 
+        ObservedFreezeState = $State
+        Filesystem410 = ($monday415 | ConvertTo-Json -Compress)
+        UpdateBootEvidence = (Get-UpdateBootEvidence)
         DeepFreeze = [ordered]@{
             Installed     = $Installed
             State         = $State
@@ -289,22 +378,66 @@ function Write-DeepFreezeLog {
     Write-Host ('Maintenance telemetry: {0}' -f $TelemetryPath)
 }
 
-function Find-DfcExecutable {
-    foreach ($candidate in @("$env:WINDIR\SysWOW64\DFC.exe","$env:WINDIR\System32\DFC.exe")) {
-        if (Test-Path -LiteralPath $candidate -PathType Leaf) { return $candidate }
-    }
-    $cmd = Get-Command 'DFC.exe' -ErrorAction SilentlyContinue
-    if ($cmd) { return $cmd.Source }
-    return $null
+function Get-CCFreeze41 {
+    $script:FreezeNote='DFC unavailable'
+    $script:Dfc421=$null
+    $script:Exit421=$null
+    $found=$false
+    try {
+        if (![Environment]::Is64BitProcess) {throw 'Use 64-bit Windows PowerShell'}
+        $dirs=@("$env:ProgramFiles\Faronics\Deep Freeze","$env:SystemDrive\Program Files (x86)\Faronics\Deep Freeze")
+        $files=@("$env:WINDIR\SysWOW64\DFC.exe","$env:WINDIR\System32\DFC.exe") + @($dirs | ForEach-Object {"$_\Install C-0\DFC.exe";"$_\DFC.exe"})
+        foreach ($file in $files) {
+            if (!(Test-Path -LiteralPath $file -PathType Leaf -ErrorAction Stop)) {continue}
+            $script:Dfc421=$file
+            $found=$true
+            try {
+                $p=Start-Process -FilePath $file -ArgumentList 'get /ISFROZEN' -PassThru -WindowStyle Hidden -ErrorAction Stop
+                try {
+                    $null=$p.Handle
+                    if (!$p.WaitForExit(8000)) {throw 'DFC timed out'}
+                    $p.Refresh()
+                    $code=$p.ExitCode
+                    $script:Exit421=$code
+                    if ($null -eq $code) {throw 'No DFC exit code'}
+                    $script:FreezeNote="DFC exit $code"
+                    if ($code -eq 0) {return 'Thawed'}
+                    if ($code -eq 1) {return 'Frozen'}
+                } finally {$p.Dispose()}
+            } catch {$script:FreezeNote=$_.Exception.Message}
+            break
+        }
+        $full=$false
+        $reason='Protection components detected without a usable DFC status'
+        $pattern='DeepFrz|DfDisk|FarDisk|DFVol'
+        $drivers=@(Get-CimInstance -ClassName Win32_SystemDriver -OperationTimeoutSec 15 -ErrorAction Stop)
+        if (!$drivers.Count) {throw 'Driver inventory returned no records'}
+        foreach ($driver in $drivers) {
+            if ($driver.Name -match "^($pattern)" -or "$($driver.DisplayName) $($driver.PathName)" -match "Deep\s*Freez|$pattern") {
+                $full=$true
+                $reason="Protection driver $($driver.Name) detected without a usable DFC status"
+            }
+        }
+        foreach ($file in (Get-ChildItem -LiteralPath "$env:WINDIR\System32\drivers" -Filter '*.sys' -ErrorAction Stop)) {
+            if ($file.Name -match "^($pattern)") {$full=$true;$reason="Protection driver file $($file.Name) found"}
+        }
+        foreach ($entry in (Get-ChildItem -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Services' -ErrorAction Stop)) {
+            if ($entry.PSChildName -match "^($pattern)") {$full=$true;$reason="Protection driver registration $($entry.PSChildName) found"}
+        }
+        foreach ($dir in $dirs) {
+            if (Test-Path -LiteralPath "$dir\Install C-0\FrzState2k.exe" -PathType Leaf -ErrorAction Stop) {$full=$true;$reason='FrzState2k.exe present without a usable DFC status'}
+        }
+        if ($found) {return 'Unknown'}
+        if ($full) {$script:FreezeNote=$reason;return 'Unknown'}
+        $script:FreezeNote='No DFC or Deep Freeze protection markers detected'
+        return 'NotInstalled'
+    } catch {$script:FreezeNote=$_.Exception.Message;return 'Unknown'}
 }
-
+$dfcPath=$null
 try {
-    # Treat the presence of DFC.exe as the local Deep Freeze installation check.
-    # An explicit NotInstalled event supersedes any older Frozen/Thawed event for
-    # this hostname. The dashboard filters Installed=false computers out.
-    $script:CurrentStage = 'DetectDeepFreeze'
-    $dfcPath = Find-DfcExecutable
-
+    $script:CurrentStage='DetectDeepFreeze'
+    $detected=Get-CCFreeze41
+    $dfcPath=$script:Dfc421
     $script:CurrentStage = 'LoadMaintenanceFramework'
     $MaintenanceFrameworkPath = 'C:\Scripts\Maintenance.Framework.psm1'
     Import-Module -Name $MaintenanceFrameworkPath -Force -ErrorAction Stop
@@ -315,21 +448,17 @@ try {
         throw "Script 16 requires Maintenance.Framework.psm1 version $requiredFrameworkVersion or newer. Installed version: $currentFrameworkVersion"
     }
 
-    if ([string]::IsNullOrWhiteSpace($dfcPath)) {
-        Write-DeepFreezeLog -Level INFO -State 'NotInstalled' -Installed $false `
-            -OverallResult 'NotInstalled' -ScriptExitCode 0 `
-            -Message 'Deep Freeze is not installed; this computer is excluded from Deep Freeze compliance totals.'
+    if ($detected -in 'NotInstalled') {
+        Write-DeepFreezeLog -Level INFO -State 'NotInstalled' -Installed $false -OverallResult 'NotInstalled' -ScriptExitCode 0 -Message "$detected. $script:FreezeNote"
         exit 0
     }
-
-    # Deep Freeze is installed. Remove only this script's completed JSON event
-    # files older than the configured retention period.
+    if ($detected -eq 'Unknown') {
+        Write-DeepFreezeLog -Level ERROR -State 'Unknown' -Installed $true -OverallResult 'QueryFailed' -ScriptExitCode 1 -Message $script:FreezeNote
+        exit 1
+    }
     Remove-ExpiredDeepFreezeLogs
-
-    $script:CurrentStage = 'QueryDeepFreezeState'
-    $dfcOutput = @(& $dfcPath get /ISFROZEN 2>&1 | ForEach-Object { [string]$_ })
-    $dfcExitCode = $LASTEXITCODE
-
+    $dfcExitCode=$script:Exit421
+    $dfcOutput=@($script:FreezeNote)
     switch ($dfcExitCode) {
         0 {
             Write-DeepFreezeLog -Level WARN -State 'Thawed' -DfcExitCode 0 -DfcPath $dfcPath -DfcOutput $dfcOutput `

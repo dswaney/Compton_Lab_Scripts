@@ -1,14 +1,10 @@
 {
-  "PackageVersion": "3.0.23",
-  "BaseCommit": "5534388c9f95f0455d0422e0dfbbfe47c9a8d80e",
-  "PowerShellParserExecuted": true,
-  "PowerShellParserVersion": "7.6.9 (Linux; parsing only)",
-  "PowerShellFilesParsed": 49,
-  "PowerShellParserErrors": 0,
-  "ManifestHashesVerified": true,
-  "LiveWindowsOperationsExecuted": false,
-  "PendingValidation": [
-    "Windows PowerShell 5.1 SYSTEM task and reboot pilot",
-    "Site configuration and reviewed watchdog hashes before deployment"
-  ]
+  "PackageVersion": "3.0.24",
+  "PowerShellParserExecuted": false,
+  "StructuralChecks": [
+    "Managed file inventory and SHA-256 checksums",
+    "JSON parsing",
+    "Secret setting redactions"
+  ],
+  "RequiresWindowsPowerShellValidation": true
 }

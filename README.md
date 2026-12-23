@@ -1,10 +1,10 @@
 # Compton College Lab Maintenance Scripts
 
-**Public edition.** Keep `TechUtils.Files` beside the utility. It verifies 11 dependencies and omits earlier site-specific modules. Menu options 13, 17 and 20 are informational in this edition. The current [system repair](08_System_Repair.ps1), [post-deployment](Post-Deployment.ps1) and [application maintenance](04_Sunday_Lab_Application_Maintenance.ps1) scripts are separate tools. Review their requirements before use. Public and site packages have different hashes.
+**Tech Utils 1.17.0** runs from [Compton_Tech_Utils.ps1](Compton_Tech_Utils.ps1) alone. Options 13, 17 and 20 are built in. See the [technician guide](docs/TechUtils.md) for the one-time upgrade, automatic GitHub updates, offline operation and requirements. The separate [system repair](08_System_Repair.ps1), [imaging](Post-Deployment.ps1) and [Sunday maintenance](04_Sunday_Lab_Application_Maintenance.ps1) scripts have their own deployment settings.
 
 **Imaging safeguards.** The public post-deployment script stops before making changes unless the operator selects `-ConfirmDeployment` and supplies approved values for `-ScriptsSourcePath`, `-DellCommandUpdateSharePath` and `-DotNetDesktopRuntimeSharePath`. Configure additional paths for each optional feature before enabling it. Optional printer, agent, software, update, firmware, activation and reboot settings default to off. Supply a trusted staging environment and verify both deployment sources before any pilot.
 
-**[Package 3.0.25 · December 23, 2026](PUBLIC-CHANGES.md)** includes Tech Utils 1.16.0 and the weekly maintenance changes. Keep [TechUtils.Files](TechUtils.Files) beside the technician script. Script 05 uses local example paths. The files are sanitized references. Restore site settings in a restricted staging area, test on pilot computers and regenerate checksums before deployment.
+**[Maintenance package 3.0.25 · December 23, 2026](PUBLIC-CHANGES.md)** retains the weekly maintenance changes. The technician tool has its own release channel. Script 05 uses local example paths. Restore site settings in a restricted staging area, test on pilot computers and regenerate checksums before deployment.
 
 [![PowerShell](https://img.shields.io/badge/PowerShell-5.1-5391FE?logo=powershell&logoColor=white)](https://learn.microsoft.com/powershell/)
 [![Platform](https://img.shields.io/badge/Platform-Windows%2011-0078D4?logo=windows11&logoColor=white)](https://www.microsoft.com/windows/windows-11)
@@ -404,7 +404,7 @@ The supplied "Watchguard" files are the **Reboot Recovery Watchdog**, not a Watc
 - `New-RebootRecoveryShare.ps1` sets up a dedicated Windows SMB share. The Linux `Configure-RecoveryShare.py` mentioned in the uploaded instructions was **not included**; obtain and review it separately if using Samba. Do not assume that deployment step is available here.
 - `Test-RebootRecoveryWatchdog.ps1` and `Test-RepairScreen.ps1` are isolated offline test helpers; `Preview-RepairScreen.ps1` is a manual display pilot. Their presence is not evidence of a successful Windows deployment.
 - `Collect-DeepFreezeDiagnostics.ps1` collects local service, driver, event and vendor evidence into a report/ZIP without changing freeze state or rebooting.
-- `Compton_Tech_Utils.ps1` 1.16.0 is an interactive console. Run `.\Compton_Tech_Utils.ps1 -VerifyOnly` to check all 11 readable dependencies offline. See the [download checks](PUBLIC-CHANGES.md#download-checks) before testing vendor access.
+- [Compton_Tech_Utils.ps1](Compton_Tech_Utils.ps1) is the single-file technician console. Run `.\Compton_Tech_Utils.ps1 -VerifyOnly` for an offline check or `.\Compton_Tech_Utils.ps1 -CheckForUpdate` for the public release status. [TechUtils.Files](TechUtils.Files) contains source copies for review.
 - `Add-DellAHCIPreflightToBootWim.ps1` prepares deployment media with guarded Dell RAID-to-AHCI preflight and offline image servicing; it is not an endpoint repair task.
 - `Set-Dell-BIOS-Settings.ps1` provides direct-CIM Dell BIOS power configuration/audit. `Check-ADPasswordExpiry.ps1` is an administrative AD password-expiry query helper.
 

@@ -1,6 +1,6 @@
 # Public package 3.0.25
 
-**Public edition.** Keep `TechUtils.Files` beside the utility. It verifies 11 dependencies and omits earlier site-specific modules. Menu options 13, 17 and 20 are informational in this edition. The current [system repair](08_System_Repair.ps1), [post-deployment](Post-Deployment.ps1) and [application maintenance](04_Sunday_Lab_Application_Maintenance.ps1) scripts are separate tools. Review their requirements before use. Public and site packages have different hashes.
+**Tech Utils 1.17.0** runs from [Compton_Tech_Utils.ps1](Compton_Tech_Utils.ps1) alone. Options 13, 17 and 20 are built in. See the [technician guide](docs/TechUtils.md) for the one-time upgrade, automatic GitHub updates, offline operation and requirements. The separate [system repair](08_System_Repair.ps1), [imaging](Post-Deployment.ps1) and [Sunday maintenance](04_Sunday_Lab_Application_Maintenance.ps1) scripts have their own deployment settings.
 
 **Imaging safeguards.** The public post-deployment script stops before making changes unless the operator selects `-ConfirmDeployment` and supplies approved values for `-ScriptsSourcePath`, `-DellCommandUpdateSharePath` and `-DotNetDesktopRuntimeSharePath`. Configure additional paths for each optional feature before enabling it. Optional printer, agent, software, update, firmware, activation and reboot settings default to off. Supply a trusted staging environment and verify both deployment sources before any pilot.
 
@@ -49,15 +49,15 @@ The [manifest](DeploymentManifest.json) covers 26 managed files. This snapshot u
 | [Watch-RebootRecovery.ps1](Watch-RebootRecovery.ps1) | Managed | 1.5.4 | 1.5.10 |
 | [03_Weekend_Apps_Update.ps1](Candidates/Action1/03_Weekend_Apps_Update.ps1) | Candidate | Added | 2.3.23 |
 | [Check-ADPasswordExpiry.ps1](Check-ADPasswordExpiry.ps1) | Standalone | Unversioned | 1.0.0 |
-| [Compton_Tech_Utils.ps1](Compton_Tech_Utils.ps1) | Standalone | 1.15.2 | 1.16.0 |
+| [Compton_Tech_Utils.ps1](Compton_Tech_Utils.ps1) | Standalone | 1.15.2 | 1.17.0 |
 | [Post-Deployment.ps1](Post-Deployment.ps1) | Standalone | 2.4.1 | 2.4.2 |
 | [Set-Dell-BIOS-Settings.ps1](Set-Dell-BIOS-Settings.ps1) | Standalone | 2.4.1 | 2.4.2 |
 
 ## Download checks
 
-`Compton_Tech_Utils.ps1` 1.16.0 restricts direct download sources and checks publisher signatures before using supported installers. It checks the built-in .NET desktop runtime SHA-512 value. Optional SHA-256 pins are unset in this reference. A recorded digest alone cannot establish the publisher. Obtain approved hashes independently before configuring pins.
+`Compton_Tech_Utils.ps1` 1.17.0 adds an explicit public release feed with version, immutable Git commit, byte count and SHA-256. The updater trusts the public GitHub repository. For supported vendor installers the previous source restrictions, publisher checks, .NET desktop runtime SHA-512 and optional SHA-256 pins remain in effect. Review the [trust boundary and pilot steps](docs/TechUtils.md) before rollout.
 
-Keep [TechUtils.Files](TechUtils.Files) next to the main script. The public package exposes each dependency as source. Run the following from the script directory to check all 11 file lengths, SHA-256 digests, JSON and PowerShell syntax offline.
+The script includes the 11 readable dependencies. [TechUtils.Files](TechUtils.Files) holds matching reference copies. Check built-in file lengths, SHA-256 digests, JSON and PowerShell syntax offline with the following command.
 
 ```powershell
 powershell.exe -NoProfile -File .\Compton_Tech_Utils.ps1 -VerifyOnly
@@ -75,7 +75,7 @@ For an authorized Windows pilot, `-VerifyDownload Hpia`, `-VerifyDownload Cmsl`,
 ## Checks performed
 
 - PowerShell 7.6.9 parser on the source trees, embedded PowerShell files and heartbeat scripts.
-- Offline Tech Utils verification, 83 local checks and rejection of a modified dependency, missing file, redirected path and malformed pin. Synthetic installer health and cleanup decision tests passed.
+- Offline Tech Utils verification from a single file, 83 existing checks, 51 additional simulated checks and a startup handoff test. Test cases included an outage, a corrupt cache, an invalid publisher transition, a modified dependency, a malformed pin and a simulated newer version.
 - SHA-256 checks against the exact repository files and review of the readable dependencies and the heartbeat payload.
 
 These checks do not validate vendor availability, live Windows behavior, deployment-share equivalence or production approval.

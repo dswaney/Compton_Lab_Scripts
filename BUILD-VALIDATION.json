@@ -7,20 +7,26 @@
   "Standalone": 4,
   "OptionalCandidates": 1,
   "TechUtils": {
-    "Version": "1.16.0",
+    "Version": "1.17.0",
     "VerifyOnly": "PASS",
-    "LocalChecks": 83,
-    "Rejected": [
-      "Malformed SHA-256 pin",
-      "Modified dependency",
-      "Missing dependency",
-      "Symbolic link"
-    ],
     "ReadableDependencies": 11,
-    "StandaloneOnlyMenuOptions": [
+    "SingleFile": true,
+    "BuiltInMenuOptionsRestored": [
       13,
       17,
       20
+    ],
+    "LocalChecks": 83,
+    "AdditionalOfflineChecks": 51,
+    "SimulatedStartup": "PASS",
+    "TestEnvironment": "PowerShell 7.6.9 on Linux, with GitHub, Authenticode, Windows ACLs and workstation operations simulated",
+    "Rejected": [
+      "Malformed pin",
+      "Modified embedded source",
+      "Wrong repository or owner",
+      "Invalid length, version or SHA-256",
+      "Invalid syntax",
+      "Signed to unsigned transition"
     ]
   },
   "StructuralChecks": [

@@ -2,9 +2,10 @@
 #requires -Version 5.1
 #requires -RunAsAdministrator
 # ScriptName:    04_Sunday_Lab_Application_Maintenance.ps1
-# ScriptVersion: 1.19.40
+# ScriptVersion: 1.19.41
 # Deep Freeze: check live status, and protection drivers.
-# Changes: v1.19.40 removes BitLocker provisioning, key backup and the related management section. Script 14 retains inventory.
+# Changes: v1.19.41 sets and verifies non-expiring passwords for an existing local CC-Student only.
+# Previous: v1.19.40 removes BitLocker provisioning, key backup and the related management section. Script 14 retains inventory.
 # Previous: v1.19.37 narrows application registry reads for Office and embedded PaperCut 1.2.10.
 # Previous: v1.19.36 records enrollment failures and MFA evidence separately from encryption decisions.
 # Previous: v1.19.35 installs smartmontools on Windows workstations.
@@ -31,7 +32,7 @@
 # Previous: v1.19.11 disables OneDrive startup for ExampleStudent, including newly created profiles.
 # Previous: v1.19.10 keeps PaperCut Print Deploy UI startup enabled for all user profiles.
 # Previous: v1.19.9 adds DEMO-137* / ExampleStudent Edge library kiosk logon launcher and startup approval.
-# LastUpdated:   2026-12-15
+# LastUpdated:   2026-12-23
 # Changes:       v1.19.8 synchronizes Event Log MaxSize while thawed for Deep Freeze resizing.
 # Previous:      v1.19.7 enables OneDrive login startup and Windows-credential sign-in.
 # Previous:      v1.19.6 repairs PaperCut initialise.bat startup approvals for all profiles.
@@ -63,11 +64,15 @@
 
 .NOTES
     ScriptName:    04_Sunday_Lab_Application_Maintenance.ps1
-    ScriptVersion: 1.18.0
-    LastUpdated:   2026-10-12
+    ScriptVersion: 1.19.41
+    LastUpdated:   2026-12-23
     Requires:      64-bit Windows PowerShell 5.1, Administrator or SYSTEM
 
-    Changes:       v1.18.0 replaces managed Edge startup with Chrome Incognito
+    Changes:       v1.19.41 checks the local CC-Student password policy on workstations.
+                   A missing account is skipped. Changes require a thawed machine
+                   or no Deep Freeze. Existing passwords and account end dates
+                   are preserved. The result is logged to maintenance telemetry.
+                   v1.18.0 replaces managed Edge startup with Chrome Incognito
                    at ExampleStudent sign-in for DEMO-762-*, DEMO-564*, and DEMO-972*.
                    Preserves autologon and allows the guarded Chrome startup entry.
                    v1.17.0 makes Script 04 the sole numbered-script owner of
@@ -285,6 +290,7 @@ $ErrorActionPreference = 'Stop'
 [bool]$RunLibraryKioskStartup = $true
 [bool]$RunAdobeReaderPolicy = $true
 [bool]$RunPostMaintenanceCopilotCleanup = $true
+[bool]$RunStudentPasswordExpiration = $true
 
 # ============================================================================
 # GENERAL SETTINGS
@@ -296,7 +302,7 @@ $ErrorActionPreference = 'Stop'
 [string]$Office2024ConfigurationFile = 'office2024config.xml'
 [string]$LogDirectory = 'C:\Logs'
 [string]$RunnerScriptName = '04_Sunday_Lab_Application_Maintenance.ps1'
-[string]$RunnerVersion = '1.19.40'
+[string]$RunnerVersion = '1.19.41'
 [string]$CopilotModuleLocalPath = 'C:\Scripts\Maintenance.Copilot.psm1'
 [string]$CopilotModuleSharePath = '\\SERVER\DeploymentShare\Maintenance.Copilot.psm1'
 [string]$RunnerLogPath = Join-Path $LogDirectory '04_Sunday_Lab_Application_Maintenance.log'
@@ -6404,6 +6410,110 @@ function Invoke-TechConsoleWinRMSection {
     }
 }
 
+function Get-StudentPasswordPolicy {
+    [CmdletBinding()]
+    param([string]$ExpectedSid)
+
+    # Read the per-user flag. A blank expiration date alone is inconclusive.
+    $accounts = @(Get-CimInstance -ClassName Win32_UserAccount `
+        -Filter "LocalAccount = TRUE AND Name = 'CC-Student'" `
+        -Property Name,SID,LocalAccount,PasswordExpires -OperationTimeoutSec 15 -ErrorAction Stop)
+    if ($accounts.Count -eq 0 -and !$ExpectedSid) { return }
+    if ($accounts.Count -ne 1) { throw 'Cannot verify exactly one local CC-Student account.' }
+    $user = $accounts[0]
+    if ($user.Name -ine 'CC-Student' -or $user.LocalAccount -isnot [bool] -or !$user.LocalAccount -or
+        $user.SID -notmatch '^S-1-5-21-(?:[0-9]+-){3}[0-9]+$' -or $user.SID -match '-50[0-4]$' -or
+        ($ExpectedSid -and $user.SID -ne $ExpectedSid)) {
+        throw 'The local CC-Student identity could not be verified.'
+    }
+    if ($user.PasswordExpires -isnot [bool]) { throw 'Windows did not report the password expiration flag.' }
+    return $user
+}
+
+function Invoke-StudentPasswordExpirationSection {
+    [CmdletBinding()]
+    param()
+
+    $start = Get-Date
+    $status = 'Failed'
+    $failure = ''
+    $freeze = 'Unchecked'
+    $present = $before = $after = $null
+    $attempted = $verified = $false
+    try {
+        $type = (Get-CimInstance -ClassName Win32_OperatingSystem -Property ProductType -ErrorAction Stop).ProductType
+        if ($type -in @(2,3)) { $status = 'SkippedNonWorkstation' }
+        elseif ($type -ne 1) { throw 'Could not verify the Windows workstation type.' }
+        else {
+            $user = Get-StudentPasswordPolicy
+            $present = $null -ne $user
+            if (!$present) { $status = 'SkippedAccountMissing' }
+            elseif (!$user.PasswordExpires) {
+                $before = $after = $verified = $true
+                $status = 'AlreadyCompliant'
+            }
+            else {
+                $before = $false
+                $freeze = Get-CCFreeze41
+                if ($freeze -eq 'Frozen') {
+                    $status = 'SkippedFrozen'
+                    $after = $false
+                }
+                elseif ($freeze -notin @('Thawed','NotInstalled')) {
+                    throw 'Deep Freeze state could not be verified. No account change was attempted.'
+                }
+                else {
+                    # Recheck the local SID after the freeze probe. Do not target a replacement or a domain user.
+                    $local = Get-LocalUser -SID $user.SID -ErrorAction Stop
+                    if ($local.Name -ine 'CC-Student' -or $local.SID.Value -ne $user.SID -or
+                        [string]$local.PrincipalSource -ne 'Local') {
+                        throw 'The local CC-Student identity changed or is not a local principal.'
+                    }
+                    $attempted = $true
+                    Set-LocalUser -SID $local.SID -PasswordNeverExpires $true -Confirm:$false -ErrorAction Stop
+                    $check = Get-StudentPasswordPolicy -ExpectedSid $user.SID
+                    $after = !$check.PasswordExpires
+                    if (!$after) { throw 'Windows still reports an expiring password after the update.' }
+                    $verified = $true
+                    $status = 'Configured'
+                }
+            }
+        }
+    }
+    catch {
+        $failure = $_.Exception.Message
+        $status = 'Failed'
+    }
+
+    $end = Get-Date
+    $result = [pscustomobject][ordered]@{
+        SectionId='StudentPasswordExpiration'; DisplayName='Local CC-Student password expiration'
+        Status=$status; Success=($status -ne 'Failed'); ExitCode=[int]($status -eq 'Failed')
+        RebootRequired=$false; DurationSeconds=[math]::Round(($end - $start).TotalSeconds,2)
+        AccountPresent=$present; DeepFreezeState=$freeze; ChangeAttempted=$attempted
+        PasswordNeverExpiresBefore=$before; PasswordNeverExpiresAfter=$after
+        Verified=$verified; FailureMessage=$failure
+    }
+    $event = [ordered]@{
+        EventType='maintenance.student_password_expiration'; ComputerName=[string]$env:COMPUTERNAME
+        ScriptName=$RunnerScriptName; ScriptVersion=$RunnerVersion; RunId=$RunnerRunId
+        StartTime=$start.ToUniversalTime().ToString('o'); EndTime=$end.ToUniversalTime().ToString('o')
+    }
+    foreach ($property in $result.PSObject.Properties) { $event[$property.Name] = $property.Value }
+    try {
+        Write-RunnerTelemetryLine -Path $RunnerTelemetryPath -JsonLine ($event | ConvertTo-Json -Depth 4 -Compress)
+    }
+    catch {
+        $result.Success = $false
+        $result.ExitCode = 1
+        $result.Status = 'Failed'
+        $result.FailureMessage = ("$failure Student policy telemetry failed. " + $_.Exception.Message).Trim()
+    }
+    $level = if (!$result.Success) { 'ERROR' } elseif ($verified) { 'SUCCESS' } elseif ($status -eq 'SkippedFrozen') { 'WARNING' } else { 'INFO' }
+    Write-RunnerLog -Level $level -Message ("Local CC-Student password policy | Status={0} | PasswordNeverExpires={1} | Verified={2} | {3}" -f $result.Status,$after,$verified,$result.FailureMessage)
+    return $result
+}
+
 function Invoke-ForceAutoLogonRemovalSection {
     [CmdletBinding()]
     param()
@@ -8063,6 +8173,7 @@ try {
         [pscustomobject]@{ Id='LibraryKioskStartup'; Name='ExampleStudent library Edge kiosk startup'; Enabled=$RunLibraryKioskStartup; Settings=[ordered]@{} }
         [pscustomobject]@{ Id='StartupAppAllowlist'; Name='Windows startup-app allowlist and HP notification suppression'; Enabled=$RunStartupAppAllowlist; Settings=[ordered]@{ AllowedItems=@($AllowedStartupApplications) } }
         [pscustomobject]@{ Id='PostMaintenanceCopilotCleanup'; Name='Post-maintenance Microsoft Copilot cleanup'; Enabled=$RunPostMaintenanceCopilotCleanup; Settings=[ordered]@{} }
+        [pscustomobject]@{ Id='StudentPasswordExpiration'; Name='Local CC-Student password expiration'; Enabled=$RunStudentPasswordExpiration; Settings=[ordered]@{} }
     )
 
     $sectionNumber = 0
@@ -8128,6 +8239,10 @@ try {
         }
         if ($section.Id -eq 'TechConsoleWinRM') {
             [void]$results.Add((Invoke-TechConsoleWinRMSection))
+            continue
+        }
+        if ($section.Id -eq 'StudentPasswordExpiration') {
+            [void]$results.Add((Invoke-StudentPasswordExpirationSection))
             continue
         }
         if ($section.Id -eq 'ForceAutoLogonRemoval') {

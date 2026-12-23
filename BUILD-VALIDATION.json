@@ -46,5 +46,16 @@
     "Tested simulated installer health and cleanup decisions"
   ],
   "RequiresWindowsPowerShellValidation": true,
-  "LiveDeploymentTested": false
+  "LiveDeploymentTested": false,
+  "Script04": {
+    "Version": "1.19.41",
+    "Section": "StudentPasswordExpiration",
+    "EventType": "maintenance.student_password_expiration",
+    "SimulatedPolicyScenarios": 30,
+    "RepeatRuns": 3,
+    "RunnerChecks": 7,
+    "Scope": "Existing local CC-Student on Windows workstations. Only the password expiration flag is set.",
+    "TestEnvironment": "PowerShell 7.6.9 on Linux with simulated Windows accounts and freeze states. Local summary and telemetry checks.",
+    "WindowsTested": false
+  }
 }

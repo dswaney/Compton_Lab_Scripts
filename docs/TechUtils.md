@@ -1,10 +1,10 @@
-# Compton Tech Utils 1.17.1
+# Compton Tech Utils 1.17.2
 
 ## Set up a technician copy
 
 Save the public [Compton_Tech_Utils.ps1](../Compton_Tech_Utils.ps1) on a local drive or USB. This file includes the menu and all 11 support files as readable PowerShell and JSON. The [review copies](../TechUtils.Files) are optional. A neighboring file cannot replace an embedded dependency. The utility does not require a campus file share or a GitHub login.
 
-If you have the stock 1.17.0 script, open it normally while online in elevated 64-bit Windows PowerShell 5.1. The automatic updater should launch the new version. Confirm the menu shows 1.17.1 or later. The original file on your drive stays unchanged.
+If you have the stock 1.17.0 or 1.17.1 script, open it normally while online in elevated 64-bit Windows PowerShell 5.1. The automatic updater should launch the new version. Confirm the menu shows 1.17.2 or later. The original file on your drive stays unchanged.
 
 Replace 1.15.3 or 1.16.0 once. The 1.15.3 startup path never called its update function and 1.16.0 shipped without that function. Replacing the copy on a shared USB drive once is enough for everyone who uses that copy.
 
@@ -31,7 +31,7 @@ Use `-SkipUpdateCheck` to open only the file in front of you, including when inv
 | --- | --- | --- |
 | **1 · Local administrator** | Create or verify `.\MISAdmin`. The tool checks membership in the local Administrators group by security ID. | Confirm ownership before promoting an existing standard account. New administrators retain the earlier setting that their passwords do not expire. Existing passwords and expiration settings stay unchanged. |
 | **13 · System repair** | Check DISM and SFC results, run DISM RestoreHealth and SFC repair followed by verification, or inspect the Windows volume and start an online NTFS scan. | Review the tool output, DISM log and CBS log. A completed command alone does not prove the issue is fixed. No forced reboot, log clearing, offline disk repair or in-place upgrade. |
-| **15 · Local student** | Create or verify `.\CC-Student` in the local Users group. The student account follows the workstation password expiration policy. | Stops for review if it discovers direct administrator membership. Leaves automatic sign-in and stored sign-in settings untouched. |
+| **15 · Local student and automatic sign-in** | Create or verify `.\CC-Student` in the local Users group and set Windows to sign in to that local account on startup. | Requires the current password for an existing account. Stops on administrator membership, a disabled account or failed credential validation. No password reset or automatic restart. |
 | **17 · Post-deployment** | Inspect installed apps, Office and device errors. Choose the full sequence or skip Windows. The sequence runs app and Office updates, the appropriate HP or Dell driver pass, then optional Windows updates. | Stops at a failed stage or detected restart boundary. Skips the vendor pass on other makes. No requested BIOS change, vendor power schedule, domain join, account creation or forced reboot. |
 | **20 · Lab applications and Office** | Inventory machine-wide software in both registry views, upgrade eligible WinGet applications with Office, request an Office-only update or deploy Office using a reviewed configuration. | Close Office first. Office-only servicing checks the Microsoft publisher. Check the build again after servicing. Deployment requires an approved `Office2024ConfigurationSHA256` and matching XML. |
 
@@ -40,6 +40,18 @@ Options 1 and 15 run only when selected. Enter and confirm the password on the w
 These are attended workflows. Save open work before entering `RUN` on the update and repair screens. For a Deep Freeze machine, the technician must confirm the machine is thawed and in an approved maintenance window. Option 17 uses the same Windows update engine as option 11. It can enable update services. Follow your normal closeout and refreeze procedure. The public workflows leave out campus credentials, site-specific agents, printer deployment, licensing secrets and other unattended configuration from the separate maintenance scripts.
 
 Internet access and approved vendor resources may still be needed for individual tasks. Windows servicing requires an approved machine-wide PSWindowsUpdate module or the matching configured package pin. WinGet and Office update actions depend on the local products. The Office deployment path uses the Office Deployment Tool, its configured XML and Microsoft downloads. Keep private settings outside the public repository.
+
+## Option 15 on a lab workstation
+
+Use this on an approved shared lab computer. Anyone with physical access can use the student session after startup. Keep its password unique to that purpose. A local administrator can recover an automatic sign-in secret. Windows password expiration and sign-in policies stay in effect.
+
+1. Thaw the pilot computer if it runs Deep Freeze. Open the utility in elevated 64-bit Windows PowerShell 5.1 and select **15**. If another account already has automatic sign-in, confirm `REPLACE` only when you intend to switch it to the local student.
+2. For a new account, enter the password twice. For an existing account, enter the current password once. The utility checks Windows interactive logon against the local computer and validates the returned security ID. It does not retry a failed password.
+3. The utility writes the credential to the protected Windows LSA secret and removes the legacy plaintext Winlogon password value if present. It targets the computer name and `CC-Student`, clears `AutoLogonCount` and `ForceAutoLogon`, then enables `AutoAdminLogon` and checks the resulting settings. The student is still able to sign out. Option 1 does not configure sign-in.
+4. After a successful configuration, restart when safe. In the session that opened automatically, run `whoami.exe`. Confirm the result is `<computername>\cc-student`. Refreeze according to the normal lab procedure after verifying the result. Setup itself never requests a reboot.
+5. If setup fails, check the account and the reported Windows error. A newly created account may already exist. A failed protected write triggers restoration of the previous nonsecret settings. A later verification failure attempts to disable automatic sign-in. Review any cleanup warning before restarting. Rerun option 15 when the password changes.
+
+If the sign-in screen remains, review interactive logon rights, password expiry and any required logon banner with the policy administrator. The utility does not remove those policies. Microsoft documents [automatic sign-in restrictions](https://learn.microsoft.com/en-us/troubleshoot/windows-server/user-profiles-and-logon/turn-on-automatic-logon), [protected automatic logon storage](https://learn.microsoft.com/en-us/windows/win32/secauthn/protecting-the-automatic-logon-password) and [the limits of LSA protection](https://learn.microsoft.com/en-us/sysinternals/downloads/autologon).
 
 ## How the automatic check works
 

@@ -1,9 +1,10 @@
 ﻿# =====================================================================
 # ScriptName: Compton_Tech_Utils.ps1
-# ScriptVersion: 1.17.1
+# ScriptVersion: 1.17.2
 # LastUpdated: 2026-12-23
-# Changes: Options 1 and 15 create or verify MISAdmin and CC-Student as local accounts.
-#          No stored credentials or automatic sign-in changes in either account option.
+# Changes: Option 15 creates or verifies the local CC-Student account and configures
+#          recurring Windows sign-in with a protected LSA secret. No automatic restart.
+# Previous: v1.17.1 added the local MISAdmin and CC-Student accounts.
 # Previous: v1.17.0 restore native options 13, 17 and 20. Self-contained public GitHub edition.
 # Normal startup checks for a promoted version. Use -CheckForUpdate for a read-only query.
 # Use -SkipUpdateCheck for this file only or -VerifyOnly to validate embedded sources offline.
@@ -115,7 +116,7 @@ function Get-TechByteHash {
 }
 
 # Public release channel. No branch, URL, executable name, or command comes from the feed.
-$script:TechVersion = [version]'1.17.1'
+$script:TechVersion = [version]'1.17.2'
 $script:TechLaunchFile = $PSCommandPath
 $script:TechUpdateNotice = 'Automatic update check skipped.'
 $script:TechVersionPattern = '(?:0|[1-9][0-9]{0,5})\.(?:0|[1-9][0-9]{0,5})\.(?:0|[1-9][0-9]{0,5})'
@@ -13400,7 +13401,7 @@ try {
 }
 
 # -----------------------------------------------------------------------------
-# Options 1 and 15 only act on local accounts. No automatic sign-in or password reset.
+# Options 1 and 15 only act on local accounts. Only option 15 enables automatic sign-in. Neither resets passwords.
 function Test-TechPasswordPair {
     param([Parameter(Mandatory)][securestring]$First, [Parameter(Mandatory)][securestring]$Second)
     if (!$First.Length -or $First.Length -ne $Second.Length) { return $false }
@@ -13474,9 +13475,217 @@ function Test-TechDirectMember {
     return $false
 }
 
+# Option 15 uses the Windows local account database and the protected Winlogon secret.
+# https://learn.microsoft.com/windows/win32/secauthn/protecting-the-automatic-logon-password
+function Initialize-TechStudentSignIn {
+    if ('Compton.Tech.StudentSignIn1172' -as [type]) { return }
+    Add-Type -Language CSharp -ErrorAction Stop -TypeDefinition @'
+using System;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+using System.Security;
+using System.Security.Principal;
+
+namespace Compton.Tech {
+    public static class StudentSignIn1172 {
+        [StructLayout(LayoutKind.Sequential)]
+        private struct ObjectAttributes {
+            public uint Length;
+            public IntPtr RootDirectory, ObjectName;
+            public uint Attributes;
+            public IntPtr SecurityDescriptor, SecurityQualityOfService;
+        }
+        [StructLayout(LayoutKind.Sequential)]
+        private struct LsaText {
+            public ushort Length, MaximumLength;
+            public IntPtr Buffer;
+            public LsaText(IntPtr buffer, int chars) {
+                Length = checked((ushort)(chars * 2));
+                MaximumLength = checked((ushort)(chars * 2 + 2));
+                Buffer = buffer;
+            }
+        }
+
+        [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true, ExactSpelling = true)]
+        private static extern bool LogonUserW(string user, string domain, IntPtr password,
+                                               int type, int provider, out IntPtr token);
+        [DllImport("kernel32.dll")]
+        private static extern bool CloseHandle(IntPtr handle);
+        [DllImport("advapi32.dll")]
+        private static extern uint LsaOpenPolicy(IntPtr system, ref ObjectAttributes attributes,
+                                                 uint access, out IntPtr handle);
+        [DllImport("advapi32.dll")]
+        private static extern uint LsaStorePrivateData(IntPtr handle, ref LsaText key, ref LsaText data);
+        [DllImport("advapi32.dll")]
+        private static extern uint LsaNtStatusToWinError(uint status);
+        [DllImport("advapi32.dll")]
+        private static extern uint LsaClose(IntPtr handle);
+
+        private static void CheckStatus(uint status) {
+            if (status != 0) throw new Win32Exception((int)LsaNtStatusToWinError(status));
+        }
+
+        public static void ValidateLocal(SecureString password, string expectedSid) {
+            if (password == null || password.Length == 0) throw new ArgumentException("Empty password.");
+            IntPtr token = IntPtr.Zero;
+            IntPtr data = Marshal.SecureStringToBSTR(password);
+            try {
+                // One interactive logon check, local database only. Never impersonate or launch a session.
+                for (int i = 0; i < password.Length; ++i) {
+                    if (Marshal.ReadInt16(data, 2 * i) == 0) throw new ArgumentException("Invalid password character.");
+                }
+                if (!LogonUserW("CC-Student", ".", data, 2, 0, out token)) {
+                    int error = Marshal.GetLastWin32Error();
+                    throw new Win32Exception(error, "Windows rejected the local CC-Student sign-in. Windows error " +
+                        error + ". " + new Win32Exception(error).Message);
+                }
+                using (WindowsIdentity identity = new WindowsIdentity(token)) {
+                    if (identity.User == null || !String.Equals(identity.User.Value, expectedSid, StringComparison.Ordinal))
+                        throw new InvalidOperationException("Unexpected identity for the local student account.");
+                    if (new WindowsPrincipal(identity).IsInRole(WindowsBuiltInRole.Administrator))
+                        throw new InvalidOperationException("Automatic sign-in is restricted to a standard account.");
+                }
+            } finally {
+                Marshal.ZeroFreeBSTR(data);
+                if (token != IntPtr.Zero) CloseHandle(token);
+            }
+        }
+
+        // Write only the local Winlogon secret, never read an existing secret.
+        public static void StoreForWinlogon(SecureString password) {
+            if (password == null || password.Length == 0) throw new ArgumentException("Empty password.");
+            ObjectAttributes attrs = new ObjectAttributes();
+            IntPtr policy = IntPtr.Zero, keyBuffer = IntPtr.Zero, data = IntPtr.Zero;
+            const uint PolicyCreateSecret = 0x00000020;
+            const string key = "DefaultPassword";
+            try {
+                CheckStatus(LsaOpenPolicy(IntPtr.Zero, ref attrs, PolicyCreateSecret, out policy));
+                keyBuffer = Marshal.StringToHGlobalUni(key);
+                data = Marshal.SecureStringToBSTR(password);
+                LsaText name = new LsaText(keyBuffer, key.Length);
+                LsaText secret = new LsaText(data, password.Length);
+                CheckStatus(LsaStorePrivateData(policy, ref name, ref secret));
+            } finally {
+                if (data != IntPtr.Zero) Marshal.ZeroFreeBSTR(data);
+                if (keyBuffer != IntPtr.Zero) Marshal.FreeHGlobal(keyBuffer);
+                if (policy != IntPtr.Zero) LsaClose(policy);
+            }
+        }
+    }
+}
+'@
+}
+
+function Assert-TechStudentCredential {
+    param([Parameter(Mandatory)][securestring]$Password,[Parameter(Mandatory)][string]$Sid)
+    [Compton.Tech.StudentSignIn1172]::ValidateLocal($Password,$Sid)
+}
+
+function Save-TechStudentCredential {
+    param([Parameter(Mandatory)][securestring]$Password)
+    [Compton.Tech.StudentSignIn1172]::StoreForWinlogon($Password)
+}
+
+function Open-TechStudentLogonKey {
+    $key = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey('SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon',$true)
+    if (!$key) { throw 'Windows sign-in settings are unavailable.' }
+    return $key
+}
+
+function Get-TechLogonSnapshot {
+    param([Parameter(Mandatory)]$Key)
+    # Only configuration metadata can be backed up. Never read the Winlogon password.
+    $names = $Key.GetValueNames()
+    $values = @{}
+    $kinds = @{}
+    foreach ($n in @('AutoAdminLogon','DefaultUserName','DefaultDomainName','AutoLogonCount','ForceAutoLogon')) {
+        if ($names -icontains $n) {
+            $values[$n] = $Key.GetValue($n,$null,[Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+            $kinds[$n] = $Key.GetValueKind($n)
+        }
+    }
+    [pscustomobject]@{ Values=$values; Kinds=$kinds; HasLegacyValue=($names -icontains 'DefaultPassword') }
+}
+
+function Confirm-TechStudentTarget {
+    param([Parameter(Mandatory)]$Snapshot)
+    $user = [string]$Snapshot.Values['DefaultUserName']
+    $domain = [string]$Snapshot.Values['DefaultDomainName']
+    $same = $user -ieq 'CC-Student' -and $domain -in @('.', [Environment]::MachineName)
+    if (!$same -and ([string]$Snapshot.Values['AutoAdminLogon'] -eq '1' -or $Snapshot.HasLegacyValue)) {
+        Write-Warning 'This computer has different or unidentified automatic sign-in settings. Continuing will replace them.'
+        if ((Read-Host 'Type REPLACE to use the local CC-Student account, or press Enter to cancel') -cne 'REPLACE') {
+            return $false
+        }
+    }
+    return $true
+}
+
+function Set-TechStudentSignIn {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)]$Key,[Parameter(Mandatory)]$Before,
+          [Parameter(Mandatory)][securestring]$Password,[Parameter(Mandatory)][string]$Sid)
+    $machine = [Environment]::MachineName
+    $null = Get-TechLocalIdentity -Name 'CC-Student' -ExpectedSid $Sid
+    if ($Sid -match '-500$' -or (Test-TechDirectMember -GroupSid 'S-1-5-32-544' -UserSid $Sid) -or
+        !(Test-TechDirectMember -GroupSid 'S-1-5-32-545' -UserSid $Sid)) {
+        throw 'Automatic sign-in requires a verified local standard user.'
+    }
+    $now = Get-TechLogonSnapshot $Key
+    if ($now.HasLegacyValue -ne $Before.HasLegacyValue) { throw 'Sign-in settings changed. Run option 15 again.' }
+    foreach ($n in @('AutoAdminLogon','DefaultUserName','DefaultDomainName','AutoLogonCount','ForceAutoLogon')) {
+        if ($now.Kinds[$n] -ne $Before.Kinds[$n] -or $now.Values[$n] -cne $Before.Values[$n]) {
+            throw 'Sign-in settings changed. Run option 15 again.'
+        }
+    }
+    $stringKind = [Microsoft.Win32.RegistryValueKind]::String
+    $stored = $false
+    $started = $false
+    try {
+        # Do not mix a new user name and an old password, even briefly.
+        $Key.SetValue('AutoAdminLogon','0',$stringKind)
+        $started = $true
+        $Key.SetValue('DefaultDomainName',$machine,$stringKind)
+        $Key.SetValue('DefaultUserName','CC-Student',$stringKind)
+        $Key.DeleteValue('AutoLogonCount',$false)
+        $Key.DeleteValue('ForceAutoLogon',$false)
+        Save-TechStudentCredential -Password $Password
+        $stored = $true
+        if ($Before.HasLegacyValue) { $Key.DeleteValue('DefaultPassword',$false) }
+        $Key.SetValue('AutoAdminLogon','1',$stringKind)
+        $after = Get-TechLogonSnapshot $Key
+        if ($after.Values['AutoAdminLogon'] -ne '1' -or $after.Values['DefaultUserName'] -ine 'CC-Student' -or
+            $after.Values['DefaultDomainName'] -ine $machine -or $after.HasLegacyValue -or
+            $after.Values.ContainsKey('AutoLogonCount') -or $after.Values.ContainsKey('ForceAutoLogon')) {
+            throw 'Windows did not retain the requested sign-in settings.'
+        }
+    } catch {
+        $reason = $_.Exception.Message
+        if (!$started) { throw }
+        try {
+            $Key.SetValue('AutoAdminLogon','0',$stringKind)
+            if (!$stored) {
+                foreach ($n in @('DefaultUserName','DefaultDomainName','AutoLogonCount','ForceAutoLogon','AutoAdminLogon')) {
+                    if ($Before.Values.ContainsKey($n)) { $Key.SetValue($n,$Before.Values[$n],$Before.Kinds[$n]) }
+                    else { $Key.DeleteValue($n,$false) }
+                }
+            }
+        } catch {
+            throw "Sign-in setup failed and cleanup could not be confirmed. Check Winlogon before restarting. $reason"
+        }
+        if ($stored) { throw "The new secret was saved but automatic sign-in is disabled. Rerun option 15. $reason" }
+        throw "Automatic sign-in setup failed. Previous settings restored. $reason"
+    }
+}
+
+
 function Invoke-TechLocalAccount {
     [CmdletBinding()]
-    param([Parameter(Mandatory)][ValidateSet('MISAdmin','CC-Student')][string]$Name)
+    param([Parameter(Mandatory)][ValidateSet('MISAdmin','CC-Student')][string]$Name,
+          [switch]$EnableStudentAutoLogon)
+    if ($EnableStudentAutoLogon -and $Name -ine 'CC-Student') {
+        throw 'Automatic sign-in is available only for the local CC-Student user.'
+    }
     Assert-TechWorkstation
     $adminSid = 'S-1-5-32-544'
     $usersSid = 'S-1-5-32-545'
@@ -13486,11 +13695,24 @@ function Invoke-TechLocalAccount {
     $account = Get-TechLocalIdentity -Name $Name
     $created = $false
     $changed = $false
-    if (!$account) {
-        Write-StatusLog "Creating $env:COMPUTERNAME\$Name as a $role." -Level Info
-        $secret = Read-TechAccountPassword -Name $Name
-        if (!$secret) { Write-StatusLog 'Cancelled. No account was created.' -Level Info; return }
-        try {
+    $secret = $null
+    $key = $null
+    try {
+        if ($EnableStudentAutoLogon) {
+            Write-Warning 'Automatic sign-in lets anyone at this computer use the local student session after startup.'
+            Write-Host 'Use a dedicated lab password. Thaw Deep Freeze first if the change must persist.'
+            Initialize-TechStudentSignIn
+            $key = Open-TechStudentLogonKey
+            $prior = Get-TechLogonSnapshot -Key $key
+            if (!(Confirm-TechStudentTarget -Snapshot $prior)) {
+                Write-StatusLog 'Cancelled. No account or sign-in changes made.' -Level Info
+                return
+            }
+        }
+        if (!$account) {
+            Write-StatusLog "Creating $env:COMPUTERNAME\$Name as a $role." -Level Info
+            $secret = Read-TechAccountPassword -Name $Name
+            if (!$secret) { Write-StatusLog 'Cancelled. No account was created.' -Level Info; return }
             $params = @{Name=$Name; Password=$secret; AccountNeverExpires=$true}
             if ($admin) {
                 $params.FullName = 'MIS Administrator'
@@ -13498,44 +13720,61 @@ function Invoke-TechLocalAccount {
                 $params.PasswordNeverExpires = $true
             }
             $new = New-LocalUser @params -ErrorAction Stop
-        } finally {
-            $secret.Dispose()
+            if (!$new.SID.Value) { throw "Creation returned no SID for $Name. Check Local Users and Groups." }
+            $created = $true
+            $account = Get-TechLocalIdentity -Name $Name -ExpectedSid $new.SID.Value
         }
-        if (!$new.SID.Value) { throw "Creation returned no SID for $Name. Check Local Users and Groups." }
-        $created = $true
-        $account = Get-TechLocalIdentity -Name $Name -ExpectedSid $new.SID.Value
-    }
 
-    $sid = [string]$account.SID.Value
-    $inAdmins = Test-TechDirectMember -GroupSid $adminSid -UserSid $sid
-    if (!$admin -and ($inAdmins -or $sid -match '-500$')) {
-        throw "$Name already has local administrator rights. Review its privileges. No group membership was changed."
-    }
-    $inTarget = if ($admin) { $inAdmins } else { Test-TechDirectMember -GroupSid $usersSid -UserSid $sid }
-    if (!$inTarget) {
-        if ($admin -and !$created) {
-            Write-Warning "Existing local account $env:COMPUTERNAME\$Name ($sid) is not an administrator. Verify its owner first."
-            if ((Read-Host 'Type MISAdmin to grant local administrator rights or press Enter to cancel') -cne 'MISAdmin') {
-                Write-StatusLog 'Cancelled. The existing account was left unchanged.' -Level Info
+        $sid = [string]$account.SID.Value
+        $inAdmins = Test-TechDirectMember -GroupSid $adminSid -UserSid $sid
+        if (!$admin -and ($inAdmins -or $sid -match '-500$')) {
+            throw "$Name already has local administrator rights. Review its privileges. No group membership was changed."
+        }
+        if ($EnableStudentAutoLogon -and !$created) {
+            $secret = Read-Host 'Current password for local CC-Student (Enter cancels)' -AsSecureString
+            if (!$secret -or !$secret.Length) {
+                Write-StatusLog 'Cancelled. No sign-in settings changed.' -Level Info
                 return
             }
+            # One Windows check only. Do not retry or change the password on a failed sign-in.
+            Assert-TechStudentCredential -Password $secret -Sid $sid
         }
-        $account = Get-TechLocalIdentity -Name $Name -ExpectedSid $sid
-        # A LocalUser object carries the local SID even when a domain account has the same name.
-        Add-LocalGroupMember -SID $target -Member $account -ErrorAction Stop
-        $changed = $true
+        $inTarget = if ($admin) { $inAdmins } else { Test-TechDirectMember -GroupSid $usersSid -UserSid $sid }
+        if (!$inTarget) {
+            if ($admin -and !$created) {
+                Write-Warning "Existing local account $env:COMPUTERNAME\$Name ($sid) is not an administrator. Verify its owner first."
+                if ((Read-Host 'Type MISAdmin to grant local administrator rights or press Enter to cancel') -cne 'MISAdmin') {
+                    Write-StatusLog 'Cancelled. The existing account was left unchanged.' -Level Info
+                    return
+                }
+            }
+            $account = Get-TechLocalIdentity -Name $Name -ExpectedSid $sid
+            # A LocalUser object carries the local SID even when a domain account has the same name.
+            Add-LocalGroupMember -SID $target -Member $account -ErrorAction Stop
+            $changed = $true
+        }
+        $null = Get-TechLocalIdentity -Name $Name -ExpectedSid $sid
+        if (!(Test-TechDirectMember -GroupSid $target -UserSid $sid)) {
+            throw "Could not verify $role membership for $Name. Review the local groups before continuing."
+        }
+        if (!$admin -and (Test-TechDirectMember -GroupSid $adminSid -UserSid $sid)) {
+            throw "Administrator membership detected for $Name. Review privileges before use."
+        }
+        $result = if ($created) { 'Created and verified' } elseif ($changed) { 'Updated membership and verified' } else { 'Verified' }
+        Write-StatusLog "[OK] $result $env:COMPUTERNAME\$Name as a $role." -Level Success
+        if ($EnableStudentAutoLogon) {
+            if ($created) {
+                # Keep the newly confirmed password only through this operation.
+                Assert-TechStudentCredential -Password $secret -Sid $sid
+            }
+            Set-TechStudentSignIn -Key $key -Before $prior -Password $secret -Sid $sid
+            Write-StatusLog '[OK] Automatic sign-in configured for local CC-Student. Verify at the next controlled restart.' -Level Success
+        }
+    } finally {
+        if ($secret) { $secret.Dispose() }
+        if ($key) { $key.Dispose() }
     }
-    $null = Get-TechLocalIdentity -Name $Name -ExpectedSid $sid
-    if (!(Test-TechDirectMember -GroupSid $target -UserSid $sid)) {
-        throw "Could not verify $role membership for $Name. Review the local groups before continuing."
-    }
-    if (!$admin -and (Test-TechDirectMember -GroupSid $adminSid -UserSid $sid)) {
-        throw "Administrator membership detected for $Name. Review privileges before use."
-    }
-    $result = if ($created) { 'Created and verified' } elseif ($changed) { 'Updated membership and verified' } else { 'Verified' }
-    Write-StatusLog "[OK] $result $env:COMPUTERNAME\$Name as a $role." -Level Success
 }
-
 
 # -----------------------------------------------------------------------------
 # Option 2 - Remove Bloatware
@@ -18142,7 +18381,7 @@ function Remove-UserProfilesClassroom {
 Set-Alias -Name Remove-UserProfiles -Value Remove-UserProfilesClassroom -Force
 
 # -----------------------------------------------------------------------------
-# Option 15 shares Invoke-TechLocalAccount with option 1.
+# Only option 15 requests student sign-in through the shared local account helper.
 
 # -----------------------------------------------------------------------------
 # Option 7 - Set Desktop/Laptop Power Settings with Local Policy Enforcement
@@ -22030,7 +22269,7 @@ function Invoke-WindowsUpdateServicesRepair {
 function Show-Menu {
     Clear-Host
     Write-Host "[==========================================================]" -ForegroundColor Magenta
-    Write-Host "|              Compton College Tech Utils v1.17.1          |" -ForegroundColor Magenta
+    Write-Host "|              Compton College Tech Utils v1.17.2          |" -ForegroundColor Magenta
     Write-Host "[==========================================================]" -ForegroundColor Magenta
     Write-Host ""
 
@@ -22048,7 +22287,7 @@ function Show-Menu {
     Write-Host "12. Disk Cleanup" -ForegroundColor White
     Write-Host "13. System Repair and Verification" -ForegroundColor White
     Write-Host "14. Remove User Profiles" -ForegroundColor White
-    Write-Host "15. Create or verify CC-Student (standard local user)" -ForegroundColor White
+    Write-Host "15. Create or verify CC-Student and enable automatic sign-in" -ForegroundColor White
     Write-Host "16. Set OneDrive Auto Login on Boot" -ForegroundColor White
     Write-Host "17. Post-Deployment and Full System Updates" -ForegroundColor White
     Write-Host "18. Network Diag & Repair" -ForegroundColor White
@@ -22145,7 +22384,7 @@ function Main {
 			}
             "15" {
                 Clear-Host
-                Invoke-TechLocalAccount -Name 'CC-Student'
+                Invoke-TechLocalAccount -Name 'CC-Student' -EnableStudentAutoLogon
                 Pause
             }
 			"16" {

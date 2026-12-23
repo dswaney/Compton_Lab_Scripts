@@ -7,7 +7,7 @@
   "Standalone": 4,
   "OptionalCandidates": 1,
   "TechUtils": {
-    "Version": "1.17.1",
+    "Version": "1.17.2",
     "VerifyOnly": "PASS",
     "ReadableDependencies": 11,
     "SingleFile": true,
@@ -32,7 +32,10 @@
       1,
       15
     ],
-    "SimulatedAccountChecks": 29
+    "SimulatedAccountChecks": 29,
+    "SimulatedSignInChecks": 34,
+    "SignInHelperCompiled": true,
+    "WindowsSignInTested": false
   },
   "StructuralChecks": [
     "Matched version headers and SHA-256 values",

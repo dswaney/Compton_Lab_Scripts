@@ -1,8 +1,10 @@
 ﻿# =====================================================================
 # ScriptName: Compton_Tech_Utils.ps1
-# ScriptVersion: 1.17.2
+# ScriptVersion: 1.17.3
 # LastUpdated: 2026-12-23
-# Changes: Option 15 creates or verifies the local CC-Student account and configures
+# Changes: Options 1 and 15 set and verify non-expiring accounts and passwords for
+#          local MISAdmin and CC-Student. No password reset or global policy edits.
+# Previous: v1.17.2 creates or verifies the local CC-Student account and configures
 #          recurring Windows sign-in with a protected LSA secret. No automatic restart.
 # Previous: v1.17.1 added the local MISAdmin and CC-Student accounts.
 # Previous: v1.17.0 restore native options 13, 17 and 20. Self-contained public GitHub edition.
@@ -116,7 +118,7 @@ function Get-TechByteHash {
 }
 
 # Public release channel. No branch, URL, executable name, or command comes from the feed.
-$script:TechVersion = [version]'1.17.2'
+$script:TechVersion = [version]'1.17.3'
 $script:TechLaunchFile = $PSCommandPath
 $script:TechUpdateNotice = 'Automatic update check skipped.'
 $script:TechVersionPattern = '(?:0|[1-9][0-9]{0,5})\.(?:0|[1-9][0-9]{0,5})\.(?:0|[1-9][0-9]{0,5})'
@@ -13446,7 +13448,7 @@ function Read-TechAccountPassword {
 }
 
 function Get-TechLocalIdentity {
-    param([Parameter(Mandatory)][string]$Name, [string]$ExpectedSid)
+    param([Parameter(Mandatory)][string]$Name, [string]$ExpectedSid, [switch]$ForExpirationRepair)
     # A lookup error must not be mistaken for an absent user.
     $matchesForName = @(Get-LocalUser -ErrorAction Stop | Where-Object { $_.Name -ieq $Name })
     if (!$matchesForName.Count -and !$ExpectedSid) { return }
@@ -13459,11 +13461,48 @@ function Get-TechLocalIdentity {
         throw "The local identity for $Name changed during verification. Inspect the account."
     }
     if (!$account.Enabled) { throw "Local account $Name is disabled. Review it before enabling it." }
-    if ($account.AccountExpires -and $account.AccountExpires -le (Get-Date)) {
+    if (!$ForExpirationRepair -and $account.AccountExpires -and $account.AccountExpires -le (Get-Date)) {
         throw "Local account $Name has expired. Review the account policy."
     }
     return $account
 }
+
+function Get-TechLocalExpiration {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][ValidateSet('MISAdmin','CC-Student')][string]$Name,
+          [Parameter(Mandatory)][string]$Sid)
+    $user = Get-TechLocalIdentity -Name $Name -ExpectedSid $Sid -ForExpirationRepair
+    # A missing Get-LocalUser.PasswordExpires date alone does not prove the per-user flag.
+    # Win32_UserAccount.PasswordExpires is the Boolean corresponding to UF_DONT_EXPIRE_PASSWD.
+    $rows = @(Get-CimInstance -ClassName Win32_UserAccount -Filter "LocalAccount = TRUE AND Name = '$Name'" -Property Name,SID,LocalAccount,PasswordExpires -ErrorAction Stop)
+    if ($rows.Count -ne 1 -or $rows[0].Name -ine $Name -or $rows[0].SID -ne $Sid -or
+        $rows[0].LocalAccount -ne $true -or $rows[0].PasswordExpires -isnot [bool] -or
+        !$user.PSObject.Properties['AccountExpires']) {
+        throw "Cannot verify the local account and password expiration settings for $Name."
+    }
+    [pscustomobject]@{
+        AccountExpires = $user.AccountExpires
+        PasswordExpires = $rows[0].PasswordExpires
+    }
+}
+
+function Set-TechLocalNonExpiring {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][ValidateSet('MISAdmin','CC-Student')][string]$Name,
+          [Parameter(Mandatory)][string]$Sid)
+    $state = Get-TechLocalExpiration -Name $Name -Sid $Sid
+    if ($null -ne $state.AccountExpires -or $state.PasswordExpires) {
+        # Operate only on the verified local SID. Never pass a password or change domain policy.
+        Set-LocalUser -SID $Sid -AccountNeverExpires -PasswordNeverExpires $true -ErrorAction Stop
+        $state = Get-TechLocalExpiration -Name $Name -Sid $Sid
+        if ($null -ne $state.AccountExpires -or $state.PasswordExpires) {
+            throw "Windows did not retain both non-expiring settings for $Name. Review the local account policy."
+        }
+        Write-StatusLog "Updated expiration settings for local $Name." -Level Info
+    }
+    Write-StatusLog "[OK] Verified local $Name. Account never expires. Password never expires." -Level Success
+}
+
 
 function Test-TechDirectMember {
     param([Parameter(Mandatory)][string]$GroupSid, [Parameter(Mandatory)][string]$UserSid)
@@ -13692,7 +13731,7 @@ function Invoke-TechLocalAccount {
     $admin = $Name -eq 'MISAdmin'
     $target = if ($admin) { $adminSid } else { $usersSid }
     $role = if ($admin) { 'local administrator' } else { 'standard local user' }
-    $account = Get-TechLocalIdentity -Name $Name
+    $account = Get-TechLocalIdentity -Name $Name -ForExpirationRepair
     $created = $false
     $changed = $false
     $secret = $null
@@ -13713,12 +13752,8 @@ function Invoke-TechLocalAccount {
             Write-StatusLog "Creating $env:COMPUTERNAME\$Name as a $role." -Level Info
             $secret = Read-TechAccountPassword -Name $Name
             if (!$secret) { Write-StatusLog 'Cancelled. No account was created.' -Level Info; return }
-            $params = @{Name=$Name; Password=$secret; AccountNeverExpires=$true}
-            if ($admin) {
-                $params.FullName = 'MIS Administrator'
-                # Retain the existing technician utility setting for newly created admins only.
-                $params.PasswordNeverExpires = $true
-            }
+            $params = @{Name=$Name; Password=$secret; AccountNeverExpires=$true; PasswordNeverExpires=$true}
+            if ($admin) { $params.FullName = 'MIS Administrator' }
             $new = New-LocalUser @params -ErrorAction Stop
             if (!$new.SID.Value) { throw "Creation returned no SID for $Name. Check Local Users and Groups." }
             $created = $true
@@ -13730,11 +13765,24 @@ function Invoke-TechLocalAccount {
         if (!$admin -and ($inAdmins -or $sid -match '-500$')) {
             throw "$Name already has local administrator rights. Review its privileges. No group membership was changed."
         }
+        $expiredAccount = $account.AccountExpires -and $account.AccountExpires -le (Get-Date)
+        if ($expiredAccount) {
+            Write-Warning "The local account $Name has already expired. Removing its end date restores sign-in eligibility."
+            if ((Read-Host "Type $Name to remove the expired account date or press Enter to cancel") -ine $Name) {
+                Write-StatusLog 'Cancelled. The expired account was left unchanged.' -Level Info
+                return
+            }
+        }
         if ($EnableStudentAutoLogon -and !$created) {
             $secret = Read-Host 'Current password for local CC-Student (Enter cancels)' -AsSecureString
             if (!$secret -or !$secret.Length) {
                 Write-StatusLog 'Cancelled. No sign-in settings changed.' -Level Info
                 return
+            }
+            # An elapsed account or password date can block the interactive check itself.
+            # Renew only an already expired policy here. Normally validate the credential first.
+            if ($expiredAccount -or ($account.PasswordExpires -and $account.PasswordExpires -le (Get-Date))) {
+                Set-TechLocalNonExpiring -Name $Name -Sid $sid
             }
             # One Windows check only. Do not retry or change the password on a failed sign-in.
             Assert-TechStudentCredential -Password $secret -Sid $sid
@@ -13748,18 +13796,19 @@ function Invoke-TechLocalAccount {
                     return
                 }
             }
-            $account = Get-TechLocalIdentity -Name $Name -ExpectedSid $sid
+            $account = Get-TechLocalIdentity -Name $Name -ExpectedSid $sid -ForExpirationRepair
             # A LocalUser object carries the local SID even when a domain account has the same name.
             Add-LocalGroupMember -SID $target -Member $account -ErrorAction Stop
             $changed = $true
         }
-        $null = Get-TechLocalIdentity -Name $Name -ExpectedSid $sid
+        $null = Get-TechLocalIdentity -Name $Name -ExpectedSid $sid -ForExpirationRepair
         if (!(Test-TechDirectMember -GroupSid $target -UserSid $sid)) {
             throw "Could not verify $role membership for $Name. Review the local groups before continuing."
         }
         if (!$admin -and (Test-TechDirectMember -GroupSid $adminSid -UserSid $sid)) {
             throw "Administrator membership detected for $Name. Review privileges before use."
         }
+        Set-TechLocalNonExpiring -Name $Name -Sid $sid
         $result = if ($created) { 'Created and verified' } elseif ($changed) { 'Updated membership and verified' } else { 'Verified' }
         Write-StatusLog "[OK] $result $env:COMPUTERNAME\$Name as a $role." -Level Success
         if ($EnableStudentAutoLogon) {
@@ -22269,7 +22318,7 @@ function Invoke-WindowsUpdateServicesRepair {
 function Show-Menu {
     Clear-Host
     Write-Host "[==========================================================]" -ForegroundColor Magenta
-    Write-Host "|              Compton College Tech Utils v1.17.2          |" -ForegroundColor Magenta
+    Write-Host "|              Compton College Tech Utils v1.17.3          |" -ForegroundColor Magenta
     Write-Host "[==========================================================]" -ForegroundColor Magenta
     Write-Host ""
 

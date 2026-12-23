@@ -1,10 +1,10 @@
-# Compton Tech Utils 1.17.2
+# Compton Tech Utils 1.17.3
 
 ## Set up a technician copy
 
 Save the public [Compton_Tech_Utils.ps1](../Compton_Tech_Utils.ps1) on a local drive or USB. This file includes the menu and all 11 support files as readable PowerShell and JSON. The [review copies](../TechUtils.Files) are optional. A neighboring file cannot replace an embedded dependency. The utility does not require a campus file share or a GitHub login.
 
-If you have the stock 1.17.0 or 1.17.1 script, open it normally while online in elevated 64-bit Windows PowerShell 5.1. The automatic updater should launch the new version. Confirm the menu shows 1.17.2 or later. The original file on your drive stays unchanged.
+If you have the stock 1.17.0, 1.17.1 or 1.17.2 script, open it normally while online in elevated 64-bit Windows PowerShell 5.1. The automatic updater should launch the new version. Confirm the menu shows 1.17.3 or later. The original file on your drive stays unchanged.
 
 Replace 1.15.3 or 1.16.0 once. The 1.15.3 startup path never called its update function and 1.16.0 shipped without that function. Replacing the copy on a shared USB drive once is enough for everyone who uses that copy.
 
@@ -29,9 +29,9 @@ Use `-SkipUpdateCheck` to open only the file in front of you, including when inv
 
 | Option | Tasks in this utility | Operating limits |
 | --- | --- | --- |
-| **1 · Local administrator** | Create or verify `.\MISAdmin`. The tool checks membership in the local Administrators group by security ID. | Confirm ownership before promoting an existing standard account. New administrators retain the earlier setting that their passwords do not expire. Existing passwords and expiration settings stay unchanged. |
+| **1 · Local administrator** | Create or verify `.\MISAdmin`. The tool checks membership in the local Administrators group by security ID. | Confirm ownership before promoting an existing standard account. The account and password are set to never expire. Existing passwords stay unchanged. |
 | **13 · System repair** | Check DISM and SFC results, run DISM RestoreHealth and SFC repair followed by verification, or inspect the Windows volume and start an online NTFS scan. | Review the tool output, DISM log and CBS log. A completed command alone does not prove the issue is fixed. No forced reboot, log clearing, offline disk repair or in-place upgrade. |
-| **15 · Local student and automatic sign-in** | Create or verify `.\CC-Student` in the local Users group and set Windows to sign in to that local account on startup. | Requires the current password for an existing account. Stops on administrator membership, a disabled account or failed credential validation. No password reset or automatic restart. |
+| **15 · Local student and automatic sign-in** | Create or verify `.\CC-Student` in the local Users group and set Windows to sign in to that local account on startup. | The account and password are set to never expire. Requires the current password for an existing account. Stops on administrator membership, a disabled account or failed credential validation. No password reset or automatic restart. |
 | **17 · Post-deployment** | Inspect installed apps, Office and device errors. Choose the full sequence or skip Windows. The sequence runs app and Office updates, the appropriate HP or Dell driver pass, then optional Windows updates. | Stops at a failed stage or detected restart boundary. Skips the vendor pass on other makes. No requested BIOS change, vendor power schedule, domain join, account creation or forced reboot. |
 | **20 · Lab applications and Office** | Inventory machine-wide software in both registry views, upgrade eligible WinGet applications with Office, request an Office-only update or deploy Office using a reviewed configuration. | Close Office first. Office-only servicing checks the Microsoft publisher. Check the build again after servicing. Deployment requires an approved `Office2024ConfigurationSHA256` and matching XML. |
 
@@ -41,9 +41,20 @@ These are attended workflows. Save open work before entering `RUN` on the update
 
 Internet access and approved vendor resources may still be needed for individual tasks. Windows servicing requires an approved machine-wide PSWindowsUpdate module or the matching configured package pin. WinGet and Office update actions depend on the local products. The Office deployment path uses the Office Deployment Tool, its configured XML and Microsoft downloads. Keep private settings outside the public repository.
 
+## Local account expiration
+
+On each thawed workstation, run **1** for `.\MISAdmin` and **15** for `.\CC-Student`. Each option sets both the account and its password to never expire, including when the account already exists. Updating the utility alone makes no account changes.
+
+- The utility checks the local security ID before adjusting either setting. It skips the write when both are already correct. It leaves machine-wide and domain password policies unchanged.
+- If an account's end date has passed, confirm the identity by typing the account name before restoring sign-in eligibility. Disabled accounts stay disabled.
+- For an existing student, supply the current password. If the account or password is already expired, the utility corrects expiration before testing sign-in. Those settings may remain corrected even if the password check fails. It does not configure a new automatic sign-in when validation fails.
+- Look for `Account never expires. Password never expires.` for each user. If either setting cannot be verified, review the reported error before refreezing. After a student password change, run option 15 again with the new password.
+
+The utility uses [Set-LocalUser](https://learn.microsoft.com/en-us/powershell/module/microsoft.powershell.localaccounts/set-localuser?view=powershell-5.1) for existing accounts and verifies the account end date separately from the [Win32_UserAccount](https://learn.microsoft.com/en-us/windows/win32/cimwin32prov/win32-useraccount) password expiration flag.
+
 ## Option 15 on a lab workstation
 
-Use this on an approved shared lab computer. Anyone with physical access can use the student session after startup. Keep its password unique to that purpose. A local administrator can recover an automatic sign-in secret. Windows password expiration and sign-in policies stay in effect.
+Use this on an approved shared lab computer. Anyone with physical access can use the student session after startup. Keep its password unique to that purpose. A local administrator can recover an automatic sign-in secret. Other Windows sign-in policies remain in effect.
 
 1. Thaw the pilot computer if it runs Deep Freeze. Open the utility in elevated 64-bit Windows PowerShell 5.1 and select **15**. If another account already has automatic sign-in, confirm `REPLACE` only when you intend to switch it to the local student.
 2. For a new account, enter the password twice. For an existing account, enter the current password once. The utility checks Windows interactive logon against the local computer and validates the returned security ID. It does not retry a failed password.

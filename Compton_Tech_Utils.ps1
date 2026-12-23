@@ -1,8 +1,10 @@
 ﻿# =====================================================================
 # ScriptName: Compton_Tech_Utils.ps1
-# ScriptVersion: 1.17.0
+# ScriptVersion: 1.17.1
 # LastUpdated: 2026-12-23
-# Changes: Restore native options 13, 17 and 20. Self-contained public GitHub edition.
+# Changes: Options 1 and 15 create or verify MISAdmin and CC-Student as local accounts.
+#          No stored credentials or automatic sign-in changes in either account option.
+# Previous: v1.17.0 restore native options 13, 17 and 20. Self-contained public GitHub edition.
 # Normal startup checks for a promoted version. Use -CheckForUpdate for a read-only query.
 # Use -SkipUpdateCheck for this file only or -VerifyOnly to validate embedded sources offline.
 # Previous: v1.16.0 restrict direct downloads, verify publisher and hashes, protect staging. -VerifyOnly runs offline.
@@ -113,7 +115,7 @@ function Get-TechByteHash {
 }
 
 # Public release channel. No branch, URL, executable name, or command comes from the feed.
-$script:TechVersion = [version]'1.17.0'
+$script:TechVersion = [version]'1.17.1'
 $script:TechLaunchFile = $PSCommandPath
 $script:TechUpdateNotice = 'Automatic update check skipped.'
 $script:TechVersionPattern = '(?:0|[1-9][0-9]{0,5})\.(?:0|[1-9][0-9]{0,5})\.(?:0|[1-9][0-9]{0,5})'
@@ -13352,67 +13354,6 @@ function Set-SystemSecurity {
     }
 }
 
-function Test-ExampleAdminStatus {
-    <#
-    .SYNOPSIS
-    Checks and configures ExampleAdmin account status
-    
-    .DESCRIPTION
-    Validates ExampleAdmin account exists and configures password policy
-    
-    .OUTPUTS
-    Returns hashtable with account status information
-    #>
-    
-    Write-StatusLog "Checking ExampleAdmin account status..." -Level "Info"
-    
-    try {
-        $ExampleAdmin = Get-LocalUser -Name "ExampleAdmin" -ErrorAction SilentlyContinue
-        
-        if (-not $ExampleAdmin) {
-            Write-StatusLog "[ERROR] ExampleAdmin account not found" -Level "Error"
-            return @{
-                Exists = $false
-                PasswordNeverExpires = $false
-                Enabled = $false
-                LastLogon = $null
-            }
-        }
-        
-        $accountInfo = @{
-            Exists = $true
-            PasswordNeverExpires = $ExampleAdmin.PasswordNeverExpires
-            Enabled = $ExampleAdmin.Enabled
-            LastLogon = $ExampleAdmin.LastLogon
-        }
-        
-        # Configure password policy if needed
-        if (-not $ExampleAdmin.PasswordNeverExpires) {
-            try {
-                Set-LocalUser -Name "ExampleAdmin" -PasswordNeverExpires $true
-                Write-StatusLog "[CONFIG] PasswordNeverExpires set for ExampleAdmin" -Level "Success"
-                $accountInfo.PasswordNeverExpires = $true
-            } catch {
-                Write-StatusLog "[ERROR] Failed to update ExampleAdmin password policy: $($_.Exception.Message)" -Level "Error"
-                throw
-            }
-        } else {
-            Write-StatusLog "[OK] ExampleAdmin exists with correct password policy" -Level "Success"
-        }
-        
-        # Check if account is enabled
-        if (-not $ExampleAdmin.Enabled) {
-            Write-StatusLog "[WARN] ExampleAdmin account is disabled" -Level "Warning"
-        }
-        
-        return $accountInfo
-        
-    } catch {
-        Write-StatusLog "[ERROR] Error checking ExampleAdmin status: $($_.Exception.Message)" -Level "Error"
-        throw
-    }
-}
-
 # -----------------------------------------------------------------------------
 # Initialization
 # -----------------------------------------------------------------------------
@@ -13429,8 +13370,7 @@ function Initialize-System {
         # Apply system security settings
         Set-SystemSecurity
         
-        # ExampleAdmin validation is intentionally not performed during startup.
-        # Use Option 1 when the local ExampleAdmin account needs to be created or verified.
+        # Account provisioning is only performed by an explicit menu selection.
         
         Write-StatusLog "System initialization completed" -Level "Success"
         
@@ -13460,235 +13400,143 @@ try {
 }
 
 # -----------------------------------------------------------------------------
-# Option 1 - Create ExampleAdmin Local Admin Account
-# -----------------------------------------------------------------------------
-function Test-SecureStringsEqual {
-    param(
-        [Parameter(Mandatory)][securestring]$A,
-        [Parameter(Mandatory)][securestring]$B
-    )
-    $ptrA = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($A)
-    $ptrB = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($B)
+# Options 1 and 15 only act on local accounts. No automatic sign-in or password reset.
+function Test-TechPasswordPair {
+    param([Parameter(Mandatory)][securestring]$First, [Parameter(Mandatory)][securestring]$Second)
+    if (!$First.Length -or $First.Length -ne $Second.Length) { return $false }
+    $a = $b = [IntPtr]::Zero
     try {
-        $sa = [Runtime.InteropServices.Marshal]::PtrToStringBSTR($ptrA)
-        $sb = [Runtime.InteropServices.Marshal]::PtrToStringBSTR($ptrB)
-        return [string]::Equals($sa, $sb, [System.StringComparison]::Ordinal)
-    }
-    finally {
-        if ($ptrA -ne [IntPtr]::Zero) { [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($ptrA) }
-        if ($ptrB -ne [IntPtr]::Zero) { [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($ptrB) }
-    }
-} # end Test-SecureStringsEqual
-
-function Get-SecurePassword {
-    [CmdletBinding()]
-    param(
-        [Parameter(Mandatory)][string]$AccountName,
-        [int]$MaxAttempts = 3
-    )
-    function Test-SecEq {
-        param([securestring]$A,[securestring]$B)
-        try {
-            $pa = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($A)
-            $pb = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($B)
-            try {
-                $sa = [Runtime.InteropServices.Marshal]::PtrToStringBSTR($pa)
-                $sb = [Runtime.InteropServices.Marshal]::PtrToStringBSTR($pb)
-                return [string]::Equals($sa, $sb, [System.StringComparison]::Ordinal)
-            } finally {
-                if ($pa -ne [IntPtr]::Zero) { [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($pa) }
-                if ($pb -ne [IntPtr]::Zero) { [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($pb) }
-            }
-        } catch {
-            $sa = (New-Object PSCredential 'u',$A).GetNetworkCredential().Password
-            $sb = (New-Object PSCredential 'u',$B).GetNetworkCredential().Password
-            $eq = [string]::Equals($sa, $sb, [System.StringComparison]::Ordinal)
-            $sa = $sb = $null
-            [System.GC]::Collect()
-            return $eq
+        $a = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($First)
+        $b = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($Second)
+        $nonSpace = $false
+        for ($i = 0; $i -lt $First.Length; $i++) {
+            $unit = [Runtime.InteropServices.Marshal]::ReadInt16($a,2*$i)
+            if ($unit -eq 0 -or $unit -ne [Runtime.InteropServices.Marshal]::ReadInt16($b,2*$i)) { return $false }
+            if (![char]::IsWhiteSpace([char]($unit -band 65535))) { $nonSpace = $true }
         }
+        return $nonSpace
+    } finally {
+        if ($a -ne [IntPtr]::Zero) { [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($a) }
+        if ($b -ne [IntPtr]::Zero) { [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($b) }
     }
-    $attempt = 0
-    do {
-        $attempt++
-        Write-Host "`nPassword Entry (Attempt $attempt of $MaxAttempts)" -ForegroundColor Cyan
-        try {
-            $p1 = Read-Host "Enter password for '$AccountName'" -AsSecureString
-            $p2 = Read-Host "Confirm password for '$AccountName'" -AsSecureString
-            if (-not $p1 -or -not $p2) { Write-StatusLog "[ERROR] Empty password not allowed" -Level "Error"; continue }
-            $p1txt = (New-Object PSCredential 'u',$p1).GetNetworkCredential().Password
-            if ([string]::IsNullOrWhiteSpace($p1txt)) { Write-StatusLog "[ERROR] Password cannot be blank/whitespace" -Level "Error"; $p1txt = $null; continue }
-            $p1txt = $null
-            if (-not (Test-SecEq $p1 $p2)) { Write-StatusLog "[ERROR] Passwords do not match" -Level "Error"; continue }
-            Write-StatusLog "[OK] Password validated successfully" -Level "Success"
-            return $p1
-        } catch {
-            Write-StatusLog "[ERROR] Password prompt failed: $($_.Exception.Message)" -Level "Error"
-        } finally {
-            [System.GC]::Collect()
-        }
-    } while ($attempt -lt $MaxAttempts)
-    Write-StatusLog "[ERROR] Maximum password attempts exceeded" -Level "Error"
-    return $null
-} # end Get-SecurePassword
-
-function Test-AdminGroupMembership {
-    [CmdletBinding()]
-    param([Parameter(Mandatory)][string]$AccountName)
-    try {
-        $adminGroup = Get-LocalGroup -Name "Administrators"
-        $members = Get-LocalGroupMember -Group $adminGroup -ErrorAction Stop
-        $machineQualified = "$env:COMPUTERNAME\$AccountName"
-        $isMember = $false
-        foreach ($m in $members) {
-            if ($m.Name -ieq $machineQualified -or $m.Name -ieq $AccountName) { $isMember = $true; break }
-        }
-        if ($isMember) {
-            Write-StatusLog "[OK] Account has administrative privileges" -Level "Success"
-        } else {
-            Write-StatusLog "[WARN] Account missing administrative privileges" -Level "Warning"
-            try {
-                Add-LocalGroupMember -Group "Administrators" -Member $AccountName -ErrorAction Stop
-                Write-StatusLog "[OK] Account added to Administrators group" -Level "Success"
-                return $true
-            } catch {
-                Write-StatusLog "[ERROR] Failed to add account to Administrators group: $($_.Exception.Message)" -Level "Error"
-                return $false
-            }
-        }
-        return $isMember
-    } catch {
-        Write-StatusLog "[ERROR] Error checking admin group membership: $($_.Exception.Message)" -Level "Error"
-        return $false
-    }
-} # end Test-AdminGroupMembership
-
-function New-LocalAdminAccount {
-    [CmdletBinding()]
-    param([Parameter(Mandatory)][string]$AccountName)
-    $result = @{
-        AccountExists       = $false
-        AccountCreated      = $false
-        PasswordConfigured  = $false
-        AdminRights         = $false
-        Errors              = @()
-    }
-    try {
-        $password = Get-SecurePassword -AccountName $AccountName
-        if (-not $password) { $result.Errors += "Failed to obtain valid password"; return $result }
-
-        Write-StatusLog "Creating local user account..." -Level "Info"
-        $newUserParams = @{
-            Name                     = $AccountName
-            Password                 = $password
-            FullName                 = "MIS Administrator"
-            PasswordNeverExpires     = $true
-            AccountNeverExpires      = $true
-            UserMayNotChangePassword = $false
-        }
-        # NOTE: Intentionally omitting -Description due to 48-char limit
-        New-LocalUser @newUserParams -ErrorAction Stop | Out-Null
-
-        $result.AccountCreated = $true
-        $result.PasswordConfigured = $true
-        Write-StatusLog "[OK] Account '$AccountName' created successfully" -Level "Success"
-
-        Add-LocalGroupMember -Group "Administrators" -Member $AccountName -ErrorAction Stop
-        $result.AdminRights = $true
-        Write-StatusLog "[OK] Account added to Administrators group" -Level "Success"
-
-        $createdAccount = Get-LocalUser -Name $AccountName
-        Write-StatusLog "[OK] Account verification completed" -Level "Success"
-        Write-Host "   - Password Never Expires: $($createdAccount.PasswordNeverExpires)" -ForegroundColor Green
-        Write-Host "   - Account Never Expires: $(-not $createdAccount.AccountExpires)" -ForegroundColor Green
-        Write-Host "   - Account Enabled: $($createdAccount.Enabled)" -ForegroundColor Green
-
-        $global:LastStatus = "[OK] ExampleAdmin account created and configured successfully"
-    } catch {
-        $errorMsg = "Failed to create account: $($_.Exception.Message)"
-        Write-StatusLog "[ERROR] $errorMsg" -Level "Error"
-        $result.Errors += $errorMsg
-        $global:LastStatus = "[ERROR] Failed to create ExampleAdmin account"
-    }
-    return $result
-} # end New-LocalAdminAccount
-
-function New-ExampleAdminAccount {
-    <#
-    .SYNOPSIS
-    Creates or validates ExampleAdmin account with proper security configuration
-    #>
-    [CmdletBinding()]
-    param(
-        [Parameter()][ValidateNotNullOrEmpty()][string]$AccountName = "ExampleAdmin",
-        [Parameter()][switch]$Force
-    )
-    Write-StatusLog "Processing ExampleAdmin account: $AccountName" -Level "Info"
-    $result = @{
-        AccountExists       = $false
-        AccountCreated      = $false
-        PasswordConfigured  = $false
-        AdminRights         = $false
-        Errors              = @()
-    }
-    try {
-        $existingAccount = Get-LocalUser -Name $AccountName -ErrorAction SilentlyContinue
-        if ($existingAccount) {
-            $result.AccountExists = $true
-            Write-StatusLog "[OK] Account '$AccountName' already exists" -Level "Success"
-
-            if (-not $existingAccount.PasswordNeverExpires) {
-                try {
-                    Set-LocalUser -Name $AccountName -PasswordNeverExpires $true
-                    Write-StatusLog "[CONFIG] Password policy updated: PasswordNeverExpires enabled" -Level "Success"
-                    $result.PasswordConfigured = $true
-                } catch {
-                    $errorMsg = "Failed to update password policy: $($_.Exception.Message)"
-                    Write-StatusLog "[ERROR] $errorMsg" -Level "Error"
-                    $result.Errors += $errorMsg
-                }
-            } else {
-                Write-StatusLog "[OK] Password policy already configured correctly" -Level "Success"
-                $result.PasswordConfigured = $true
-            }
-
-            $result.AdminRights = Test-AdminGroupMembership -AccountName $AccountName
-
-            if ($Force) {
-                $newPassword = Get-SecurePassword -AccountName $AccountName
-                if ($newPassword) {
-                    try {
-                        Set-LocalUser -Name $AccountName -Password $newPassword -ErrorAction Stop
-                        Write-StatusLog "[OK] Password reset completed" -Level "Success"
-                    } catch {
-                        $errorMsg = "Failed to reset password: $($_.Exception.Message)"
-                        Write-StatusLog "[ERROR] $errorMsg" -Level "Error"
-                        $result.Errors += $errorMsg
-                    }
-                } else {
-                    $result.Errors += "Failed to obtain valid password for reset"
-                }
-            }
-
-            $global:LastStatus = if ($result.Errors.Count -eq 0) {
-                "[OK] ExampleAdmin account validated and configured"
-            } else {
-                "[WARN] ExampleAdmin account exists but has configuration issues"
-            }
-        } else {
-            Write-StatusLog "[WARN] Account '$AccountName' not found. Initiating creation process..." -Level "Warning"
-            $result = New-LocalAdminAccount -AccountName $AccountName
-        }
-    } catch {
-        $errorMsg = "Critical error processing ExampleAdmin account: $($_.Exception.Message)"
-        Write-StatusLog "[ERROR] $errorMsg" -Level "Error"
-        $result.Errors += $errorMsg
-        $global:LastStatus = "[ERROR] Failed to process ExampleAdmin account"
-    }
-    return $result
 }
 
-# -----------------------------------------------------------------------------
+function Read-TechAccountPassword {
+    param([Parameter(Mandatory)][string]$Name)
+    for ($attempt = 1; $attempt -le 3; $attempt++) {
+        $first = $second = $null
+        $accepted = $false
+        try {
+            $first = Read-Host "Enter a new local password for $Name (Enter cancels)" -AsSecureString
+            if (!$first -or !$first.Length) { return }
+            $second = Read-Host "Confirm password for $Name" -AsSecureString
+            if (!$second -or !$second.Length) { return }
+            if (Test-TechPasswordPair $first $second) {
+                $accepted = $true
+                return $first
+            }
+            Write-Warning 'Passwords must match exactly and cannot be blank.'
+        } finally {
+            if ($second) { $second.Dispose() }
+            if ($first -and !$accepted) { $first.Dispose() }
+        }
+    }
+    throw 'Password confirmation failed. No account was created.'
+}
+
+function Get-TechLocalIdentity {
+    param([Parameter(Mandatory)][string]$Name, [string]$ExpectedSid)
+    # A lookup error must not be mistaken for an absent user.
+    $matchesForName = @(Get-LocalUser -ErrorAction Stop | Where-Object { $_.Name -ieq $Name })
+    if (!$matchesForName.Count -and !$ExpectedSid) { return }
+    if ($matchesForName.Count -ne 1) { throw "Could not verify a unique local account for $Name." }
+    $account = $matchesForName[0]
+    if ([string]$account.PrincipalSource -ne 'Local' -or !$account.SID.Value) {
+        throw "Cannot verify that $Name belongs to the local computer."
+    }
+    if ($ExpectedSid -and $account.SID.Value -ne $ExpectedSid) {
+        throw "The local identity for $Name changed during verification. Inspect the account."
+    }
+    if (!$account.Enabled) { throw "Local account $Name is disabled. Review it before enabling it." }
+    if ($account.AccountExpires -and $account.AccountExpires -le (Get-Date)) {
+        throw "Local account $Name has expired. Review the account policy."
+    }
+    return $account
+}
+
+function Test-TechDirectMember {
+    param([Parameter(Mandatory)][string]$GroupSid, [Parameter(Mandatory)][string]$UserSid)
+    # Compare the SID rather than a translated group name or an unqualified user name.
+    $members = @(Get-LocalGroupMember -SID $GroupSid -ErrorAction Stop)
+    foreach ($member in $members) {
+        if ($member.SID.Value -eq $UserSid) { return $true }
+    }
+    return $false
+}
+
+function Invoke-TechLocalAccount {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][ValidateSet('MISAdmin','CC-Student')][string]$Name)
+    Assert-TechWorkstation
+    $adminSid = 'S-1-5-32-544'
+    $usersSid = 'S-1-5-32-545'
+    $admin = $Name -eq 'MISAdmin'
+    $target = if ($admin) { $adminSid } else { $usersSid }
+    $role = if ($admin) { 'local administrator' } else { 'standard local user' }
+    $account = Get-TechLocalIdentity -Name $Name
+    $created = $false
+    $changed = $false
+    if (!$account) {
+        Write-StatusLog "Creating $env:COMPUTERNAME\$Name as a $role." -Level Info
+        $secret = Read-TechAccountPassword -Name $Name
+        if (!$secret) { Write-StatusLog 'Cancelled. No account was created.' -Level Info; return }
+        try {
+            $params = @{Name=$Name; Password=$secret; AccountNeverExpires=$true}
+            if ($admin) {
+                $params.FullName = 'MIS Administrator'
+                # Retain the existing technician utility setting for newly created admins only.
+                $params.PasswordNeverExpires = $true
+            }
+            $new = New-LocalUser @params -ErrorAction Stop
+        } finally {
+            $secret.Dispose()
+        }
+        if (!$new.SID.Value) { throw "Creation returned no SID for $Name. Check Local Users and Groups." }
+        $created = $true
+        $account = Get-TechLocalIdentity -Name $Name -ExpectedSid $new.SID.Value
+    }
+
+    $sid = [string]$account.SID.Value
+    $inAdmins = Test-TechDirectMember -GroupSid $adminSid -UserSid $sid
+    if (!$admin -and ($inAdmins -or $sid -match '-500$')) {
+        throw "$Name already has local administrator rights. Review its privileges. No group membership was changed."
+    }
+    $inTarget = if ($admin) { $inAdmins } else { Test-TechDirectMember -GroupSid $usersSid -UserSid $sid }
+    if (!$inTarget) {
+        if ($admin -and !$created) {
+            Write-Warning "Existing local account $env:COMPUTERNAME\$Name ($sid) is not an administrator. Verify its owner first."
+            if ((Read-Host 'Type MISAdmin to grant local administrator rights or press Enter to cancel') -cne 'MISAdmin') {
+                Write-StatusLog 'Cancelled. The existing account was left unchanged.' -Level Info
+                return
+            }
+        }
+        $account = Get-TechLocalIdentity -Name $Name -ExpectedSid $sid
+        # A LocalUser object carries the local SID even when a domain account has the same name.
+        Add-LocalGroupMember -SID $target -Member $account -ErrorAction Stop
+        $changed = $true
+    }
+    $null = Get-TechLocalIdentity -Name $Name -ExpectedSid $sid
+    if (!(Test-TechDirectMember -GroupSid $target -UserSid $sid)) {
+        throw "Could not verify $role membership for $Name. Review the local groups before continuing."
+    }
+    if (!$admin -and (Test-TechDirectMember -GroupSid $adminSid -UserSid $sid)) {
+        throw "Administrator membership detected for $Name. Review privileges before use."
+    }
+    $result = if ($created) { 'Created and verified' } elseif ($changed) { 'Updated membership and verified' } else { 'Verified' }
+    Write-StatusLog "[OK] $result $env:COMPUTERNAME\$Name as a $role." -Level Success
+}
+
+
 # -----------------------------------------------------------------------------
 # Option 2 - Remove Bloatware
 # -----------------------------------------------------------------------------
@@ -18284,6 +18132,8 @@ function Remove-UserProfilesClassroom {
 )
     if (-not $PSCmdlet.ShouldProcess($env:COMPUTERNAME, 'Run profile cleanup and user-environment maintenance')) { return }
     $parameters = @{}; foreach ($key in $PSBoundParameters.Keys) { if ($key -notin @('WhatIf','Confirm')) { $parameters[$key]=$PSBoundParameters[$key] } }
+    # Keep both local profiles in the exclusion list. Preserve the original deployment safeguards.
+    $parameters['ExcludedProfiles'] = [string[]](@($ExcludedProfiles) + @('MISAdmin','CC-Student') | Sort-Object -Unique)
     Invoke-TechMaintenanceScript -ScriptName '02_Remove_User_Profiles.ps1' -Parameters $parameters
 }
 
@@ -18292,479 +18142,7 @@ function Remove-UserProfilesClassroom {
 Set-Alias -Name Remove-UserProfiles -Value Remove-UserProfilesClassroom -Force
 
 # -----------------------------------------------------------------------------
-# Option 15 - Enable Automatic Login with ExampleStudent
-# -----------------------------------------------------------------------------
-function Set-DomainAutoLogin {
-    [CmdletBinding(SupportsShouldProcess)]
-    param(
-        [Parameter(Mandatory = $false)]
-        [string]$UserName = "ExampleStudent",
-        
-        [Parameter(Mandatory = $false)]
-        [securestring]$Password,
-        
-        [Parameter(Mandatory = $false)]
-        [string]$DomainName = "example.invalid",
-        
-        [switch]$DisableAutoLogin,
-        [switch]$Force,
-        [string]$LogPath = (Join-Path (Get-ComptonLogDirectory) ("AutoLoginConfig_{0}.log" -f (Get-Date -Format 'yyyyMMdd_HHmmss'))),
-        [int]$AutoLoginCount = 1,  # Number of auto-logins before disabling
-        [switch]$UseLocalSystemEncryption
-    )
-
-    # Security: Require elevation
-    if (-not ([Security.Principal.WindowsPrincipal] [Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole] "Administrator")) {
-        throw "This function must be run as Administrator"
-    }
-
-    $ErrorActionPreference = 'Stop'
-    $ProgressPreference = 'SilentlyContinue'
-    
-    # Initialize tracking
-    $script:AutoLoginLogEntries = @()
-    $stopwatch = [System.Diagnostics.Stopwatch]::StartNew()
-    
-    function Write-LogEntry {
-        param([string]$Message, [string]$Level = 'INFO')
-        $timestamp = Get-Date -Format 'yyyy-MM-dd HH:mm:ss'
-        $logEntry = "[$timestamp] [$Level] $Message"
-        $script:AutoLoginLogEntries += $logEntry
-        
-        switch ($Level) {
-            'ERROR' { Write-Host $Message -ForegroundColor Red }
-            'WARNING' { Write-Host $Message -ForegroundColor Yellow }
-            'SUCCESS' { Write-Host $Message -ForegroundColor Green }
-            'INFO' { Write-Host $Message -ForegroundColor Cyan }
-            'SECURITY' { Write-Host $Message -ForegroundColor Magenta }
-        }
-    }
-
-    # Security: Secure credential management
-    function Get-SecureCredential {
-        param(
-            [string]$Username,
-            [string]$Domain,
-            [securestring]$SecurePassword
-        )
-        
-        if (-not $SecurePassword) {
-            Write-LogEntry "[WARN] SECURITY WARNING: Auto-login requires storing credentials" 'WARNING'
-            Write-LogEntry "Consider using alternative authentication methods for production" 'WARNING'
-            
-            if (-not $Force) {
-                $response = Read-Host "Continue with credential storage? (Type 'ACCEPT' to proceed)"
-                if ($response -ne 'ACCEPT') {
-                    throw "Operation cancelled - credential storage not accepted"
-                }
-            }
-            
-            # Prompt for secure password
-            $SecurePassword = Read-Host "Enter password for $Domain\$Username" -AsSecureString
-            if (-not $SecurePassword -or $SecurePassword.Length -eq 0) {
-                throw "Password is required for auto-login configuration"
-            }
-        }
-        
-        return New-Object System.Management.Automation.PSCredential("$Domain\$Username", $SecurePassword)
-    }
-
-    # Security: Registry validation and backup
-    function Backup-AutoLoginSettings {
-        $regPath = "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon"
-        $backupData = @{}
-        
-        $settingsToBackup = @(
-            'AutoAdminLogon',
-            'DefaultUserName', 
-            'DefaultDomainName',
-            'AutoLogonCount'
-        )
-        
-        foreach ($setting in $settingsToBackup) {
-            try {
-                $value = Get-ItemProperty -Path $regPath -Name $setting -ErrorAction SilentlyContinue
-                if ($value) {
-                    $backupData[$setting] = $value.$setting
-                }
-            } catch {
-                # Setting doesn't exist, which is fine
-            }
-        }
-        
-        if ($backupData.Count -gt 0) {
-            try {
-                $backupFile = Join-Path (Get-ComptonLogDirectory) ("AutoLoginBackup_{0}.json" -f (Get-Date -Format 'yyyyMMdd_HHmmss'))
-                $backupData | ConvertTo-Json | Out-File -FilePath $backupFile -Encoding UTF8
-                Write-LogEntry "[OK] Registry backup saved to: $backupFile" 'INFO'
-                return $backupFile
-            } catch {
-                Write-LogEntry "[WARN] Failed to save registry backup: $_" 'WARNING'
-            }
-        }
-        
-        return $null
-    }
-
-    # Security: Secure password encryption using DPAPI
-    function Protect-AutoLoginPassword {
-        param([securestring]$SecurePassword)
-        
-        try {
-            # Convert SecureString to encrypted string using DPAPI
-            $ptr = [System.Runtime.InteropServices.Marshal]::SecureStringToBSTR($SecurePassword)
-            $plaintext = [System.Runtime.InteropServices.Marshal]::PtrToStringBSTR($ptr)
-            [System.Runtime.InteropServices.Marshal]::ZeroFreeBSTR($ptr)
-            
-            # Use DPAPI to encrypt for local machine
-            $bytes = [System.Text.Encoding]::UTF8.GetBytes($plaintext)
-            $encryptedBytes = [System.Security.Cryptography.ProtectedData]::Protect(
-                $bytes, 
-                $null, 
-                [System.Security.Cryptography.DataProtectionScope]::LocalMachine
-            )
-            
-            # Clear plaintext from memory
-            $plaintext = $null
-            [System.GC]::Collect()
-            
-            return [System.Convert]::ToBase64String($encryptedBytes)
-            
-        } catch {
-            throw "Failed to encrypt password: $_"
-        }
-    }
-
-    # Security: Domain validation
-    function Test-DomainConnectivity {
-        param([string]$DomainName)
-        
-        try {
-            Write-LogEntry "[SCAN] Validating domain connectivity..." 'INFO'
-            
-            # Test domain controller connectivity
-            $domainController = Resolve-DnsName -Name $DomainName -Type A -ErrorAction Stop
-            if (-not $domainController) {
-                return $false
-            }
-            
-            # Test LDAP connectivity
-            $ldapTest = Test-NetConnection -ComputerName $DomainName -Port 389 -WarningAction SilentlyContinue
-            if (-not $ldapTest.TcpTestSucceeded) {
-                Write-LogEntry "[WARN] LDAP connectivity test failed" 'WARNING'
-                return $false
-            }
-            
-            Write-LogEntry "[OK] Domain connectivity validated" 'SUCCESS'
-            return $true
-            
-        } catch {
-            Write-LogEntry "[WARN] Domain validation failed: $_" 'WARNING'
-            return $false
-        }
-    }
-
-    # Speed: Optimized registry operations
-    Remove-ItemProperty -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon' -Name ForceAutoLogon -ErrorAction SilentlyContinue
-    function Set-AutoLoginRegistry {
-        param(
-            [string]$Username,
-            [string]$Domain,
-            [securestring]$SecurePassword,
-            [int]$LoginCount
-        )
-
-        $regPath = "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon"
-        $settingsApplied = 0
-        $passwordPtr = [IntPtr]::Zero
-        $plainPassword = $null
-
-        function Set-WinlogonRegistryValue {
-            param(
-                [Parameter(Mandatory)][string]$Name,
-                [Parameter(Mandatory)][object]$Value,
-                [Parameter(Mandatory)][ValidateSet('String','DWord')][string]$PropertyType
-            )
-
-            if ($PSCmdlet.ShouldProcess("$regPath\$Name", "Set registry value")) {
-                $existing = Get-ItemProperty -Path $regPath -Name $Name -ErrorAction SilentlyContinue
-
-                if ($existing -and $null -ne $existing.$Name) {
-                    Set-ItemProperty -Path $regPath -Name $Name -Value $Value -ErrorAction Stop
-                }
-                else {
-                    New-ItemProperty -Path $regPath -Name $Name -Value $Value -PropertyType $PropertyType -Force -ErrorAction Stop | Out-Null
-                }
-
-                Write-LogEntry "[OK] Set $Name" 'SUCCESS'
-                $script:AutoLoginSettingsApplied++
-            }
-        }
-
-        if (-not (Test-Path $regPath)) {
-            throw "Winlogon registry path not found: $regPath"
-        }
-
-        if (-not $SecurePassword -or $SecurePassword.Length -eq 0) {
-            throw "Password is required for auto-login configuration"
-        }
-
-        try {
-            # Windows AutoAdminLogon requires DefaultPassword to be stored as a regular Winlogon string value.
-            # The password is collected interactively and is not hardcoded in the script.
-            $passwordPtr = [System.Runtime.InteropServices.Marshal]::SecureStringToBSTR($SecurePassword)
-            $plainPassword = [System.Runtime.InteropServices.Marshal]::PtrToStringBSTR($passwordPtr)
-
-            if ([string]::IsNullOrWhiteSpace($plainPassword)) {
-                throw "Password is required for auto-login configuration"
-            }
-
-            $script:AutoLoginSettingsApplied = 0
-
-            Set-WinlogonRegistryValue -Name 'AutoAdminLogon' -Value '1' -PropertyType 'String'
-            Set-WinlogonRegistryValue -Name 'DefaultUserName' -Value $Username -PropertyType 'String'
-            Set-WinlogonRegistryValue -Name 'DefaultDomainName' -Value $Domain -PropertyType 'String'
-            Set-WinlogonRegistryValue -Name 'DefaultPassword' -Value $plainPassword -PropertyType 'String'
-            Set-WinlogonRegistryValue -Name 'AutoLogonCount' -Value $LoginCount -PropertyType 'DWord'
-
-            $settingsApplied = $script:AutoLoginSettingsApplied
-        }
-        catch {
-            Write-LogEntry "[X] Failed to apply Winlogon auto-login registry settings: $_" 'ERROR'
-            throw
-        }
-        finally {
-            if ($passwordPtr -ne [IntPtr]::Zero) {
-                [System.Runtime.InteropServices.Marshal]::ZeroFreeBSTR($passwordPtr)
-            }
-            $plainPassword = $null
-            Remove-Variable -Name AutoLoginSettingsApplied -Scope Script -ErrorAction SilentlyContinue
-        }
-
-        return $settingsApplied
-    }
-
-    try {
-        Write-LogEntry "=== Domain Auto-Login Configuration Started ===" 'INFO'
-        
-        if ($WhatIfPreference) {
-            Write-LogEntry "WhatIf mode - no registry changes will be made" 'INFO'
-        }
-
-        # Handle disable auto-login request
-        if ($DisableAutoLogin) {
-            Write-LogEntry "[BLOCK] Disabling auto-login..." 'INFO'
-            
-            $regPath = "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon"
-            
-            if ($PSCmdlet.ShouldProcess($regPath, "Disable auto-login")) {
-                try {
-                    Set-ItemProperty -Path $regPath -Name "AutoAdminLogon" -Value "0" -Type String -ErrorAction Stop
-                    
-                    # Clear stored credentials for security
-                    $credentialSettings = @('DefaultPassword', 'DefaultUserName', 'DefaultDomainName', 'AutoLogonCount')
-                    foreach ($setting in $credentialSettings) {
-                        try {
-                            Remove-ItemProperty -Path $regPath -Name $setting -ErrorAction SilentlyContinue
-                        } catch {
-                            # Setting may not exist, continue
-                        }
-                    }
-                    
-                    Write-LogEntry "[OK] Auto-login disabled and credentials cleared" 'SUCCESS'
-                    $global:LastStatus = "[OK] Auto-login disabled successfully."
-                    return
-                    
-                } catch {
-                    throw "Failed to disable auto-login: $_"
-                }
-            }
-            return
-        }
-
-        # Security: Critical warning about auto-login risks
-        if (-not $Force) {
-            Write-Host "`n" + "="*70 -ForegroundColor Red
-            Write-Host "CRITICAL SECURITY WARNING - AUTO-LOGIN CONFIGURATION" -ForegroundColor Red -BackgroundColor Black
-            Write-Host "="*70 -ForegroundColor Red
-            Write-Host "This configuration will:" -ForegroundColor Yellow
-            Write-Host "  - Store domain credentials on local system" -ForegroundColor Yellow
-            Write-Host "  - Allow automatic login without authentication" -ForegroundColor Yellow
-            Write-Host "  - Potentially expose credentials to local attacks" -ForegroundColor Yellow
-            Write-Host "`nRECOMMENDATIONS:" -ForegroundColor Cyan
-            Write-Host "  - Use only in secure, controlled environments" -ForegroundColor Cyan
-            Write-Host "  - Consider using domain Group Policy instead" -ForegroundColor Cyan
-            Write-Host "  - Limit auto-login count to minimize exposure" -ForegroundColor Cyan
-            Write-Host "  - Regularly rotate the password" -ForegroundColor Cyan
-            Write-Host "="*70 -ForegroundColor Red
-            
-            $confirmation = Read-Host "`n[?] Type 'UNDERSTAND' to acknowledge security risks and continue"
-            if ($confirmation -ne 'UNDERSTAND') {
-                Write-LogEntry "Operation cancelled - security risks not acknowledged" 'WARNING'
-                $global:LastStatus = "[WARN] User cancelled auto-login configuration."
-                return
-            }
-        }
-
-        # Validate inputs
-        Write-LogEntry "[SCAN] Validating configuration parameters..." 'INFO'
-        
-        if ([string]::IsNullOrWhiteSpace($UserName)) {
-            throw "Username cannot be empty"
-        }
-        
-        if ([string]::IsNullOrWhiteSpace($DomainName)) {
-            throw "Domain name cannot be empty"
-        }
-        
-        # Security: Validate domain connectivity
-        $domainConnectivity = Test-DomainConnectivity -DomainName $DomainName
-        if (-not $domainConnectivity -and -not $Force) {
-            throw "Domain connectivity validation failed. Use -Force to override."
-        }
-
-        # Security: Get secure credentials
-        Write-LogEntry "[LOCK] Processing credentials securely..." 'SECURITY'
-        $credential = Get-SecureCredential -Username $UserName -Domain $DomainName -SecurePassword $Password
-        
-        # Security: Test credential validity (optional)
-        if ($domainConnectivity) {
-            try {
-                Write-LogEntry "[SCAN] Validating credentials..." 'INFO'
-                # Note: In production, you might want to test credentials against domain
-                # This is omitted here to avoid additional authentication attempts
-                Write-LogEntry "[OK] Credential format validated" 'SUCCESS'
-            } catch {
-                Write-LogEntry "[WARN] Credential validation failed: $_" 'WARNING'
-                if (-not $Force) {
-                    throw "Invalid credentials provided"
-                }
-            }
-        }
-
-        # Security: Backup current settings
-        Write-LogEntry "[SAVE] Backing up current auto-login settings..." 'INFO'
-        $backupFile = Backup-AutoLoginSettings
-        
-        if ($WhatIfPreference) {
-            Write-LogEntry "WhatIf: Would configure auto-login for $DomainName\$UserName" 'INFO'
-            Write-LogEntry "WhatIf: Would set AutoLogonCount to $AutoLoginCount" 'INFO'
-            $global:LastStatus = "[INFO] WhatIf completed - auto-login would be configured."
-            return
-        }
-
-        # Apply registry settings
-        Write-LogEntry "[NOTE] Applying auto-login registry settings..." 'INFO'
-        Write-LogEntry "[SECURITY] Password was entered interactively; no hardcoded password exists in this script." 'SECURITY'
-        $settingsCount = Set-AutoLoginRegistry -Username $UserName -Domain $DomainName -SecurePassword $credential.Password -LoginCount $AutoLoginCount
-        
-        # Security: Verify settings were applied
-        Write-LogEntry "[SCAN] Verifying configuration..." 'INFO'
-        $regPath = "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon"
-        
-        try {
-            $autoLogonValue = Get-ItemProperty -Path $regPath -Name "AutoAdminLogon" -ErrorAction Stop
-            $userNameValue = Get-ItemProperty -Path $regPath -Name "DefaultUserName" -ErrorAction Stop
-            $domainValue = Get-ItemProperty -Path $regPath -Name "DefaultDomainName" -ErrorAction Stop
-            
-            if ($autoLogonValue.AutoAdminLogon -eq "1" -and 
-                $userNameValue.DefaultUserName -eq $UserName -and 
-                $domainValue.DefaultDomainName -eq $DomainName) {
-                
-                Write-LogEntry "[OK] Auto-login configuration verified successfully" 'SUCCESS'
-            } else {
-                throw "Configuration verification failed"
-            }
-        } catch {
-            throw "Failed to verify auto-login configuration: $_"
-        }
-
-        # Security: Set appropriate permissions on registry key
-        try {
-            Write-LogEntry "[SECURE] Securing registry permissions..." 'SECURITY'
-            
-            $acl = Get-Acl -Path $regPath
-            # Remove inherited permissions to protect stored credentials
-            $acl.SetAccessRuleProtection($true, $true)
-            
-            # Keep only essential permissions (System, Administrators)
-            $accessRules = $acl.Access | Where-Object { 
-                $_.IdentityReference -notmatch "(Users|Everyone|Authenticated Users)" 
-            }
-            
-            Set-Acl -Path $regPath -AclObject $acl
-            Write-LogEntry "[OK] Registry permissions secured" 'SUCCESS'
-            
-        } catch {
-            Write-LogEntry "[WARN] Failed to secure registry permissions: $_" 'WARNING'
-        }
-
-    } catch {
-        Write-LogEntry "Critical error during auto-login configuration: $_" 'ERROR'
-        $global:LastStatus = "[ERROR] Auto-login configuration failed: $_"
-        throw
-    } finally {
-        $stopwatch.Stop()
-        $duration = $stopwatch.Elapsed.TotalSeconds
-        
-        Write-LogEntry "`n[SUMMARY] Configuration Summary:" 'INFO'
-        Write-LogEntry "Duration: $([math]::Round($duration, 2)) seconds" 'INFO'
-        
-        if (-not $DisableAutoLogin -and -not $WhatIfPreference) {
-            Write-LogEntry "User: $DomainName\$UserName" 'INFO'
-            Write-LogEntry "Auto-login count: $AutoLoginCount" 'INFO'
-            Write-LogEntry "Password source: interactive prompt; no hardcoded password in script." 'SECURITY'
-        }
-        
-        # Write log file
-        try {
-            $script:AutoLoginLogEntries | Out-File -FilePath $LogPath -Encoding UTF8 -Force
-            Write-LogEntry "[NOTE] Detailed log saved to: $LogPath" 'INFO'
-        } catch {
-            Write-LogEntry "[WARN] Failed to save log file: $_" 'WARNING'
-        }
-        
-        # Set final status
-        if (-not $global:LastStatus -or $global:LastStatus -notlike "*auto-login*") {
-            if ($DisableAutoLogin) {
-                $global:LastStatus = "[OK] Auto-login disabled successfully."
-            } else {
-                $global:LastStatus = "[OK] Auto-login configured for $DomainName\$UserName."
-            }
-        }
-        
-        Write-LogEntry "=== Auto-Login Configuration Completed ===" 'INFO'
-    }
-}
-
-# Utility function to check current auto-login status
-function Get-AutoLoginStatus {
-    [CmdletBinding()]
-    param()
-    
-    try {
-        $regPath = "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon"
-        
-        $autoLogon = Get-ItemProperty -Path $regPath -Name "AutoAdminLogon" -ErrorAction SilentlyContinue
-        $userName = Get-ItemProperty -Path $regPath -Name "DefaultUserName" -ErrorAction SilentlyContinue
-        $domainName = Get-ItemProperty -Path $regPath -Name "DefaultDomainName" -ErrorAction SilentlyContinue
-        $loginCount = Get-ItemProperty -Path $regPath -Name "AutoLogonCount" -ErrorAction SilentlyContinue
-        
-        return @{
-            Enabled = ($autoLogon.AutoAdminLogon -eq "1")
-            UserName = $userName.DefaultUserName
-            DomainName = $domainName.DefaultDomainName
-            AutoLogonCount = $loginCount.AutoLogonCount
-            PasswordStored = (Get-ItemProperty -Path $regPath -Name "DefaultPassword" -ErrorAction SilentlyContinue) -ne $null
-        }
-        
-    } catch {
-        return @{
-            Error = $_.Exception.Message
-            Enabled = $false
-        }
-    }
-}
+# Option 15 shares Invoke-TechLocalAccount with option 1.
 
 # -----------------------------------------------------------------------------
 # Option 7 - Set Desktop/Laptop Power Settings with Local Policy Enforcement
@@ -22652,11 +22030,11 @@ function Invoke-WindowsUpdateServicesRepair {
 function Show-Menu {
     Clear-Host
     Write-Host "[==========================================================]" -ForegroundColor Magenta
-    Write-Host "|              Compton College Tech Utils v1.17.0          |" -ForegroundColor Magenta
+    Write-Host "|              Compton College Tech Utils v1.17.1          |" -ForegroundColor Magenta
     Write-Host "[==========================================================]" -ForegroundColor Magenta
     Write-Host ""
 
-    Write-Host "1.  Create ExampleAdmin account" -ForegroundColor White
+    Write-Host "1.  Create or verify MISAdmin (local administrator)" -ForegroundColor White
     Write-Host "2.  Remove Windows Bloatware" -ForegroundColor White
     Write-Host "3.  Set Recommended Registry Settings" -ForegroundColor White
     Write-Host "4.  Optimize Windows Services" -ForegroundColor White
@@ -22670,7 +22048,7 @@ function Show-Menu {
     Write-Host "12. Disk Cleanup" -ForegroundColor White
     Write-Host "13. System Repair and Verification" -ForegroundColor White
     Write-Host "14. Remove User Profiles" -ForegroundColor White
-    Write-Host "15. Enable Automatic Login with ExampleStudent" -ForegroundColor White
+    Write-Host "15. Create or verify CC-Student (standard local user)" -ForegroundColor White
     Write-Host "16. Set OneDrive Auto Login on Boot" -ForegroundColor White
     Write-Host "17. Post-Deployment and Full System Updates" -ForegroundColor White
     Write-Host "18. Network Diag & Repair" -ForegroundColor White
@@ -22697,7 +22075,7 @@ function Main {
         switch ($selection) {
             "1" {
                 Clear-Host
-                New-ExampleAdminAccount
+                Invoke-TechLocalAccount -Name 'MISAdmin'
                 Pause
             }
             "2" {
@@ -22765,44 +22143,11 @@ function Main {
 				Remove-UserProfilesClassroom
 				Pause
 			}
-			"15" {
-				Clear-Host
-				Write-Host ""
-				Write-Host "Enter password for ExampleStudent auto-login configuration" -ForegroundColor Yellow
-
-				$Password1 = Read-Host "Password" -AsSecureString
-				$Password2 = Read-Host "Confirm Password" -AsSecureString
-
-				$Ptr1 = [IntPtr]::Zero
-				$Ptr2 = [IntPtr]::Zero
-
-				try {
-					if (-not $Password1 -or -not $Password2) {
-						Write-Host "No password entered. Operation cancelled." -ForegroundColor Red
-					}
-					else {
-						$Ptr1 = [System.Runtime.InteropServices.Marshal]::SecureStringToBSTR($Password1)
-						$Ptr2 = [System.Runtime.InteropServices.Marshal]::SecureStringToBSTR($Password2)
-						$Plain1 = [System.Runtime.InteropServices.Marshal]::PtrToStringBSTR($Ptr1)
-						$Plain2 = [System.Runtime.InteropServices.Marshal]::PtrToStringBSTR($Ptr2)
-
-						if ([string]::IsNullOrWhiteSpace($Plain1)) {
-							Write-Host "No password entered. Operation cancelled." -ForegroundColor Red
-						}
-						elseif ($Plain1 -ne $Plain2) {
-							Write-Host "Passwords do not match. Operation cancelled." -ForegroundColor Red
-						}
-						else {
-							Set-DomainAutoLogin -Password $Password1
-						}
-					}
-				}
-				finally {
-					if ($Ptr1 -ne [IntPtr]::Zero) { [System.Runtime.InteropServices.Marshal]::ZeroFreeBSTR($Ptr1) }
-					if ($Ptr2 -ne [IntPtr]::Zero) { [System.Runtime.InteropServices.Marshal]::ZeroFreeBSTR($Ptr2) }
-				}
-				Pause
-			}
+            "15" {
+                Clear-Host
+                Invoke-TechLocalAccount -Name 'CC-Student'
+                Pause
+            }
 			"16" {
 				Clear-Host
 				Set-OneDriveAutoLoginPolicy

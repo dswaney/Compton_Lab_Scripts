@@ -7,7 +7,7 @@
   "Standalone": 4,
   "OptionalCandidates": 1,
   "TechUtils": {
-    "Version": "1.17.0",
+    "Version": "1.17.1",
     "VerifyOnly": "PASS",
     "ReadableDependencies": 11,
     "SingleFile": true,
@@ -27,7 +27,12 @@
       "Invalid length, version or SHA-256",
       "Invalid syntax",
       "Signed to unsigned transition"
-    ]
+    ],
+    "AccountOptions": [
+      1,
+      15
+    ],
+    "SimulatedAccountChecks": 29
   },
   "StructuralChecks": [
     "Matched version headers and SHA-256 values",

@@ -1,8 +1,10 @@
-# Compton Tech Utils 1.17.0
+# Compton Tech Utils 1.17.1
 
 ## Set up a technician copy
 
 Save the public [Compton_Tech_Utils.ps1](../Compton_Tech_Utils.ps1) on a local drive or USB. This file includes the menu and all 11 support files as readable PowerShell and JSON. The [review copies](../TechUtils.Files) are optional. A neighboring file cannot replace an embedded dependency. The utility does not require a campus file share or a GitHub login.
+
+If you have the stock 1.17.0 script, open it normally while online in elevated 64-bit Windows PowerShell 5.1. The automatic updater should launch the new version. Confirm the menu shows 1.17.1 or later. The original file on your drive stays unchanged.
 
 Replace 1.15.3 or 1.16.0 once. The 1.15.3 startup path never called its update function and 1.16.0 shipped without that function. Replacing the copy on a shared USB drive once is enough for everyone who uses that copy.
 
@@ -27,11 +29,15 @@ Use `-SkipUpdateCheck` to open only the file in front of you, including when inv
 
 | Option | Tasks in this utility | Operating limits |
 | --- | --- | --- |
+| **1 · Local administrator** | Create or verify `.\MISAdmin`. The tool checks membership in the local Administrators group by security ID. | Confirm ownership before promoting an existing standard account. New administrators retain the earlier setting that their passwords do not expire. Existing passwords and expiration settings stay unchanged. |
 | **13 · System repair** | Check DISM and SFC results, run DISM RestoreHealth and SFC repair followed by verification, or inspect the Windows volume and start an online NTFS scan. | Review the tool output, DISM log and CBS log. A completed command alone does not prove the issue is fixed. No forced reboot, log clearing, offline disk repair or in-place upgrade. |
+| **15 · Local student** | Create or verify `.\CC-Student` in the local Users group. The student account follows the workstation password expiration policy. | Stops for review if it discovers direct administrator membership. Leaves automatic sign-in and stored sign-in settings untouched. |
 | **17 · Post-deployment** | Inspect installed apps, Office and device errors. Choose the full sequence or skip Windows. The sequence runs app and Office updates, the appropriate HP or Dell driver pass, then optional Windows updates. | Stops at a failed stage or detected restart boundary. Skips the vendor pass on other makes. No requested BIOS change, vendor power schedule, domain join, account creation or forced reboot. |
 | **20 · Lab applications and Office** | Inventory machine-wide software in both registry views, upgrade eligible WinGet applications with Office, request an Office-only update or deploy Office using a reviewed configuration. | Close Office first. Office-only servicing checks the Microsoft publisher. Check the build again after servicing. Deployment requires an approved `Office2024ConfigurationSHA256` and matching XML. |
 
-These are attended workflows. Save open work before entering `RUN`. For a Deep Freeze machine, the technician must confirm the machine is thawed and in an approved maintenance window. Option 17 uses the same Windows update engine as option 11. It can enable update services. Follow your normal closeout and refreeze procedure. The public workflows leave out campus credentials, site-specific agents, printer deployment, licensing secrets and other unattended configuration from the separate maintenance scripts.
+Options 1 and 15 run only when selected. Enter and confirm the password on the workstation for a new account. Press Enter on a blank prompt to cancel. Existing accounts are checked without resetting passwords or enabling disabled accounts. The utility does not rename or delete accounts created by earlier versions. These options do not require a domain connection. Option 14 preserves the two local profile names alongside any technician-supplied exclusions and retains its deployment safeguards.
+
+These are attended workflows. Save open work before entering `RUN` on the update and repair screens. For a Deep Freeze machine, the technician must confirm the machine is thawed and in an approved maintenance window. Option 17 uses the same Windows update engine as option 11. It can enable update services. Follow your normal closeout and refreeze procedure. The public workflows leave out campus credentials, site-specific agents, printer deployment, licensing secrets and other unattended configuration from the separate maintenance scripts.
 
 Internet access and approved vendor resources may still be needed for individual tasks. Windows servicing requires an approved machine-wide PSWindowsUpdate module or the matching configured package pin. WinGet and Office update actions depend on the local products. The Office deployment path uses the Office Deployment Tool, its configured XML and Microsoft downloads. Keep private settings outside the public repository.
 

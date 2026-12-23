@@ -1,4 +1,4 @@
-# TechConsoleForcePatch: 1.0.0
+﻿# TechConsoleForcePatch: 1.0.0
 #requires -version 5.1
 <#
 .SYNOPSIS
@@ -11,9 +11,11 @@
 
 .NOTES
     ScriptName:    09_Disable_Windows_Update_Services.ps1
-    ScriptVersion: 2.0.10
-    LastUpdated:   2026-10-13
-    Changes:       v2.0.9 controls the optional Microsoft Update Health service.
+    ScriptVersion: 2.0.12
+    LastUpdated:   2026-12-18
+    Changes:       v2.0.12 requires a live process hosting exactly the requested service before forced termination.
+               v2.0.11 validates final snapshots and reports incomplete controls as exit 2.
+               v2.0.9 controls the optional Microsoft Update Health service.
                    v2.0.8 adds a verified Medic registry fallback and SIH task controls.
                    v2.0.7 treats a stopped Delivery Optimization service
                    (DoSvc) as successfully controlled even when Windows keeps
@@ -39,7 +41,7 @@ Set-StrictMode -Version 2.0
 $ErrorActionPreference = 'Stop'
 
 $ScriptName = '09_Disable_Windows_Update_Services.ps1'
-$ScriptVersion = '2.0.10'
+$ScriptVersion = '2.0.12'
 $RunId = [guid]::NewGuid().Guid
 $StartTime = Get-Date
 $UtcTimestamp = $StartTime.ToUniversalTime().ToString('o')
@@ -195,6 +197,10 @@ function Get-ServiceSnapshot {
     foreach ($name in $Names) {
         try {
             $service = Get-CimInstance -ClassName Win32_Service -Filter "Name='$name'" -ErrorAction Stop
+            if ($null -eq $service) {
+                [pscustomobject]@{Name=$name;DisplayName=$null;Exists=$false;State='NotFound';StartMode='NotFound';ProcessId=0}
+                continue
+            }
             [pscustomobject]@{
                 Name      = [string]$service.Name
                 DisplayName = [string]$service.DisplayName
@@ -207,7 +213,7 @@ function Get-ServiceSnapshot {
         catch {
             [pscustomobject]@{
                 Name = $name; DisplayName = $null; Exists = $false
-                State = 'NotFound'; StartMode = 'NotFound'; ProcessId = 0
+                State = 'QueryFailed'; StartMode = 'QueryFailed'; QueryError = $_.Exception.Message; ProcessId = 0
             }
         }
     }
@@ -272,27 +278,30 @@ function Stop-ServiceProcessSafely {
             return [pscustomobject]$result
         }
 
-        $hosted = @(
-            Get-CimInstance Win32_Service -Filter ("ProcessId={0}" -f $serviceProcessId) -ErrorAction Stop |
-            Where-Object { [int]$_.ProcessId -eq $serviceProcessId } |
-            Select-Object -ExpandProperty Name
-        )
-        $result.HostedServices = @($hosted)
-
-        if ($hosted.Count -gt 1) {
-            $result.Skipped = $true
-            $result.Reason = "PID $serviceProcessId is shared by services: $($hosted -join ', '). Process kill was skipped."
-            return [pscustomobject]$result
+        # Keep a handle to the original process across the ownership check.
+        $process = Get-Process -Id $serviceProcessId -ErrorAction Stop
+        try {
+            $null = $process.Handle
+            $hosted = @(Get-CimInstance Win32_Service -Filter ("ProcessId={0}" -f $serviceProcessId) -ErrorAction Stop)
+            $result.HostedServices = @($hosted | ForEach-Object { [string]$_.Name })
+            if ($hosted.Count -ne 1 -or [int]$hosted[0].ProcessId -ne $serviceProcessId -or
+                [string]$hosted[0].Name -ne $Name -or $process.Id -ne $serviceProcessId -or $process.HasExited) {
+                $result.Skipped = $true
+                $result.Reason = "Cannot confirm exclusive ownership of live PID $serviceProcessId by $Name. Matches=$($hosted.Count) [$($result.HostedServices -join ', ')]. Termination skipped."
+                return [pscustomobject]$result
+            }
+            $result.Attempted = $true
+            Stop-Process -InputObject $process -Force -ErrorAction Stop
         }
-
-        $result.Attempted = $true
-        Stop-Process -Id $serviceProcessId -Force -ErrorAction Stop
+        finally {
+            $process.Dispose()
+        }
 
         $deadline = (Get-Date).AddSeconds($WaitSeconds)
         do {
             Start-Sleep -Milliseconds 250
             $snapshot = @(Get-ServiceSnapshot -Names @($Name))[0]
-            if (-not $snapshot.Exists -or $snapshot.State -eq 'Stopped') {
+            if ($snapshot.Exists -and $snapshot.State -eq 'Stopped') {
                 $result.Succeeded = $true
                 $result.Reason = "Force-terminated exclusive service process PID $serviceProcessId."
                 return [pscustomobject]$result
@@ -302,6 +311,7 @@ function Stop-ServiceProcessSafely {
         $result.Reason = "PID $serviceProcessId was terminated, but service state did not verify as Stopped within $WaitSeconds second(s)."
     }
     catch {
+        if (!$result.Attempted) { $result.Skipped = $true }
         $result.Reason = "Safe process termination failed: $($_.Exception.Message)"
     }
 
@@ -383,6 +393,11 @@ function Stop-AndDisableService {
     )
 
     $before = @(Get-ServiceSnapshot -Names @($Name))[0]
+    if ($before.State -eq 'QueryFailed') {
+        Write-Status "Service query failed for $($Name): $($before.QueryError)" 'ERROR'
+        Add-OperationResult -Type 'Service' -Name $Name -Status 'Failed' -Message $before.QueryError -Before $before -After $before
+        return
+    }
     if (-not $before.Exists) {
         $level = if ($AllowMissing) { 'INFO' } else { 'WARN' }
         Write-Status "Service is not present: $Name" $level
@@ -550,7 +565,8 @@ function Get-ScheduledTaskSnapshot {
             FullName = "$TaskPath$TaskName"
             Exists = $false
             Enabled = $null
-            State = 'NotFound'
+            State = if ($_.FullyQualifiedErrorId -like 'CmdletizationQuery_NotFound*') { 'NotFound' } else { 'QueryFailed' }
+            QueryError = $_.Exception.Message
         }
     }
 }
@@ -562,6 +578,11 @@ function Disable-ScheduledTaskVerified {
     )
 
     $before = Get-ScheduledTaskSnapshot -TaskPath $TaskPath -TaskName $TaskName
+    if ($before.State -eq 'QueryFailed') {
+        Write-Status "ScheduledTask query failed for $($before.FullName): $($before.QueryError)" 'ERROR'
+        Add-OperationResult -Type 'ScheduledTask' -Name $before.FullName -Status 'Failed' -Message $before.QueryError -Before $before -After $before
+        return
+    }
     if (-not $before.Exists) {
         Write-Status "Scheduled task is not present: $($before.FullName)" 'INFO'
         Add-OperationResult -Type 'ScheduledTask' -Name $before.FullName -Status 'NotFound' -Message 'Task is not present on this Windows build.' -Before $before -After $before
@@ -605,6 +626,61 @@ function Get-PendingRebootState {
         Pending = ($reasons.Count -gt 0)
         Reasons = @($reasons)
     }
+}
+
+# Compare fresh observations with the requested scope. Never infer compliance from a command return alone.
+function Confirm-CloseoutResults {
+    param($Services, $Tasks, $Policies)
+    :control foreach ($op in $script:OperationResults) {
+        $ok = $false
+        $observed = $null
+        switch ($op.Type) {
+            'Service' {
+                $observed = @($Services | Where-Object { $_.Name -eq $op.Name })[0]
+                if ($observed -and !$observed.Exists -and $observed.State -eq 'NotFound' -and
+                    $op.Name -eq 'uhssvc' -and $op.Status -eq 'NotFound' -and $op.Before.State -eq 'NotFound') { continue control }
+                if ($observed -and $observed.Exists -and $observed.State -eq 'Stopped') {
+                    $ok = $observed.StartMode -eq 'Disabled'
+                    if ($op.Name -eq 'dosvc' -and $observed.StartMode -in @('Auto','Manual')) {
+                        $ok = $true
+                        if ($op.Status -in @('Success','SuccessManagedStartup')) {
+                            $op.Status = 'SuccessManagedStartup'
+                            $op.Message += " Stopped, startup unchanged by Script 09. Final mode ($($observed.StartMode))."
+                        }
+                    } elseif ($ok -and $op.Status -eq 'SuccessManagedStartup') {
+                        $op.Status = 'Success'
+                    }
+                }
+            }
+            'ScheduledTask' {
+                $observed = @($Tasks | Where-Object { $_.FullName -eq $op.Name })[0]
+                if ($observed -and !$observed.Exists -and $observed.State -eq 'NotFound' -and
+                    $op.Status -eq 'NotFound' -and $op.Before.State -eq 'NotFound') { continue control }
+                $ok = $observed -and $observed.Exists -and $observed.Enabled -eq $false
+            }
+            'RegistryPolicy' {
+                $observed = @($Policies | Where-Object { "$($_.Path)\$($_.Name)" -eq $op.Name })[0]
+                $ok = $observed -and $observed.Exists -and $observed.Value -eq 1
+            }
+        }
+        $op.After = $observed
+        if (!$ok -or $op.Status -notin @('Success','SuccessManagedStartup')) {
+            if ($op.Status -notin @('Failed','ProtectedService')) { $op.Status = 'VerificationFailed' }
+            $op.Message += ' Closeout could not confirm the requested operation and final state.'
+            Write-Status "Closeout check failed for $($op.Type) $($op.Name) ($($op.Status))." 'ERROR'
+        }
+    }
+}
+
+function Get-CloseoutResult {
+    $failed = @($script:OperationResults | Where-Object { $_.Status -in @('Failed','VerificationFailed','ProtectedService') })
+    if ($script:ErrorCount -gt 0 -or $failed.Count -gt 0) {
+        return [pscustomobject]@{Status='CompletedWithFailures';Code=2;Detail=('Review controls: ' + (($failed | ForEach-Object { $_.Name }) -join ', '))}
+    }
+    if ($script:WarningCount -gt 0) {
+        return [pscustomobject]@{Status='SuccessWithWarnings';Code=0;Detail=$null}
+    }
+    return [pscustomobject]@{Status='SuccessRebootRecommended';Code=0;Detail=$null}
 }
 
 function Write-Telemetry {
@@ -667,9 +743,10 @@ function Write-Telemetry {
             Services = [ordered]@{
                 Targeted = $serviceOperations.Count
                 DisabledVerified = @($serviceOperations | Where-Object { $_.Status -eq 'Success' }).Count
+                StoppedManagedStartupNames = New-StringArrayForJson -Values @($serviceOperations | Where-Object { $_.Status -eq 'SuccessManagedStartup' } | ForEach-Object { $_.Name })
                 FailedNames = New-StringArrayForJson -Values @(
                     $serviceOperations |
-                    Where-Object { $_.Status -in @('Failed','VerificationFailed') } |
+                    Where-Object { $_.Status -in @('Failed','VerificationFailed','ProtectedService') } |
                     ForEach-Object { $_.Name }
                 )
                 Before = @($ServicesBefore)
@@ -717,11 +794,13 @@ function Write-Telemetry {
     $jsonCompact = $event | ConvertTo-Json -Depth 12 -Compress
     $jsonFormatted = $event | ConvertTo-Json -Depth 12
 
+    $writeFailed = $false
     try { Write-MaintenanceTelemetryLine -Path $TelemetryPath -JsonLine $jsonCompact }
-    catch { Write-Status "Could not append telemetry to ${TelemetryPath}: $($_.Exception.Message)" 'ERROR' }
+    catch { $writeFailed = $true; Write-Status "Could not append telemetry to ${TelemetryPath}: $($_.Exception.Message)" 'ERROR' }
 
     try { [System.IO.File]::WriteAllText($LatestTelemetryPath, $jsonFormatted, (New-Object System.Text.UTF8Encoding($false))) }
-    catch { Write-Status "Could not write latest telemetry to ${LatestTelemetryPath}: $($_.Exception.Message)" 'ERROR' }
+    catch { $writeFailed = $true; Write-Status "Could not write latest telemetry to ${LatestTelemetryPath}: $($_.Exception.Message)" 'ERROR' }
+    if ($writeFailed) { throw "One or more JSON outputs failed. Review the staged text log." }
 }
 
 Initialize-LogDirectory
@@ -819,22 +898,14 @@ try {
     )
     $pendingReboot = Get-PendingRebootState
 
-    $failedOperations = @($script:OperationResults | Where-Object { $_.Status -in @('Failed','VerificationFailed') })
-    if ($script:ErrorCount -gt 0 -or @($failedOperations | Where-Object { $_.Type -in @('Service','RegistryPolicy') }).Count -gt 0) {
-        $finalStatus = 'CompletedWithFailures'
-        $finalExitCode = 2
-        Write-Status 'Windows Update background controls completed with one or more failures.' 'ERROR'
-    }
-    elseif ($script:WarningCount -gt 0 -or $failedOperations.Count -gt 0) {
-        $finalStatus = 'SuccessWithWarnings'
-        $finalExitCode = 0
-        Write-Status 'Windows Update background controls completed with warnings.' 'WARN'
-    }
-    else {
-        $finalStatus = 'SuccessRebootRecommended'
-        $finalExitCode = 0
-        Write-Status 'Windows Update background controls were disabled and verified.' 'OK'
-    }
+    Confirm-CloseoutResults -Services $servicesAfter -Tasks $tasksAfter -Policies $policyAfter
+    $decision = Get-CloseoutResult
+    $finalStatus = $decision.Status
+    $finalExitCode = $decision.Code
+    $failureMessage = $decision.Detail
+    if ($finalExitCode -ne 0) { Write-Status $failureMessage 'ERROR' }
+    elseif ($script:WarningCount -gt 0) { Write-Status 'Requested controls verified with warnings. Review the log.' 'WARN' }
+    else { Write-Status 'Requested controls verified. Delivery Optimization only requires a stopped state with a recognized startup mode.' 'OK' }
 
     Write-Status 'A reboot is recommended so service and task state is fully settled.' 'INFO'
 }

@@ -1,23 +1,37 @@
-# TechConsoleForcePatch: 1.0.0
+﻿# TechConsoleForcePatch: 1.0.0
 #requires -Version 5.1
 #requires -RunAsAdministrator
 # ScriptName:    04_Sunday_Lab_Application_Maintenance.ps1
-# ScriptVersion: 1.19.25
-# Changes: v1.19.25 verifies classic registry writes immediately and reports delayed channel readback per log.
+# ScriptVersion: 1.19.40
+# Deep Freeze: check live status, and protection drivers.
+# Changes: v1.19.40 removes BitLocker provisioning, key backup and the related management section. Script 14 retains inventory.
+# Previous: v1.19.37 narrows application registry reads for Office and embedded PaperCut 1.2.10.
+# Previous: v1.19.36 records enrollment failures and MFA evidence separately from encryption decisions.
+# Previous: v1.19.35 installs smartmontools on Windows workstations.
+# Previous: v1.19.34 manages OS BitLocker and records Entra backup outcomes.
+# Previous: v1.19.33 preserves running unmarked heartbeat services and checks local telemetry and ASR events.
+# Previous: v1.19.32 suppresses Acrobat and Reader desktop notification toasts.
+# Previous: v1.19.31 repairs confirmed Elastic component crashes after a restart.
+# Previous: v1.19.30 recognizes GUID-keyed per-machine printer connections.
+# Previous: v1.19.29 defers restore-point creation during Audit/Setup/OOBE; child v2.0.10.
+# Previous: v1.19.28 strengthens embedded restore service checks and error diagnostics; child v2.0.9.
+# Previous: v1.19.27 installs and maintains the endpoint heartbeat service on workstations.
+# Previous: v1.19.26 applies and verifies the Elastic VM WinRM firewall rule on managed Windows workstations.
+# Previous: v1.19.25 verifies classic registry writes immediately and reports delayed channel readback per log.
 # Previous: v1.19.24 triples the four retained Event Log minimum sizes.
 # Previous: v1.19.23 replaces the blocking student OneDrive Active Setup with account-specific logon tasks and helper v1.1.0.
 # Previous: v1.19.22 configures WinRM for the Tech Console on domain workstations.
 # Previous: v1.19.21 removes and verifies absence of ForceAutoLogon; preserves other autologon settings.
-# Previous: v1.19.20 adds SSB-130* to CC-Student Chrome Incognito startup targets.
-# Previous: v1.19.19 targets Elastic Agent installation by compton.edu domain membership instead of hostname prefixes.
+# Previous: v1.19.20 adds DEMO-925* to ExampleStudent Chrome Incognito startup targets.
+# Previous: v1.19.19 targets Elastic Agent installation by example.invalid domain membership instead of hostname prefixes.
 # Previous: v1.19.15 repairs Event Log registry limits even when EventLog RPC is unavailable.
-# Previous: v1.19.14 leaves MISAdmin startup profile untouched and removes MISAdmin logon suppression.
-# Previous: v1.19.13 excludes MISAdmin from OneDrive startup and contains unexpected section errors.
+# Previous: v1.19.14 leaves ExampleAdmin startup profile untouched and removes ExampleAdmin logon suppression.
+# Previous: v1.19.13 excludes ExampleAdmin from OneDrive startup and contains unexpected section errors.
 # Previous: v1.19.12 improves OneDrive silent setup and contains startup hive-unload failures.
-# Previous: v1.19.11 disables OneDrive startup for CC-Student, including newly created profiles.
+# Previous: v1.19.11 disables OneDrive startup for ExampleStudent, including newly created profiles.
 # Previous: v1.19.10 keeps PaperCut Print Deploy UI startup enabled for all user profiles.
-# Previous: v1.19.9 adds LIB-128-CAT* / CC-Student Edge library kiosk logon launcher and startup approval.
-# LastUpdated:   2026-11-23
+# Previous: v1.19.9 adds DEMO-137* / ExampleStudent Edge library kiosk logon launcher and startup approval.
+# LastUpdated:   2026-12-15
 # Changes:       v1.19.8 synchronizes Event Log MaxSize while thawed for Deep Freeze resizing.
 # Previous:      v1.19.7 enables OneDrive login startup and Windows-credential sign-in.
 # Previous:      v1.19.6 repairs PaperCut initialise.bat startup approvals for all profiles.
@@ -54,7 +68,7 @@
     Requires:      64-bit Windows PowerShell 5.1, Administrator or SYSTEM
 
     Changes:       v1.18.0 replaces managed Edge startup with Chrome Incognito
-                   at CC-Student sign-in for SSB-122-*, SSB-114*, and SSB-171*.
+                   at ExampleStudent sign-in for DEMO-762-*, DEMO-564*, and DEMO-972*.
                    Preserves autologon and allows the guarded Chrome startup entry.
                    v1.17.0 makes Script 04 the sole numbered-script owner of
                    Copilot cleanup and Edge InPrivate startup. Edge InPrivate
@@ -124,7 +138,7 @@
                    v1.7.3 corrects the embedded Elastic configuration declarations
                    and propagates Elastic child telemetry into the combined log.
                    v1.7.2 enables the Elastic Agent section for the configured
-                   IB1, IB2, SSC-216, and AHB-146 prefixes; restores the production
+                   EXAMPLE1, EXAMPLE2, DEMO-611, and DEMO-249 prefixes; restores the production
                    file-server and PaperCut paths
                    that were replaced by public-repository placeholders, reads
                    Script 11 status from maintenance.execution, rejects stale
@@ -135,8 +149,8 @@
                    other discovered Task Manager startup entries are disabled,
                    not deleted, and the result is logged for fleet reporting.
                    v1.6.2 corrects Elastic Agent targeting for StartsWith-based
-                   prefix matching and targets every IB1, IB2, SSC-216, and
-                   AHB-146 computer without wildcard characters.
+                   prefix matching and targets every EXAMPLE1, EXAMPLE2, DEMO-611, and
+                   DEMO-249 computer without wildcard characters.
                    v1.6.0 expands Chrome lab policy enforcement to suppress the
                    browser sign-in/onboarding experience and default-browser prompt
                    on every computer, and enriches Honorlock telemetry with
@@ -177,8 +191,7 @@
 [CmdletBinding()]
 param(
     # Reinstall Elastic Agent even if an existing installation is healthy.
-    [switch]$ForceElasticAgentReinstall
-,
+    [switch]$ForceElasticAgentReinstall,
     [switch]$Force
 )
 
@@ -189,7 +202,7 @@ $ErrorActionPreference = 'Stop'
 # EASY-TO-EDIT COMPUTER TARGETING
 # ============================================================================
 # Use PowerShell wildcard patterns for Chrome Incognito, Honorlock, and Stellarium.
-# Examples: 'SSB-122-*', 'SSC-216*', or '*' for every computer.
+# Examples: 'DEMO-762-*', 'DEMO-611*', or '*' for every computer.
 #
 # Elastic Agent requires membership in the configured Active Directory domain.
 # Hostname prefixes do not restrict Elastic Agent installation.
@@ -197,43 +210,43 @@ $ErrorActionPreference = 'Stop'
 # Add or remove quoted entries in the appropriate list. Keep the @(...)
 # structure and separate entries with commas.
 
-# --- CC-Student Chrome Incognito startup targets (replaces Edge startup) ----------------------
+# --- ExampleStudent Chrome Incognito startup targets (replaces Edge startup) ----------------------
 [string[]]$ChromeIncognitoComputerPatterns = @(
-    'SSB-122-*',
-    'SSB-114*',
-    'SSB-171*',
-    'SSB-130*'
+    'DEMO-762-*',
+    'DEMO-564*',
+    'DEMO-972*',
+    'DEMO-925*'
 )
 
 # --- Elastic Agent installation targets (former script 15) -----------------
 # Requires actual Active Directory domain membership, regardless of hostname.
-[string]$ElasticAgentRequiredDomain = 'compton.edu'
+[string]$ElasticAgentRequiredDomain = 'example.invalid'
 
 # --- Honorlock Chrome extension targets (former script 18) -----------------
 # Add one wildcard/prefix per lab that requires Honorlock. The same list is
 # passed into the embedded Honorlock section and is also written to telemetry,
 # allowing Kibana to show which labs are targeted and which computers verified
 # the machine-wide policy. Examples:
-#   'SSC-216*'
-#   'AHB-146*'
-#   'IB1-103*'
+#   'DEMO-611*'
+#   'DEMO-249*'
+#   'DEMO-720*'
 # Leave the array empty, @(), ONLY if Honorlock should target every computer.
 [string[]]$HonorlockComputerPatterns = @(
-    'SSC-216*',
-    'AHB-146*'
+    'DEMO-611*',
+    'DEMO-249*'
 )
 
 # --- Stellarium Windows Location Services targets (former script 19) --------
 [string[]]$StellariumComputerPatterns = @(
-    'SSC-216*',
-    'MS-203*'
+    'DEMO-611*',
+    'DEMO-980*'
 )
 
-# --- Library discovery kiosk at CC-Student sign-in --------------------------
-[string[]]$LibraryKioskComputerPatterns = @('LIB-128-CAT*')
-[string]$LibraryKioskAccountName = 'CC-Student'
+# --- Library discovery kiosk at ExampleStudent sign-in --------------------------
+[string[]]$LibraryKioskComputerPatterns = @('DEMO-137*')
+[string]$LibraryKioskAccountName = 'ExampleStudent'
 [string]$LibraryKioskEdgePath = 'C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe'
-[string]$LibraryKioskUrl = 'https://caccl-compton.primo.exlibrisgroup.com/discovery/search?vid=01CACCL_COMPTON:COMPTON&lang=en'
+[string]$LibraryKioskUrl = 'https://library.example.invalid/discovery/search?vid=EXAMPLE:EXAMPLE&lang=en'
 
 # --- Windows startup-app allowlist ------------------------------------------
 # Only these items are left enabled in Task Manager > Startup apps. Matching
@@ -261,7 +274,7 @@ $ErrorActionPreference = 'Stop'
 [bool]$RunRemoteAccessDisable = $true
 [bool]$RunSystemRestore     = $true
 [bool]$RunChromeIncognito     = $true
-[bool]$RunElasticAgent      = $false
+[bool]$RunElasticAgent      = $true
 [bool]$RunBrowserHomepage   = $true
 # Honorlock is deployed by Group Policy. Keep the embedded section available for
 # rollback/reference, but do not execute it from Script 04.
@@ -276,14 +289,14 @@ $ErrorActionPreference = 'Stop'
 # ============================================================================
 # GENERAL SETTINGS
 # ============================================================================
-[string]$HomepageUrl = 'https://www.compton.edu'
+[string]$HomepageUrl = 'https://www.example.invalid'
 [string]$Office2024SourcePath = '\\SERVER\DeploymentShare\Installers\Office2024'
 # Optional local DFC.exe path; installed Windows/Faronics locations are also checked.
 [string]$OfficeDeepFreezeCommandPath = 'C:\Scripts\DFC.exe'
 [string]$Office2024ConfigurationFile = 'office2024config.xml'
 [string]$LogDirectory = 'C:\Logs'
 [string]$RunnerScriptName = '04_Sunday_Lab_Application_Maintenance.ps1'
-[string]$RunnerVersion = '1.19.25'
+[string]$RunnerVersion = '1.19.40'
 [string]$CopilotModuleLocalPath = 'C:\Scripts\Maintenance.Copilot.psm1'
 [string]$CopilotModuleSharePath = '\\SERVER\DeploymentShare\Maintenance.Copilot.psm1'
 [string]$RunnerLogPath = Join-Path $LogDirectory '04_Sunday_Lab_Application_Maintenance.log'
@@ -302,16 +315,18 @@ $EmbeddedSections = [ordered]@{
         FileName = 'Embedded_SystemRestore.ps1'
         # Plain-text source is intentionally embedded for maintainability.
         Source = @'
-﻿<#
+<#
 .SYNOPSIS
     Enables System Restore on the Windows client operating-system drive, creates a verified
     restore point, and retains a configurable number of restore points created by this script.
 
 .NOTES
     ScriptName: 12_Enable-SystemRestore-And-Create-RestorePoint.ps1
-    ScriptVersion: 2.0.8
+    ScriptVersion: 2.0.10
     LastUpdated: 2026-08-17
-    Changes: v2.0.8 normalizes restore-point enumeration to arrays in retention and latest-point logic so a single restore point does not trigger a StrictMode Count-property failure.
+    Changes: v2.0.10 defers restore-point creation during Audit mode, OOBE and Windows Setup.
+              Previous: v2.0.9 checks registered service dependencies, preserves primary/fallback errors, and saves failure diagnostics.
+              Previous: v2.0.8 normalizes restore-point enumeration to arrays in retention and latest-point logic so a single restore point does not trigger a StrictMode Count-property failure.
               v2.0.7 allows an empty restore-point inventory during pre/post checks, which is valid on systems with no existing restore points.
               v2.0.6 adds Elastic mapping-safe array serialization for services, restore-point inventories, and retention results; normalizes Windows 11 product naming; and adds a concise Elastic restore-point summary.
               v2.0.5 uses Maintenance.Framework v2.4 staged text logging.
@@ -339,7 +354,7 @@ Set-StrictMode -Version 2.0
 $ErrorActionPreference = 'Stop'
 
 $ScriptName = '12_Enable-SystemRestore-And-Create-RestorePoint.ps1'
-$ScriptVersion = '2.0.8'
+$ScriptVersion = '2.0.10'
 $RunId = [guid]::NewGuid().Guid
 $RunStart = Get-Date
 $LogDirectory = 'C:\Logs'
@@ -352,6 +367,8 @@ $LatestTelemetryPath = Join-Path $LogDirectory '12_Enable-SystemRestore-And-Crea
 $script:WarningCount = 0
 $script:ErrorCount = 0
 $script:FailureMessage = $null
+$script:RestoreDiagnosticsPath = $null
+$script:SetupMode = $null
 $script:FinalStatus = 'Running'
 $script:FinalExitCode = 1
 $script:RestoreProtectionEnableAttempted = $false
@@ -711,6 +728,88 @@ function Get-ServiceSnapshot {
     }
 }
 
+function Get-RestoreSetupMode {
+    $setup = Get-ItemProperty -LiteralPath 'HKLM:\SYSTEM\Setup' -ErrorAction Stop
+    $flags = [ordered]@{}
+    foreach ($name in @('AuditInProgress','SystemSetupInProgress','OOBEInProgress')) {
+        $flags[$name] = if ($setup.PSObject.Properties[$name]) { [int]$setup.$name } else { 0 }
+    }
+    [pscustomobject]@{
+        AuditInProgress=$flags.AuditInProgress
+        SystemSetupInProgress=$flags.SystemSetupInProgress
+        OOBEInProgress=$flags.OOBEInProgress
+        DeferRestorePoint=($flags.AuditInProgress -ne 0 -or $flags.SystemSetupInProgress -ne 0 -or $flags.OOBEInProgress -ne 0)
+    }
+}
+
+function Get-RestoreDependencyDefinitions {
+    param([object[]]$Definitions)
+    $ordered = New-Object System.Collections.Generic.List[object]
+    $visited = @{}
+    $explicit = @{}
+    foreach ($definition in $Definitions) { $explicit[$definition.Name] = $definition }
+    function Add-RestoreDependency {
+        param([string]$Name)
+        if ($visited.ContainsKey($Name)) { return }
+        $visited[$Name] = $true
+        $service = Get-Service -Name $Name -ErrorAction SilentlyContinue
+        if ($null -ne $service) {
+            foreach ($dependency in @($service.ServicesDependedOn)) {
+                Add-RestoreDependency -Name $dependency.ServiceName
+            }
+        }
+        if ($explicit.ContainsKey($Name)) { $ordered.Add($explicit[$Name]) | Out-Null }
+        else {
+            $startup = if ($Name -in @('RpcSs','RpcEptMapper','DcomLaunch','EventSystem','Winmgmt')) { 'Automatic' } else { 'Manual' }
+            $ordered.Add([pscustomobject]@{Name=$Name;DesiredStartup=$startup;Required=$true}) | Out-Null
+        }
+    }
+    foreach ($definition in $Definitions) { Add-RestoreDependency $definition.Name }
+    return $ordered.ToArray()
+}
+
+function Get-RestoreExceptionText {
+    param($ErrorRecord)
+    $parts = New-Object System.Collections.Generic.List[string]
+    $exception = $ErrorRecord.Exception
+    while ($null -ne $exception) {
+        $parts.Add(('{0}: {1} [0x{2:X8}]' -f $exception.GetType().FullName,$exception.Message,([int64]$exception.HResult -band 0xffffffffL))) | Out-Null
+        $exception = $exception.InnerException
+    }
+    return ($parts.ToArray() -join ' -> ')
+}
+
+function Save-RestoreFailureDiagnostics {
+    param([string]$PrimaryError,[string]$FallbackError)
+    try {
+        $related = @('VSS','swprv','srservice','RpcSs','RpcEptMapper','DcomLaunch','EventSystem','SENS','Winmgmt','Schedule','SDRSVC','wbengine')
+        $services = @(Get-CimInstance Win32_Service -ErrorAction Stop | Where-Object { $_.Name -in $related -or $_.StartMode -eq 'Disabled' } |
+            Select-Object Name,DisplayName,State,StartMode,ExitCode,ServiceSpecificExitCode,PathName)
+        $driver = @(Get-CimInstance Win32_SystemDriver -Filter "Name='volsnap'" -ErrorAction SilentlyContinue | Select-Object Name,State,StartMode,Started,Status)
+        $providers = @(); $providerError = $null
+        try { $providers = @(Get-CimInstance Win32_ShadowProvider -ErrorAction Stop | Select-Object Name,ID,CLSID,Version) }
+        catch { $providerError = $_.Exception.Message }
+        $events = @()
+        foreach ($channel in @('System','Application')) {
+            $events += @(Get-WinEvent -FilterHashtable @{LogName=$channel;StartTime=$RunStart.AddMinutes(-2)} -ErrorAction SilentlyContinue |
+                Where-Object { $_.ProviderName -match '(?i)VSS|Volsnap|System.?Restore|Service Control Manager|DistributedCOM' -and $_.Level -in @(1,2,3) } |
+                Select-Object -First 40 TimeCreated,LogName,ProviderName,Id,LevelDisplayName,Message)
+        }
+        $report = [ordered]@{
+            ComputerName=$env:COMPUTERNAME;RunId=$RunId;CollectedAt=(Get-Date).ToUniversalTime().ToString('o')
+            PrimaryError=$PrimaryError;FallbackError=$FallbackError;Services=$services;VolumeShadowDriver=$driver
+            ShadowProviders=$providers;ProviderQueryError=$providerError;RecentEvents=$events
+            Note='Disabled services outside registered restore dependencies are diagnostic only; no blanket service enabling or driver changes were performed.'
+        }
+        $script:RestoreDiagnosticsPath = Join-Path $LogDirectory ('{0}-SystemRestore-Diagnostics-{1}.json' -f $env:COMPUTERNAME,$RunId)
+        $report | ConvertTo-Json -Depth 7 | Set-Content -LiteralPath $script:RestoreDiagnosticsPath -Encoding UTF8
+        Write-Log ('System Restore failure diagnostics saved to {0}' -f $script:RestoreDiagnosticsPath) 'WARN'
+        foreach ($event in @($events | Select-Object -First 5)) {
+            Write-Log ('Related event: {0} {1}: {2}' -f $event.ProviderName,$event.Id,($event.Message -replace '\s+',' ')) 'WARN'
+        }
+    } catch { Write-Log ('Could not save all restore diagnostics: {0}' -f $_.Exception.Message) 'WARN' }
+}
+
 function Initialize-ShadowCopyServices {
     # VSS and swprv are always expected. srservice is checked when present.
     # On some Windows builds the System Restore service is not exposed as a
@@ -721,6 +820,7 @@ function Initialize-ShadowCopyServices {
         [pscustomobject]@{ Name = 'srservice'; DesiredStartup = 'Manual'; Required = $false }
     )
 
+    $serviceDefinitions = @(Get-RestoreDependencyDefinitions -Definitions $serviceDefinitions)
     foreach ($definition in $serviceDefinitions) {
         $serviceName = $definition.Name
         $before = Get-ServiceSnapshot -Name $serviceName
@@ -1052,9 +1152,11 @@ function New-VerifiedRestorePoint {
     Write-Log ('Creating restore point: {0}' -f $safeDescription)
 
     $creationSucceeded = $false
-    $maxCreationAttempts = 6
+    $maxCreationAttempts = 2
     $retryDelaySeconds = 10
     $lastCreationError = $null
+    $primaryCreationError = $null
+    $fallbackCreationError = $null
 
     for ($attempt = 1; $attempt -le $maxCreationAttempts; $attempt++) {
         try {
@@ -1070,7 +1172,8 @@ function New-VerifiedRestorePoint {
             break
         }
         catch {
-            $lastCreationError = $_.Exception.Message
+            $lastCreationError = Get-RestoreExceptionText $_
+            $primaryCreationError = $lastCreationError
             Write-Log ('Checkpoint-Computer attempt {0} failed: {1}' -f $attempt, $lastCreationError) 'WARN'
 
             $serviceDisabledCondition = (
@@ -1093,11 +1196,12 @@ function New-VerifiedRestorePoint {
                 break
             }
             catch {
-                $lastCreationError = $_.Exception.Message
-                Write-Log ('Native fallback attempt {0} also failed: {1}' -f $attempt, $lastCreationError) 'WARN'
+                $fallbackCreationError = Get-RestoreExceptionText $_
+                Write-Log ('Native fallback attempt {0} also failed: {1}' -f $attempt, $fallbackCreationError) 'WARN'
             }
 
             if ($attempt -lt $maxCreationAttempts) {
+                Initialize-ShadowCopyServices
                 Write-Log ('System Restore may still be initializing. Waiting {0} seconds before retrying...' -f $retryDelaySeconds) 'INFO'
                 Start-Sleep -Seconds $retryDelaySeconds
             }
@@ -1105,7 +1209,8 @@ function New-VerifiedRestorePoint {
     }
 
     if (-not $creationSucceeded) {
-        throw ('Restore-point creation failed after {0} attempts. Last error: {1}' -f $maxCreationAttempts, $lastCreationError)
+        Save-RestoreFailureDiagnostics -PrimaryError $primaryCreationError -FallbackError $fallbackCreationError
+        throw ('Restore-point creation failed after {0} attempts. Primary error: {1}; Native fallback: {2}; Diagnostics: {3}' -f $maxCreationAttempts, $primaryCreationError, $fallbackCreationError, $script:RestoreDiagnosticsPath)
     }
 
     $deadline = (Get-Date).AddMinutes($TimeoutMinutes)
@@ -1205,6 +1310,8 @@ function Write-Telemetry {
             WarningCount = $script:WarningCount
             ErrorCount = $script:ErrorCount
             FailureMessage = $script:FailureMessage
+            FailureDiagnosticsPath = $script:RestoreDiagnosticsPath
+            SetupMode = $script:SetupMode
             TextLogPath = $PublishedLogPath
             RunningAccount = [Security.Principal.WindowsIdentity]::GetCurrent().Name
             IsSystem = ([Security.Principal.WindowsIdentity]::GetCurrent().IsSystem)
@@ -1293,6 +1400,15 @@ try {
         throw 'System Restore checkpoints are supported on Windows client operating systems, not Windows Server.'
     }
 
+    $script:SetupMode = Get-RestoreSetupMode
+    if ($script:SetupMode.DeferRestorePoint) {
+        $script:FinalStatus = 'SkippedSetupOrAuditMode'
+        $script:FinalExitCode = 0
+        Write-Log ('Restore-point creation deferred: AuditInProgress={0}; SystemSetupInProgress={1}; OOBEInProgress={2}. No protection/service changes or retention cleanup were performed. Run after deployment/OOBE.' -f `
+            $script:SetupMode.AuditInProgress,$script:SetupMode.SystemSetupInProgress,$script:SetupMode.OOBEInProgress) 'INFO'
+        exit 0
+    }
+
     $osDrive = Get-OperatingSystemDrive -WindowsIdentity $windowsIdentity
     Write-Log ('Detected operating-system drive: {0}' -f $osDrive)
 
@@ -1302,9 +1418,9 @@ try {
     Write-RestorePointInventorySummary -Label 'before' -RestorePoints $script:RestorePointsBefore
 
     Test-SystemRestorePolicy
+    Initialize-ShadowCopyServices
     Enable-SystemRestoreProtection -Drive $osDrive -InitializationWaitSeconds 20
     Set-RestorePointCreationFrequency
-    Initialize-ShadowCopyServices
 
     try {
         $systemRestoreClass = Get-WmiObject -Namespace 'root\default' -List -Class 'SystemRestore' -ErrorAction Stop
@@ -1406,7 +1522,7 @@ exit $script:FinalExitCode
 <#
 .SYNOPSIS
     Installs and maintains the SHARP printer driver, PaperCut Print Deploy client,
-    and StudentSecurePrint shared printer connection.
+    and ExampleQueue shared printer connection.
 
 .DESCRIPTION
     Performs idempotent before/after validation of the SHARP driver, PaperCut
@@ -1415,12 +1531,17 @@ exit $script:FinalExitCode
     Elastic ingestion while preserving a readable operational log.
 
 .VERSION
-    1.2.8
+    1.2.10
 
 .DATE
-    2026-08-17
+    2026-12-15
 
 .CHANGELOG
+    1.2.10
+    - Read only relevant PaperCut values and report the failing function and line.
+    1.2.9
+    - Checks the Printer registry value on GUID-keyed machine connections.
+
     1.2.8
     - Fixes empty process-result telemetry so Processes serializes as [] instead of [null].
     - Corrects Windows 11 product-name reporting on builds 22000+ when the legacy registry ProductName still reports Windows 10.
@@ -1495,11 +1616,11 @@ $ErrorActionPreference = 'Stop'
 # Configuration
 # =========================
 $ScriptName = '11_Install_SharpDriver_And_PaperCut.ps1'
-$ScriptVersion = '1.2.8'
-$DriverSourcePath = '\\papercut\Printer Drivers\MFP\win\SH_D31_PCL6_PS_2410a_EnglishUS_64bit'
+$ScriptVersion = '1.2.10'
+$DriverSourcePath = '\\PRINT-SERVER\Printer Drivers\MFP\win\SH_D31_PCL6_PS_2410a_EnglishUS_64bit'
 $PrinterDriverName = 'Sharp BP-70C31 PCL6'
-$PaperCutMsiPath = '\\papercut\Print Deploy Clients\win\pc-print-deploy-client[10.2.3.44].msi'
-$PrinterSharePath = '\\papercut\StudentSecurePrint'
+$PaperCutMsiPath = '\\PRINT-SERVER\Print Deploy Clients\win\pc-print-deploy-client[192.0.2.44].msi'
+$PrinterSharePath = '\\PRINT-SERVER\ExampleQueue'
 $LocalDriverStage = 'C:\ProgramData\Compton\Drivers\Sharp'
 $StateDirectory = 'C:\ProgramData\Compton\State'
 $StatePath = Join-Path $StateDirectory 'SharpDriver-PaperCut-State.json'
@@ -1938,9 +2059,44 @@ function Write-DeploymentStateSummary {
         $Label, $Printer.Connected, $Printer.Scope, $Printer.Name)
 }
 
+function Get-LabUninstallRecord {
+    param([string[]]$Roots, [string]$Pattern, [string[]]$Fields)
+    foreach ($root in $Roots) {
+        $path = $root.Substring(6, $root.Length - 8)
+        $baseKey = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey($path)
+        if ($null -eq $baseKey) { continue }
+        try {
+            foreach ($child in $baseKey.GetSubKeyNames()) {
+                $key = $baseKey.OpenSubKey($child)
+                if ($null -eq $key) { continue }
+                try {
+                    $field = 'DisplayName'
+                    $name = $key.GetValue($field)
+                    if ($null -ne $name -and $name -isnot [string]) {
+                        throw 'Invalid display name type'
+                    }
+                    if ($name -notmatch $Pattern -and $child -notmatch $Pattern) { continue }
+                    $row = [ordered]@{ PSChildName=$child; DisplayName=$name }
+                    foreach ($field in $Fields) {
+                        $value = $key.GetValue($field)
+                        if ($value -is [array]) { throw 'Unexpected array' }
+                        $row[$field] = $value
+                    }
+                    [pscustomobject]$row
+                }
+                catch {
+                    throw "Cannot safely inventory HKLM\$path\$child ($field) [$($_.Exception.GetType().Name)]"
+                }
+                finally { $key.Dispose() }
+            }
+        }
+        finally { $baseKey.Dispose() }
+    }
+}
+
 function Get-PaperCutProduct {
     $roots = @('HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*','HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*')
-    $product = Get-ItemProperty -Path $roots -ErrorAction SilentlyContinue | Where-Object {
+    $product = Get-LabUninstallRecord -Roots $roots -Pattern 'PaperCut.*Print Deploy|Print Deploy Client' -Fields 'DisplayVersion','InstallLocation' | Where-Object {
         $p = $_.PSObject.Properties['DisplayName']
         $null -ne $p -and -not [string]::IsNullOrWhiteSpace([string]$p.Value) -and [string]$p.Value -match 'PaperCut.*Print Deploy|Print Deploy Client'
     } | Select-Object -First 1
@@ -1962,7 +2118,12 @@ function Test-PerMachinePrinterConnection {
     $parts = $ConnectionPath.TrimStart('\') -split '\\',2
     if ($parts.Count -ne 2) { return $false }
     $expected = ',,' + $parts[0] + ',' + $parts[1]
-    return $null -ne (Get-ChildItem -LiteralPath $connectionsPath -ErrorAction SilentlyContinue | Where-Object { $_.PSChildName -ieq $expected } | Select-Object -First 1)
+    foreach ($key in (Get-ChildItem -LiteralPath $connectionsPath -ErrorAction Stop)) {
+        if ($key.PSChildName -ieq $expected -or $key.GetValue('Printer') -ieq $ConnectionPath) {
+            return $true
+        }
+    }
+    return $false
 }
 
 function Get-PrinterConnectionState {
@@ -2379,7 +2540,7 @@ try {
     Write-Log "Final status: $finalStatus" 'SUCCESS'
 }
 catch {
-    $script:FailureMessage = $_.Exception.Message
+    $script:FailureMessage = "$($_.Exception.Message) [line $($_.InvocationInfo.ScriptLineNumber) | $($_.ScriptStackTrace -replace '[\r\n]+',' ')]"
 
     if ($script:DriverRemediationAttempted -and -not $script:DriverRemediationSucceeded -and [string]::IsNullOrWhiteSpace($script:DriverRemediationFailureMessage)) {
         $script:DriverRemediationFailureMessage = $script:FailureMessage
@@ -2438,7 +2599,7 @@ exit $finalExitCode
         Source = @'
 #requires -Version 5.1
 #requires -RunAsAdministrator
-# ScriptVersion: 2.1.6
+# ScriptVersion: 2.1.7
 
 <#
 .SYNOPSIS
@@ -2447,7 +2608,7 @@ exit $finalExitCode
 
 .DESCRIPTION
     - Requires actual Active Directory domain membership.
-    - Defaults to the compton.edu domain, regardless of hostname.
+    - Defaults to the example.invalid domain, regardless of hostname.
     - Installs Elastic Agent from the internal ZIP package, with automatic official Elastic Internet fallback.
     - Uses the current Fleet Server URL and enrollment token from Install.ps1.
     - Performs a fully unattended Fleet installation with no Y/N prompt.
@@ -2456,9 +2617,10 @@ exit $finalExitCode
 
 .NOTES
     Script:  15_Install_Elastic_Agent.ps1
-    Version: 2.1.6
-    LastUpdated: 2026-11-10
-    Changes: v2.1.6 requires domain membership instead of hostname prefixes.
+    Version: 2.1.7
+    LastUpdated: 2026-12-08
+    Changes: v2.1.7 repairs persistent fatal component crashes using a staged replacement.
+             v2.1.6 requires domain membership instead of hostname prefixes.
              v2.1.5 adds structured, mapping-safe Elastic Agent deployment telemetry,
              explicit result/failure-stage reporting, package-source/hash/enrollment state,
              existing/final agent health snapshots, and enrollment-token redaction.
@@ -2470,12 +2632,12 @@ exit $finalExitCode
 param(
     [switch]$ForceReinstall,
 
-    [ValidateNotNullOrEmpty()][string]$RequiredDomain = 'compton.edu'
+    [ValidateNotNullOrEmpty()][string]$RequiredDomain = 'example.invalid'
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
-$ScriptVersion = '2.1.6'
+$ScriptVersion = '2.1.7'
 
 # ============================================================================
 # CONFIGURATION
@@ -2486,12 +2648,11 @@ $ScriptVersion = '2.1.6'
 
 # Fleet enrollment settings copied from the current Install.ps1.
 # NOTE: The enrollment token is sensitive. Restrict read access to this script/share.
-[string]$FleetServerUrl = 'https://10.2.12.4:8220'
+[string]$FleetServerUrl = 'https://192.0.2.4:8220'
 [string]$EnrollmentToken = ''
 
-# Fleet Server is currently using the Quick Start self-signed TLS certificate.
-# Keep this $true until Fleet Server is moved to a certificate trusted by the lab PCs.
-[bool]$UseInsecureFleetTls = $true
+# Configure a trusted Fleet certificate and supply enrollment material outside Git.
+[bool]$UseInsecureFleetTls = $false
 
 # Preferred and fallback ZIP locations.
 [string]$PreferredInstallerPath = "\\SERVER\DeploymentShare\ElasticAgent\elastic-agent-$ElasticAgentVersion-windows-x86_64.zip"
@@ -2535,6 +2696,7 @@ $script:InstallationAttempted = $false
 $script:EnrollmentAttempted = $false
 $script:InstallerExitCode = $null
 $script:VersionResponse = $null
+$script:CrashRepair = $false
 $script:ExistingHealthRestartAttempted = $false
 $script:ExistingHealthRestored = $false
 $script:ReinstallAttempted = $false
@@ -2799,6 +2961,19 @@ function Get-InstalledElasticAgent {
 }
 
 
+function Test-ElasticComponentCrash {
+    param([string[]]$Lines)
+    $component = ''
+    foreach ($line in $Lines) {
+        # Full status uses a tree; only top-level component headers have this indentation.
+        if ($line -match '^   \S+\s+([a-zA-Z0-9_./-]+)\s*$') { $component = $Matches[1] }
+        if ($component -and $line -match '(?i)status:\s*\(FAILED\).*?(fatal error:|\bpanic:|signal 0xc000001d|segmentation (fault|violation))') {
+            return $true
+        }
+    }
+    return $false
+}
+
 function Get-ElasticAgentHealth {
     [CmdletBinding()]
     param()
@@ -2842,7 +3017,7 @@ function Get-ElasticAgentHealth {
 
     if (Test-Path -LiteralPath $InstalledAgentPath -PathType Leaf) {
         try {
-            $statusOutput = @(& $InstalledAgentPath status 2>&1 | ForEach-Object { [string]$_ })
+            $statusOutput = @(& $InstalledAgentPath status --output full 2>&1 | ForEach-Object { [string]$_ })
             $statusExitCode = $LASTEXITCODE
             $joined = ($statusOutput -join "`n")
 
@@ -2867,7 +3042,8 @@ function Get-ElasticAgentHealth {
         Healthy        = $healthy
         ServiceStatus  = if ($service) { [string]$service.Status } else { 'Missing' }
         StatusExitCode = $statusExitCode
-        StatusOutput   = New-StringArrayForJson -InputObject $statusOutput
+        ComponentCrash = Test-ElasticComponentCrash -Lines $statusOutput
+        StatusOutput   = New-StringArrayForJson -InputObject @($statusOutput | ForEach-Object { if ($_.Length -gt 450) { $_.Substring(0,450) } else { $_ } })
         Message        = if ($healthy) {
             'Elastic Agent is installed and reporting HEALTHY.'
         }
@@ -2931,10 +3107,12 @@ function Test-ExistingElasticAgentAndExit {
 
     Write-Log -Level WARNING -Message $health.Message
     $script:ExistingHealthRestartAttempted = $true
+    $restarted = $false
 
     try {
         Restart-Service -Name $ElasticServiceName -Force -ErrorAction Stop
         (Get-Service -Name $ElasticServiceName -ErrorAction Stop).WaitForStatus('Running', [timespan]::FromSeconds(20))
+        $restarted = $true
     }
     catch {
         Write-Log -Level WARNING -Message "Elastic Agent service restart attempt failed: $($_.Exception.Message)"
@@ -2946,6 +3124,12 @@ function Test-ExistingElasticAgentAndExit {
         $script:ExistingHealthRestored = $true
         Write-Log -Level SUCCESS -Message 'Elastic Agent was already installed. Health was restored after restarting the service; agent is now working properly.'
         return $true
+    }
+
+    if ($restarted -and $health.ComponentCrash -and $retry.Installed -and $retry.ComponentCrash) {
+        $script:CrashRepair = $true
+        Write-Log -Level WARNING -Message 'Fatal Elastic component crash persisted after restart. Preparing replacement before uninstall.'
+        return $false
     }
 
     Write-Log -Level WARNING -Message 'Elastic Agent is installed but did not verify as healthy after a service restart. Installation will not be duplicated; manual/Fleet investigation is recommended.'
@@ -2961,6 +3145,9 @@ function Resolve-InstallerPackage {
     if (Test-Path -LiteralPath $PreferredInstallerPath -PathType Leaf -ErrorAction SilentlyContinue) {
         $source = $PreferredInstallerPath
         Write-Log -Level SUCCESS -Message "Elastic Agent package found at preferred share: $PreferredInstallerPath"
+    }
+    elseif (Test-Path -LiteralPath ("\\SERVER\DeploymentShare\Installers\elastic-agent-$ElasticAgentVersion-windows-x86_64.zip") -PathType Leaf -ErrorAction SilentlyContinue) {
+        $source = "\\SERVER\DeploymentShare\Installers\elastic-agent-$ElasticAgentVersion-windows-x86_64.zip"
     }
     elseif (Test-Path -LiteralPath $FallbackInstallerPath -PathType Leaf -ErrorAction SilentlyContinue) {
         $source = $FallbackInstallerPath
@@ -3030,6 +3217,14 @@ function Test-PackageHash {
 # ============================================================================
 
 $exitCode = 1
+$installLock = New-Object Threading.Mutex($false,'Global\ComptonElasticAgentInstall')
+try { $lockHeld = $installLock.WaitOne(0) }
+catch [Threading.AbandonedMutexException] { $lockHeld = $true }
+if (!$lockHeld) {
+    $installLock.Dispose()
+    Write-Warning 'Elastic deployment already running.'
+    exit 1
+}
 
 try {
     $script:CurrentStage = 'Initialization'
@@ -3077,20 +3272,16 @@ try {
         }
     }
 
-    if (($installed.ServiceExists -or $installed.ExecutableExists) -and $ForceReinstall) {
-        $script:CurrentStage = 'UninstallExistingAgent'
-        $script:ReinstallAttempted = $true
-        Write-Log -Level WARNING -Message 'ForceReinstall was requested. Removing the existing Elastic Agent installation.'
-
-        if (Test-Path -LiteralPath $InstalledAgentPath -PathType Leaf) {
-            $uninstallProcess = Start-Process -FilePath $InstalledAgentPath `
-                -ArgumentList @('uninstall', '--force', '--skip-fleet-audit') `
-                -Wait -PassThru -WindowStyle Hidden
-
-            if ($uninstallProcess.ExitCode -ne 0) {
-                throw "Existing Elastic Agent uninstall returned exit code $($uninstallProcess.ExitCode)."
-            }
-        }
+    if ($script:CrashRepair) {
+        $versionText = (& $InstalledAgentPath version 2>&1 | Out-String)
+        if ($LASTEXITCODE -ne 0 -or $versionText -notmatch '\b(\d+\.\d+\.\d+)\b') { throw 'Cannot determine installed agent version for crash repair.' }
+        $repairVersion = $Matches[1]
+        if ($repairVersion -ne $ElasticAgentVersion) { $ExpectedSHA512 = '' }
+        $PreferredInstallerPath = $PreferredInstallerPath.Replace($ElasticAgentVersion,$repairVersion)
+        $FallbackInstallerPath = $FallbackInstallerPath.Replace($ElasticAgentVersion,$repairVersion)
+        $DownloadUri = $DownloadUri.Replace($ElasticAgentVersion,$repairVersion)
+        $ElasticAgentVersion = $repairVersion
+        if ([string]::IsNullOrWhiteSpace($EnrollmentToken)) { throw 'No enrollment token configured for recovery.' }
     }
 
     if (Test-Path -LiteralPath $WorkingRoot) {
@@ -3106,6 +3297,13 @@ try {
     Unblock-File -LiteralPath $zipPath -ErrorAction SilentlyContinue
 
     $script:CurrentStage = 'ValidatePackageHash'
+    if ($script:CrashRepair -and [string]::IsNullOrWhiteSpace($ExpectedSHA512)) {
+        $digest = (Invoke-WebRequest -Uri "$DownloadUri.sha512" -UseBasicParsing -ErrorAction Stop).Content
+        if ($digest -is [byte[]]) { $digest = [Text.Encoding]::ASCII.GetString($digest) }
+        if ($digest -notmatch '(?i)^\s*([0-9a-f]{128})(?:\s|$)') { throw 'Official package checksum unavailable.' }
+        $ExpectedSHA512 = $Matches[1]
+        $script:PackageHashEnforced = $true
+    }
     $script:PackageHashVerified = [bool](Test-PackageHash -Path $zipPath)
 
     $script:CurrentStage = 'ExtractPackage'
@@ -3121,6 +3319,34 @@ try {
 
     $agentDirectory = $agentExecutable.Directory.FullName
     Get-ChildItem -LiteralPath $agentDirectory -File -Recurse | Unblock-File -ErrorAction SilentlyContinue
+
+    if ($script:CrashRepair) {
+        $check = Get-ElasticAgentHealth
+        if ($check.Healthy) {
+            $script:FinalHealth = $check
+            $script:OverallResult = 'ExistingHealthRestored'
+            $exitCode = 0
+            return
+        }
+        if (!$check.Installed -or !$check.ComponentCrash) { throw 'Crash no longer confirmed during repair preflight.' }
+        if (($check.StatusOutput -join ' ') -notmatch '(?i)\(HEALTHY\)\s+Connected') { throw 'Fleet connection not confirmed. Existing installation retained.' }
+    }
+
+    if (($installed.ServiceExists -or $installed.ExecutableExists) -and ($ForceReinstall -or $script:CrashRepair)) {
+        $script:CurrentStage = 'UninstallExistingAgent'
+        $script:ReinstallAttempted = $true
+        Write-Log -Level WARNING -Message 'Replacement staged. Uninstalling the existing agent.'
+
+        if (Test-Path -LiteralPath $InstalledAgentPath -PathType Leaf) {
+            $uninstallProcess = Start-Process -FilePath $InstalledAgentPath `
+                -ArgumentList @('uninstall', '--force', '--skip-fleet-audit') `
+                -WorkingDirectory $WorkingRoot -Wait -PassThru -WindowStyle Hidden
+
+            if ($uninstallProcess.ExitCode -ne 0) {
+                throw "Existing Elastic Agent uninstall returned exit code $($uninstallProcess.ExitCode)."
+            }
+        }
+    }
 
     $script:CurrentStage = 'InstallAndEnroll'
     $script:InstallationAttempted = $true
@@ -3228,6 +3454,7 @@ try {
     }
     else {
         $script:OverallResult = 'InstalledButUnhealthy'
+        if ($script:CrashRepair) { throw 'Reinstalled agent failed final health verification.' }
     }
 
     $exitCode = 0
@@ -3289,6 +3516,8 @@ finally {
             Write-Warning ("Script 15 completed text log remains in staging because publication failed: {0}" -f $publishResult.Path)
         }
     }
+    $installLock.ReleaseMutex()
+    $installLock.Dispose()
 }
 
 exit $exitCode
@@ -3319,7 +3548,7 @@ exit $exitCode
 [CmdletBinding(SupportsShouldProcess = $true, ConfirmImpact = 'Low')]
 param(
     [ValidatePattern('^https://')]
-    [string]$HomepageUrl = 'https://www.compton.edu',
+    [string]$HomepageUrl = 'https://www.example.invalid',
 
     [string]$LogFolder = 'C:\Logs'
 )
@@ -3740,11 +3969,11 @@ param(
     [string]$LogFolder = 'C:\Logs',
 
     # Leave empty to target every computer. Examples:
-    # @('IB1-103-*')
-    # @('IB1-103-*','SSB-122-*','SSB-114*')
+    # @('DEMO-720-*')
+    # @('DEMO-720-*','DEMO-762-*','DEMO-564*')
     [string[]]$ComputerNamePatterns = @(
-        'SSC-216*',
-        'AHB-146*'
+        'DEMO-611*',
+        'DEMO-249*'
     )
 )
 
@@ -3818,8 +4047,8 @@ function Get-ComputerLocation {
     param([Parameter(Mandatory)][string]$ComputerName)
 
     # Common Compton naming pattern:
-    #   IB1-103-13   -> Building=IB1, Lab=IB1-103, DeviceIdentifier=13
-    #   SSC-216-015  -> Building=SSC, Lab=SSC-216, DeviceIdentifier=015
+    #   DEMO-634   -> Building=EXAMPLE1, Lab=DEMO-720, DeviceIdentifier=13
+    #   DEMO-922  -> Building=DEMO, Lab=DEMO-611, DeviceIdentifier=015
     # Preserve a useful fallback for names that do not follow that pattern.
     if ($ComputerName -match '^(?<Building>[^-]+)-(?<Room>[^-]+)-(?<Device>.+)$') {
         return [pscustomobject][ordered]@{
@@ -4093,13 +4322,13 @@ exit $script:ExitCode
     ScriptName:    19_Stellarium_Location_Services.ps1
     ScriptVersion: 1.0.0
     LastUpdated:   2026-09-02
-    Targets:       SSC-216* and MS-203*
+    Targets:       DEMO-611* and DEMO-980*
     Designed for:  Windows PowerShell 5.1 / Windows 11
 #>
 
 [CmdletBinding()]
 param(
-    [string[]]$TargetComputerPatterns = @('SSC-216*', 'MS-203*'),
+    [string[]]$TargetComputerPatterns = @('DEMO-611*', 'DEMO-980*'),
     [string]$LogDirectory = 'C:\Logs'
 )
 
@@ -4767,130 +4996,108 @@ function Get-SafeObjectPropertyValue {
     return $property.Value
 }
 
+function Get-CCFreeze41 {
+    $script:FreezeNote='DFC unavailable'
+    $script:Dfc421=$null
+    $script:Exit421=$null
+    $found=$false
+    try {
+        if (![Environment]::Is64BitProcess) {throw 'Use 64-bit Windows PowerShell'}
+        $dirs=@("$env:ProgramFiles\Faronics\Deep Freeze","$env:SystemDrive\Program Files (x86)\Faronics\Deep Freeze")
+        $files=@("$env:WINDIR\SysWOW64\DFC.exe","$env:WINDIR\System32\DFC.exe") + @($dirs | ForEach-Object {"$_\Install C-0\DFC.exe";"$_\DFC.exe"})
+        if ($OfficeDeepFreezeCommandPath) {$files+=@($OfficeDeepFreezeCommandPath)}
+        foreach ($file in $files) {
+            if (!(Test-Path -LiteralPath $file -PathType Leaf -ErrorAction Stop)) {continue}
+            $script:Dfc421=$file
+            $found=$true
+            try {
+                $p=Start-Process -FilePath $file -ArgumentList 'get /ISFROZEN' -PassThru -WindowStyle Hidden -ErrorAction Stop
+                try {
+                    $null=$p.Handle
+                    if (!$p.WaitForExit(8000)) {throw 'DFC timed out'}
+                    $p.Refresh()
+                    $code=$p.ExitCode
+                    $script:Exit421=$code
+                    if ($null -eq $code) {throw 'No DFC exit code'}
+                    $script:FreezeNote="DFC exit $code"
+                    if ($code -eq 0) {return 'Thawed'}
+                    if ($code -eq 1) {return 'Frozen'}
+                } finally {$p.Dispose()}
+            } catch {$script:FreezeNote=$_.Exception.Message}
+            break
+        }
+        $full=$false
+        $reason='Protection components detected without a usable DFC status'
+        $pattern='DeepFrz|DfDisk|FarDisk|DFVol'
+        $drivers=@(Get-CimInstance -ClassName Win32_SystemDriver -OperationTimeoutSec 15 -ErrorAction Stop)
+        if (!$drivers.Count) {throw 'Driver inventory returned no records'}
+        foreach ($driver in $drivers) {
+            if ($driver.Name -match "^($pattern)" -or "$($driver.DisplayName) $($driver.PathName)" -match "Deep\s*Freez|$pattern") {
+                $full=$true
+                $reason="Protection driver $($driver.Name) detected without a usable DFC status"
+            }
+        }
+        foreach ($file in (Get-ChildItem -LiteralPath "$env:WINDIR\System32\drivers" -Filter '*.sys' -ErrorAction Stop)) {
+            if ($file.Name -match "^($pattern)") {$full=$true;$reason="Protection driver file $($file.Name) found"}
+        }
+        foreach ($entry in (Get-ChildItem -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Services' -ErrorAction Stop)) {
+            if ($entry.PSChildName -match "^($pattern)") {$full=$true;$reason="Protection driver registration $($entry.PSChildName) found"}
+        }
+        foreach ($dir in $dirs) {
+            if (Test-Path -LiteralPath "$dir\Install C-0\FrzState2k.exe" -PathType Leaf -ErrorAction Stop) {$full=$true;$reason='FrzState2k.exe present without a usable DFC status'}
+        }
+        if ($found) {return 'Unknown'}
+        if ($full) {$script:FreezeNote=$reason;return 'Unknown'}
+        $script:FreezeNote='No DFC or Deep Freeze protection markers detected'
+        return 'NotInstalled'
+    } catch {$script:FreezeNote=$_.Exception.Message;return 'Unknown'}
+}
 function Get-DeepFreezeInstallationState {
-    [CmdletBinding()]
-    param()
+    $state=Get-CCFreeze41
+    [pscustomobject]@{Installed=($state -notin 'NotInstalled');Evidence=@($state,$script:FreezeNote)}
+}
 
-    [string[]]$evidence = @()
-
-    try {
-        $services = @(Get-CimInstance -ClassName Win32_Service -ErrorAction Stop | Where-Object {
-            $serviceText = @(
-                [string](Get-SafeObjectPropertyValue -InputObject $_ -Name 'Name')
-                [string](Get-SafeObjectPropertyValue -InputObject $_ -Name 'DisplayName')
-                [string](Get-SafeObjectPropertyValue -InputObject $_ -Name 'PathName')
-            ) -join ' '
-            $serviceText -match '(?i)\bDFServ\b|Deep\s*Freeze|Faronics.*Deep'
-        })
-        foreach ($service in $services) {
-            $evidence += 'Service:{0}' -f [string](Get-SafeObjectPropertyValue -InputObject $service -Name 'Name')
+function Get-LabUninstallRecord {
+    param([string[]]$Roots, [string]$Pattern, [string[]]$Fields)
+    foreach ($root in $Roots) {
+        $path = $root.Substring(6, $root.Length - 8)
+        $baseKey = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey($path)
+        if ($null -eq $baseKey) { continue }
+        try {
+            foreach ($child in $baseKey.GetSubKeyNames()) {
+                $key = $baseKey.OpenSubKey($child)
+                if ($null -eq $key) { continue }
+                try {
+                    $field = 'DisplayName'
+                    $name = $key.GetValue($field)
+                    if ($null -ne $name -and $name -isnot [string]) {
+                        throw 'Invalid display name type'
+                    }
+                    if ($name -notmatch $Pattern -and $child -notmatch $Pattern) { continue }
+                    $row = [ordered]@{ PSChildName=$child; DisplayName=$name }
+                    foreach ($field in $Fields) {
+                        $value = $key.GetValue($field)
+                        if ($value -is [array]) { throw 'Unexpected array' }
+                        $row[$field] = $value
+                    }
+                    [pscustomobject]$row
+                }
+                catch {
+                    throw "Cannot safely inventory HKLM\$path\$child ($field) [$($_.Exception.GetType().Name)]"
+                }
+                finally { $key.Dispose() }
+            }
         }
-    }
-    catch {
-        Write-RunnerLog -Message "Unable to inspect services for Deep Freeze: $($_.Exception.Message)" -Level 'WARNING'
-    }
-
-    $deepFreezePaths = @(
-        'C:\Program Files (x86)\Faronics\Deep Freeze',
-        'C:\Program Files\Faronics\Deep Freeze',
-        'C:\Program Files (x86)\Faronics\Deep Freeze\Install C-0\DFServ.exe',
-        'C:\Program Files\Faronics\Deep Freeze\Install C-0\DFServ.exe'
-    )
-    foreach ($path in $deepFreezePaths) {
-        if (Test-Path -LiteralPath $path -ErrorAction SilentlyContinue) {
-            $evidence += "Path:$path"
-        }
-    }
-
-    $uninstallRoots = @(
-        'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*',
-        'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*'
-    )
-    try {
-        $deepFreezeProducts = @(Get-ItemProperty -Path $uninstallRoots -ErrorAction SilentlyContinue | Where-Object {
-            $displayName = [string](Get-SafeObjectPropertyValue -InputObject $_ -Name 'DisplayName')
-            $publisher = [string](Get-SafeObjectPropertyValue -InputObject $_ -Name 'Publisher')
-            $displayName -match '(?i)Deep\s*Freeze' -or
-            ($publisher -match '(?i)Faronics' -and $displayName -match '(?i)Freeze')
-        })
-        foreach ($product in $deepFreezeProducts) {
-            $evidence += 'Product:{0}' -f [string](Get-SafeObjectPropertyValue -InputObject $product -Name 'DisplayName')
-        }
-    }
-    catch {
-        Write-RunnerLog -Message "Unable to inspect uninstall records for Deep Freeze: $($_.Exception.Message)" -Level 'WARNING'
-    }
-
-    $evidence = @(
-        $evidence |
-            Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) } |
-            Sort-Object -Unique
-    )
-
-    return [pscustomobject][ordered]@{
-        Installed = ($evidence.Count -gt 0)
-        Evidence  = @($evidence)
+        finally { $baseKey.Dispose() }
     }
 }
 
 function Get-OfficeDeepFreezeRuntimeState {
-    [CmdletBinding()]
     param([Parameter(Mandatory)][bool]$Installed)
+    $state=Get-CCFreeze41
 
-    $result = [ordered]@{
-        State = 'NotInstalled'; CheckedUtc = [datetime]::UtcNow.ToString('o')
-        CommandPath = $null; ExitCode = $null; Detail = $null
-    }
-    if (-not $Installed) { return [pscustomobject]$result }
-    $result.State = 'Unknown'
-    $paths = @(
-        $OfficeDeepFreezeCommandPath
-        (Join-Path $env:SystemRoot 'System32\DFC.exe')
-        (Join-Path $env:SystemRoot 'SysWOW64\DFC.exe')
-        'C:\Program Files (x86)\Faronics\Deep Freeze\Install C-0\DFC.exe'
-        'C:\Program Files\Faronics\Deep Freeze\Install C-0\DFC.exe'
-        'C:\Program Files (x86)\Faronics\Deep Freeze\DFC.exe'
-        'C:\Program Files\Faronics\Deep Freeze\DFC.exe'
-    )
-    $commandPath = $paths | Where-Object {
-        -not [string]::IsNullOrWhiteSpace($_) -and
-        (Test-Path -LiteralPath $_ -PathType Leaf)
-    } | Select-Object -First 1
-    if (-not $commandPath) {
-        $result.Detail = 'DFC.exe was not found in the configured or installed locations.'
-        return [pscustomobject]$result
-    }
-    $result.CommandPath = $commandPath
-    $process = New-Object System.Diagnostics.Process
-    try {
-        $process.StartInfo.FileName = $commandPath
-        $process.StartInfo.Arguments = 'get /ISFROZEN'
-        $process.StartInfo.UseShellExecute = $false
-        $process.StartInfo.CreateNoWindow = $true
-        $process.StartInfo.RedirectStandardOutput = $true
-        $process.StartInfo.RedirectStandardError = $true
-        if (-not $process.Start()) { throw 'DFC.exe did not start.' }
-        $stdout = $process.StandardOutput.ReadToEndAsync()
-        $stderr = $process.StandardError.ReadToEndAsync()
-        if (-not $process.WaitForExit(15000)) {
-            try { $process.Kill() } catch {}
-            throw 'DFC state query timed out after 15 seconds.'
-        }
-        $process.WaitForExit()
-        $result.ExitCode = [int]$process.ExitCode
-        $result.Detail = (([string]$stdout.Result + ' ' + [string]$stderr.Result).Trim())
-        # Faronics: DFC get /ISFROZEN returns 0=Thawed, 1=Frozen.
-        switch ($result.ExitCode) {
-            0 { $result.State = 'Thawed' }
-            1 { $result.State = 'Frozen' }
-            default { $result.Detail = "Unexpected DFC exit code $($result.ExitCode). $($result.Detail)" }
-        }
-    }
-    catch { $result.Detail = $_.Exception.Message }
-    finally { $process.Dispose() }
-    return [pscustomobject]$result
+    [pscustomobject]@{State=$state;CheckedUtc=[datetime]::UtcNow.ToString('o');CommandPath=$script:Dfc421;ExitCode=$script:Exit421;Detail=$script:FreezeNote}
 }
-
 
 function Get-ComptonOfficeSuiteEvidence {
     # Read-only, conservative reconciliation of Click-to-Run suite identity.
@@ -4996,7 +5203,7 @@ function Get-OfficeInstallationInventory {
         'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*'
     )
     $uninstallEntries = @(
-        Get-ItemProperty -Path $uninstallPaths -ErrorAction SilentlyContinue
+        Get-LabUninstallRecord -Roots $uninstallPaths -Pattern 'Office|Microsoft\s+365|O365ProPlusRetail|O365BusinessRetail' -Fields 'Publisher','WindowsInstaller','UninstallString'
     )
     $officeEvidence = Get-ComptonOfficeSuiteEvidence
     $stale365Entries = @($uninstallEntries | Where-Object {
@@ -5068,8 +5275,9 @@ function Get-OfficeInstallationInventory {
                 $name -match '(?i)(?:Microsoft Office|Office LTSC|Office Professional|Office Standard).*(?:2007|2010|2013|2016|2019|2021)' -and
                 $name -notmatch '(?i)(?:Project|Visio|Language Pack|Proofing|Update)'
 
+            if (-not $isOlderSuite) { return $false }
             $isMsi =
-                ($null -ne $windowsInstallerValue -and [int]$windowsInstallerValue -eq 1) -or
+                ([string]$windowsInstallerValue -match '^\s*0*1\s*$') -or
                 ($uninstallStringValue -match '(?i)msiexec(?:\.exe)?')
 
             $isOlderSuite -and $isMsi
@@ -5454,11 +5662,11 @@ function Invoke-Office2024MaintenanceSection {
         $failureStage = 'CheckDeepFreezeState'
         $deepFreezeRuntimeState = Get-OfficeDeepFreezeRuntimeState -Installed $deepFreezeInstalled
         Write-RunnerLog -Message ("Office Deep Freeze check: State={0}; DFC={1}; ExitCode={2}; Detail={3}" -f $deepFreezeRuntimeState.State,$deepFreezeRuntimeState.CommandPath,$deepFreezeRuntimeState.ExitCode,$deepFreezeRuntimeState.Detail)
-        if ($deepFreezeInstalled -and $deepFreezeRuntimeState.State -eq 'Unknown') {
+        if (($deepFreezeInstalled -and $deepFreezeRuntimeState.State -eq 'NotInstalled') -or $deepFreezeRuntimeState.State -eq 'Unknown') {
             $deepFreezeGateApplied = $true
             throw "Office changes blocked: Deep Freeze state could not be verified. $($deepFreezeRuntimeState.Detail)"
         }
-        if ($deepFreezeInstalled -and $deepFreezeRuntimeState.State -eq 'Frozen') {
+        if ($deepFreezeRuntimeState.State -eq 'Frozen') {
             $skippedDeepFreezeFrozen = $true
             $deepFreezeGateApplied = $true
             $outcome = 'OfficeMaintenanceSkippedFrozen'
@@ -5490,10 +5698,10 @@ function Invoke-Office2024MaintenanceSection {
                 -SourcePath $Office2024SourcePath `
                 -DestinationPath $localStagePath
 
-            if ($deepFreezeInstalled) {
+            if ($deepFreezeRuntimeState.State -in 'Thawed','NotInstalled') {
                 $failureStage = 'CheckDeepFreezeState'
                 $deepFreezeRuntimeState = Get-OfficeDeepFreezeRuntimeState -Installed $true
-                if ($deepFreezeRuntimeState.State -ne 'Thawed') {
+                if ($deepFreezeRuntimeState.State -notin 'Thawed','NotInstalled' -or ($deepFreezeInstalled -and $deepFreezeRuntimeState.State -eq 'NotInstalled')) {
                     $deepFreezeGateApplied = $true
                     throw "Office changes blocked: Deep Freeze state is $($deepFreezeRuntimeState.State). $($deepFreezeRuntimeState.Detail)"
                 }
@@ -5545,10 +5753,10 @@ function Invoke-Office2024MaintenanceSection {
                 }
             }
 
-            if ($deepFreezeInstalled) {
+            if ($deepFreezeRuntimeState.State -in 'Thawed','NotInstalled') {
                 $failureStage = 'CheckDeepFreezeState'
                 $deepFreezeRuntimeState = Get-OfficeDeepFreezeRuntimeState -Installed $true
-                if ($deepFreezeRuntimeState.State -ne 'Thawed') {
+                if ($deepFreezeRuntimeState.State -notin 'Thawed','NotInstalled' -or ($deepFreezeInstalled -and $deepFreezeRuntimeState.State -eq 'NotInstalled')) {
                     $deepFreezeGateApplied = $true
                     throw "Office changes blocked: Deep Freeze state is $($deepFreezeRuntimeState.State). $($deepFreezeRuntimeState.Detail)"
                 }
@@ -5575,10 +5783,10 @@ function Invoke-Office2024MaintenanceSection {
             $installationSucceeded = $true
             $office2024Installed = $true
 
-            if ($deepFreezeInstalled) {
+            if ($deepFreezeRuntimeState.State -in 'Thawed','NotInstalled') {
                 $failureStage = 'CheckDeepFreezeState'
                 $deepFreezeRuntimeState = Get-OfficeDeepFreezeRuntimeState -Installed $true
-                if ($deepFreezeRuntimeState.State -ne 'Thawed') {
+                if ($deepFreezeRuntimeState.State -notin 'Thawed','NotInstalled' -or ($deepFreezeInstalled -and $deepFreezeRuntimeState.State -eq 'NotInstalled')) {
                     $deepFreezeGateApplied = $true
                     throw "Office activation blocked: Deep Freeze state is $($deepFreezeRuntimeState.State). $($deepFreezeRuntimeState.Detail)"
                 }
@@ -5612,10 +5820,10 @@ function Invoke-Office2024MaintenanceSection {
             Write-RunnerLog -Message 'No Microsoft 365, Office 2024, or supported older Office LTSC/perpetual suite was detected. No change was made.'
         }
         else {
-            if ($deepFreezeInstalled) {
+            if ($deepFreezeRuntimeState.State -in 'Thawed','NotInstalled') {
                 $failureStage = 'CheckDeepFreezeState'
                 $deepFreezeRuntimeState = Get-OfficeDeepFreezeRuntimeState -Installed $true
-                if ($deepFreezeRuntimeState.State -ne 'Thawed') {
+                if ($deepFreezeRuntimeState.State -notin 'Thawed','NotInstalled' -or ($deepFreezeInstalled -and $deepFreezeRuntimeState.State -eq 'NotInstalled')) {
                     $deepFreezeGateApplied = $true
                     throw "Office activation blocked: Deep Freeze state is $($deepFreezeRuntimeState.State). $($deepFreezeRuntimeState.Detail)"
                 }
@@ -5632,7 +5840,7 @@ function Invoke-Office2024MaintenanceSection {
         $exitCode = 1
         $successful = $false
         $remediationFailure = $true
-        $failureMessage = [string]$_.Exception.Message
+        $failureMessage = "$($_.Exception.Message) [line $($_.InvocationInfo.ScriptLineNumber) | $($_.ScriptStackTrace -replace '[\r\n]+',' ')]"
         $outcome = switch ($failureStage) {
             'CheckDeepFreezeState' { 'OfficeMaintenanceBlockedDeepFreezeState' }
             'ValidateOffice2024Configuration' { 'Office2024ConfigurationInvalid' }
@@ -6096,18 +6304,64 @@ catch {
         Write-RunnerLog -Message "Library kiosk telemetry failed: $($_.Exception.Message)" -Level 'ERROR'
     }
     return [pscustomobject]@{
-        SectionId='LibraryKioskStartup'; DisplayName='CC-Student library Edge kiosk startup'
+        SectionId='LibraryKioskStartup'; DisplayName='ExampleStudent library Edge kiosk startup'
         ExitCode=$(if ($success) {0} else {1}); Success=$success
         RebootRequired=$false; DurationSeconds=$duration; FailureMessage=$failure
     }
 }
 
+function Test-ElasticWinRMRule {
+    param($Rule, [string]$ElasticAddress)
+
+    if (-not $Rule -or $Rule.Enabled -ne 'True' -or $Rule.Profile -ne 'Domain' -or
+        $Rule.Direction -ne 'Inbound' -or $Rule.Action -ne 'Allow') { return $false }
+
+    $port = Get-NetFirewallPortFilter -AssociatedNetFirewallRule $Rule -ErrorAction Stop
+    $address = Get-NetFirewallAddressFilter -AssociatedNetFirewallRule $Rule -ErrorAction Stop
+    $service = Get-NetFirewallServiceFilter -AssociatedNetFirewallRule $Rule -ErrorAction Stop
+    $app = Get-NetFirewallApplicationFilter -AssociatedNetFirewallRule $Rule -ErrorAction Stop
+    return ($port.Protocol -in @('TCP','6') -and ($port.LocalPort -join ',') -eq '5985' -and
+        ($port.RemotePort -join ',') -eq 'Any' -and ($address.LocalAddress -join ',') -eq 'Any' -and
+        ($address.RemoteAddress -join ',') -in @($ElasticAddress, "$ElasticAddress/32") -and
+        $service.Service -eq 'Any' -and $app.Program -eq 'Any')
+}
+
+function Set-ElasticWinRMRule {
+    $name = 'Compton-TechConsole-WinRM-Elastic'
+    $elasticAddress = '192.0.2.4'
+    $settings = @{
+        Name=$name; PolicyStore='PersistentStore'; Profile='Domain'; Direction='Inbound'
+        Action='Allow'; Enabled='True'; Protocol='TCP'; LocalPort=5985; RemoteAddress=$elasticAddress
+        LocalAddress='Any'; RemotePort='Any'; Service='Any'; Program='Any'; ErrorAction='Stop'
+    }
+    $existing = Get-NetFirewallRule -Name $name -PolicyStore PersistentStore -ErrorAction SilentlyContinue
+    if (-not $existing) {
+        New-NetFirewallRule @settings -DisplayName 'Compton Tech Console - WinRM from Elastic' | Out-Null
+        $change = 'Created'
+    } elseif (-not (Test-ElasticWinRMRule $existing $elasticAddress)) {
+        Set-NetFirewallRule @settings | Out-Null
+        $change = 'Corrected'
+    } else {
+        $change = 'Already configured'
+    }
+
+    $active = Get-NetFirewallRule -Name $name -PolicyStore ActiveStore -ErrorAction SilentlyContinue
+    if (-not (Test-ElasticWinRMRule $active $elasticAddress)) {
+        throw "$name is missing or differs in ActiveStore. Check the effective Domain firewall policy for TCP 5985 from $elasticAddress."
+    }
+    $enforcement = $active.EnforcementStatus -join ', '
+    if ($enforcement -match 'LocalFirewallRulesDisallowed|FirewallRulesDisallowed') {
+        throw "$name is configured locally but blocked by policy ($enforcement)."
+    }
+    Write-RunnerLog -Message "$change. Verified $name in ActiveStore: Domain, inbound TCP 5985 from $elasticAddress. EnforcementStatus=$enforcement." -Level 'INFO'
+}
+
 function Invoke-TechConsoleWinRMSection {
     $ErrorActionPreference = 'Stop'
-    $adminNetworks = @('10.2.0.0/16', '10.3.0.0/16')
+    $adminNetworks = @('192.0.2.0/24', '198.51.100.0/24')
     $computer = Get-CimInstance Win32_ComputerSystem
     $status = 'Skipped'
-    if ($computer.PartOfDomain -and $computer.Domain -eq 'compton.edu' -and
+    if ($computer.PartOfDomain -and $computer.Domain -eq 'example.invalid' -and
         (Get-CimInstance Win32_OperatingSystem).ProductType -eq 1) {
         $ruleName = 'Compton-TechConsole-WinRM'
         $ruleSettings = @{
@@ -6199,14 +6453,14 @@ function Invoke-ChromeIncognitoStartupSection {
             }
 
             # The machine Run entry invokes a guarded launcher at user sign-in.
-            # Only the exact CC-Student account launches a browser; administrator
+            # Only the exact ExampleStudent account launches a browser; administrator
             # and other user accounts immediately return without opening Chrome.
             $launcherRoot = Join-Path $env:ProgramData 'Compton\BrowserStartup'
             New-Item -Path $launcherRoot -ItemType Directory -Force | Out-Null
             $launcherPath = Join-Path $launcherRoot 'Launch-CCStudent-ChromeIncognito.ps1'
             $launcherLines = @(
                 "# ScriptVersion: 1.0.0",
-                "if (`$env:USERNAME -ine 'CC-Student') { exit 0 }",
+                "if (`$env:USERNAME -ine 'ExampleStudent') { exit 0 }",
                 "`$ErrorActionPreference = 'Stop'",
                 "`$paths = @(",
                 "    (Join-Path `$env:ProgramFiles 'Google\Chrome\Application\chrome.exe'),",
@@ -6214,7 +6468,7 @@ function Invoke-ChromeIncognitoStartupSection {
                 ")",
                 "`$chrome = `$paths | Where-Object { Test-Path -LiteralPath `$_ -PathType Leaf } | Select-Object -First 1",
                 "if (-not `$chrome) { exit 1 }",
-                "Start-Process -FilePath `$chrome -ArgumentList '--incognito --new-window --start-maximized https://www.compton.edu'"
+                "Start-Process -FilePath `$chrome -ArgumentList '--incognito --new-window --start-maximized https://www.example.invalid'"
             )
             $launcherSource = ($launcherLines -join "`r`n") + "`r`n"
             [IO.File]::WriteAllText($launcherPath, $launcherSource, [Text.UTF8Encoding]::new($true))
@@ -6270,7 +6524,7 @@ function Invoke-ChromeIncognitoStartupSection {
                 Remove-Item -LiteralPath $legacyShortcut -Force -ErrorAction Stop
                 Write-RunnerLog -Message 'Removed legacy all-users Google Chrome startup shortcut.'
             }
-            Write-RunnerLog -Message 'Configured Chrome Incognito at CC-Student sign-in: https://www.compton.edu. Autologon settings unchanged.' -Level 'SUCCESS'
+            Write-RunnerLog -Message 'Configured Chrome Incognito at ExampleStudent sign-in: https://www.example.invalid. Autologon settings unchanged.' -Level 'SUCCESS'
         }
     }
     catch {
@@ -6284,7 +6538,7 @@ function Invoke-ChromeIncognitoStartupSection {
         ScriptName=$RunnerScriptName; ScriptVersion=$RunnerVersion; RunId=$RunnerRunId
         TimestampUtc=(Get-Date).ToUniversalTime().ToString('o')
         Status=$(if ($notTargeted) { 'NotTargeted' } elseif ($success) { 'Success' } else { 'Failed' })
-        TargetAccount='CC-Student'; Url='https://www.compton.edu'; FailureMessage=$failure
+        TargetAccount='ExampleStudent'; Url='https://www.example.invalid'; FailureMessage=$failure
         DurationSeconds=$duration
     }
     try {
@@ -6296,7 +6550,7 @@ function Invoke-ChromeIncognitoStartupSection {
         Write-RunnerLog -Message "Chrome startup telemetry failed: $($_.Exception.Message)" -Level 'ERROR'
     }
     return [pscustomobject]@{
-        SectionId='ChromeIncognito'; DisplayName='CC-Student Chrome Incognito startup'
+        SectionId='ChromeIncognito'; DisplayName='ExampleStudent Chrome Incognito startup'
         ExitCode=$(if ($success) {0} else {1}); Success=$success
         RebootRequired=$false; DurationSeconds=$duration; FailureMessage=$failure
     }
@@ -6466,15 +6720,15 @@ function Install-StudentOneDriveLogonPolicy {
 # Version history
 # 1.1.0 - 2026-11-18
 #   Check existing OneDrive startup settings and write only when needed.
-#   Add -Account for elevated maintenance of an existing CC-Student profile,
+#   Add -Account for elevated maintenance of an existing ExampleStudent profile,
 #   including when the student is signed out. Skip absent profiles.
 #   Without -Account, continue to exit immediately for other users.
 # 1.0.2
-#   Disable OneDrive automatic startup for the signed-in CC-Student account
+#   Disable OneDrive automatic startup for the signed-in ExampleStudent account
 #   through its OneDrive policy, Run entries, and StartupApproved settings.
 [CmdletBinding()]
 param(
-    # Optional elevated maintenance mode, e.g. COMPTON\CC-Student
+    # Optional elevated maintenance mode, e.g. EXAMPLE\ExampleStudent
     [string]$Account
 )
 $ErrorActionPreference = 'Stop'
@@ -6482,11 +6736,11 @@ $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
 $users = [Microsoft.Win32.Registry]::Users
 $mount = $null
 if (!$Account) {
-    if (($identity.Name -split '\\')[-1] -ine 'CC-Student') { return }
+    if (($identity.Name -split '\\')[-1] -ine 'ExampleStudent') { return }
     $root = [Microsoft.Win32.Registry]::CurrentUser
     $prefix = ''
 } else {
-    if ($Account -notmatch '^[^\\]+\\CC-Student$') { throw 'Specify DOMAIN\CC-Student or COMPUTER\CC-Student.' }
+    if ($Account -notmatch '^[^\\]+\\ExampleStudent$') { throw 'Specify DOMAIN\ExampleStudent or COMPUTER\ExampleStudent.' }
     $sid = ([Security.Principal.NTAccount]$Account).Translate([Security.Principal.SecurityIdentifier]).Value
     $profileKey = "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\$sid"
     if (!(Test-Path -LiteralPath $profileKey)) { return }
@@ -6559,9 +6813,9 @@ try {
     # A user-specific interactive task also covers a freshly created student profile.
     $computer = Get-CimInstance Win32_ComputerSystem -ErrorAction Stop
     $accounts = @()
-    if ($computer.PartOfDomain) { $accounts += "$($computer.Domain)\CC-Student" }
-    $local = Get-LocalUser -Name 'CC-Student' -ErrorAction SilentlyContinue
-    if ($local) { $accounts += "$env:COMPUTERNAME\CC-Student" }
+    if ($computer.PartOfDomain) { $accounts += "$($computer.Domain)\ExampleStudent" }
+    $local = Get-LocalUser -Name 'ExampleStudent' -ErrorAction SilentlyContinue
+    if ($local) { $accounts += "$env:COMPUTERNAME\ExampleStudent" }
 
     $ps = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
     $action = New-ScheduledTaskAction -Execute $ps -Argument ('-NoLogo -NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File "' + $path + '"')
@@ -6614,14 +6868,14 @@ function Set-StartupAllowlistForHive {
     $processed = @{}
     $studentProfile = $false
     if (-not $MachineScope -and -not [string]::IsNullOrWhiteSpace($ProfilePath)) {
-        $studentProfile = (Split-Path -Leaf $ProfilePath) -match '^(?i:CC-Student|MISAdmin)(?:\..+)?$'
+        $studentProfile = (Split-Path -Leaf $ProfilePath) -match '^(?i:ExampleStudent|ExampleAdmin)(?:\..+)?$'
         # Resolve the registered SID when possible; profile folders can be renamed.
         foreach ($profile in @(Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\*' -ErrorAction SilentlyContinue)) {
             if ([Environment]::ExpandEnvironmentVariables([string]$profile.ProfileImagePath) -ine $ProfilePath) { continue }
             try {
                 $sid = New-Object Security.Principal.SecurityIdentifier([string]$profile.PSChildName)
                 $account = $sid.Translate([Security.Principal.NTAccount]).Value
-                $studentProfile = (($account -split '\\')[-1] -in @('CC-Student','MISAdmin'))
+                $studentProfile = (($account -split '\\')[-1] -in @('ExampleStudent','ExampleAdmin'))
             } catch { }
             break
         }
@@ -6862,8 +7116,8 @@ function Invoke-StartupAppAllowlistSection {
     try { Install-StudentOneDriveLogonPolicy }
     catch {
         $counters.Failures++
-        $failureMessages.Add("CC-Student OneDrive logon policy: $($_.Exception.Message)") | Out-Null
-        Write-RunnerLog -Message "CC-Student OneDrive logon policy failed: $($_.Exception.Message)" -Level 'ERROR'
+        $failureMessages.Add("ExampleStudent OneDrive logon policy: $($_.Exception.Message)") | Out-Null
+        Write-RunnerLog -Message "ExampleStudent OneDrive logon policy failed: $($_.Exception.Message)" -Level 'ERROR'
     }
 
     # OneDrive startup approval alone does not configure sign-in or create a Run entry.
@@ -6927,14 +7181,14 @@ function Invoke-StartupAppAllowlistSection {
         $sid = [string]$profile.PSChildName
         $profilePath = [Environment]::ExpandEnvironmentVariables([string]$profile.ProfileImagePath)
         # Do not mount or modify the excluded local maintenance account's hive.
-        $skipMaintenanceProfile = (Split-Path -Leaf $profilePath) -match '^(?i:MISAdmin)(?:\..+)?$'
+        $skipMaintenanceProfile = (Split-Path -Leaf $profilePath) -match '^(?i:ExampleAdmin)(?:\..+)?$'
         try {
             $profileSid = New-Object Security.Principal.SecurityIdentifier($sid)
             $profileAccount = $profileSid.Translate([Security.Principal.NTAccount]).Value
-            if (($profileAccount -split '\\')[-1] -ieq 'MISAdmin') { $skipMaintenanceProfile = $true }
+            if (($profileAccount -split '\\')[-1] -ieq 'ExampleAdmin') { $skipMaintenanceProfile = $true }
         } catch { }
         if ($skipMaintenanceProfile) {
-            Write-RunnerLog -Message "Skipping MISAdmin startup profile without mounting or changing its hive: $profilePath."
+            Write-RunnerLog -Message "Skipping ExampleAdmin startup profile without mounting or changing its hive: $profilePath."
             continue
         }
         if ($sid -in $loadedSids) {
@@ -7186,7 +7440,7 @@ function Invoke-RemoteAccessDisableSection {
 
 function Invoke-EventLogCapacitySection {
     # Faronics confirmed that the classic MaxSize registry values drive retained
-    # Event Log volume growth. SSC-108-18 expanded 100 -> 296 MB after a thawed boot.
+    # Event Log volume growth. DEMO-501 expanded 100 -> 296 MB after a thawed boot.
     $started=Get-Date
     $status='Compliant'; $success=$true; $failure=$null
     $changed=$false; $backup=$null; $freeze='Unknown'
@@ -7344,6 +7598,7 @@ function Invoke-AdobeReaderPolicySection {
         [pscustomobject]@{ SubKey = '';          Name = 'bAcroSuppressUpsell';          Value = 1 },
         [pscustomobject]@{ SubKey = '';          Name = 'bSuppressSignOut';             Value = 1 },
         [pscustomobject]@{ SubKey = '';          Name = 'bToggleFTE';                   Value = 1 },
+        [pscustomobject]@{ SubKey = 'cServices'; Name = 'bToggleNotificationToasts';     Value = 1 },
         [pscustomobject]@{ SubKey = 'cServices'; Name = 'bUpdater';                     Value = 0 },
         [pscustomobject]@{ SubKey = 'cServices'; Name = 'bToggleAdobeDocumentServices'; Value = 1 },
         [pscustomobject]@{ SubKey = 'cServices'; Name = 'bToggleDocumentCloud';          Value = 1 },
@@ -7604,6 +7859,149 @@ function Invoke-PostMaintenanceCopilotCleanupSection {
     }
 }
 
+function Get-ComptonHeartbeatTime {
+    $log = 'C:\Logs\Maintenance-Telemetry.ndjson'
+    $now = [datetime]::UtcNow
+    $latest = $now.AddMinutes(-10)
+    foreach ($line in (Get-Content -LiteralPath $log -Tail 2000 -ErrorAction Stop | Where-Object { $_ -like '*endpoint.heartbeat*' })) {
+        try {
+            $record = ConvertFrom-Json -InputObject $line -ErrorAction Stop
+            if ($record.EventType -ne 'endpoint.heartbeat' -or $record.ComputerName -ne $env:COMPUTERNAME -or $record.Status -ne 'Success') { continue }
+            $stamp = ([datetimeoffset]$record.EndTime).UtcDateTime
+            if ($stamp -le $now -and $stamp -gt $latest) { $latest = $stamp }
+        } catch { continue }
+    }
+    if ($latest -gt $now.AddMinutes(-10)) { return $latest }
+}
+
+function Get-ComptonHeartbeatBlock {
+    param([datetime]$Since, [string]$Executable)
+    $filter = @{LogName='Microsoft-Windows-Windows Defender/Operational'; Id=1121; StartTime=$Since}
+    Get-WinEvent -FilterHashtable $filter -ErrorAction SilentlyContinue |
+        Where-Object { $_.Message -like "*$Executable*" -and $_.Message -match '01443614-CD74-433A-B99E-2ECDC07BFC25' } |
+        Select-Object -First 1
+}
+
+function Install-ComptonHeartbeatService {
+    $name = 'ComptonEndpointHeartbeat'
+    $root = Join-Path $env:ProgramFiles 'Compton Endpoint Heartbeat'
+    $exe = Join-Path $root 'Heartbeat.exe'
+    $writer = Join-Path $root 'Send-EndpointHeartbeat.ps1'
+    $marker = Join-Path $root 'Deployment-1.0.0.sha256'
+    $service = Get-CimInstance Win32_Service -Filter "Name='$name'" -ErrorAction Stop
+    if ($service -and $service.PathName.Trim('"') -ine $exe) {
+        throw "Unexpected service binary path: $($service.PathName)"
+    }
+    $since = Get-Date
+    $unmarked = $false
+    $install = -not $service
+    $expectedWriter = '5342e31e1997daab1f7c388ef3c932d139dbcb0c64da599b478a868def4ea7c5'
+    if ($service) {
+        if ($service.StartName -ne 'LocalSystem') { throw 'Unexpected heartbeat service account. Review installation.' }
+        if ((Get-FileHash -LiteralPath $writer -ErrorAction Stop).Hash -ne $expectedWriter) { throw 'Heartbeat writer hash mismatch. Review installation.' }
+        if (-not (Test-Path -LiteralPath $marker -ErrorAction Stop)) {
+            if ($service.State -ne 'Running') { throw 'Unverified heartbeat installation is stopped. Review Defender event 1121 and binary provenance before redeployment.' }
+            $unmarked = $true
+            Write-RunnerLog -Level WARNING -Message 'HEARTBEAT_UNVERIFIED: Missing deployment marker. Preserving running service without trusting the binary or changing configuration.'
+            $block = Get-ComptonHeartbeatBlock -Since $since.AddHours(-24) -Executable $exe
+            if ($block) { Write-RunnerLog -Level WARNING -Message "Heartbeat Defender ASR 1121 prevalence rule blocked launch at $($block.TimeCreated)." }
+        } elseif ((Get-Content -LiteralPath $marker -Raw -ErrorAction Stop).Trim() -ne (Get-FileHash -LiteralPath $exe -ErrorAction Stop).Hash) {
+            throw 'Heartbeat executable hash mismatch. Review installation before restarting.'
+        }
+    }
+    try {
+    if ($install) {
+        $stage = Join-Path $env:ProgramFiles ('ComptonHeartbeatStage-' + [guid]::NewGuid())
+        New-Item $stage -ItemType Directory -ErrorAction Stop | Out-Null
+        try {
+            $archive = Join-Path $stage 'heartbeat.zip'
+            [IO.File]::WriteAllBytes($archive,[Convert]::FromBase64String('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'))
+            $files = Join-Path $stage 'files'
+            Expand-Archive -LiteralPath $archive -DestinationPath $files -ErrorAction Stop
+            & (Join-Path $files 'Install-Heartbeat.ps1') | Out-Null
+        } finally { Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue }
+    } elseif (-not $unmarked) {
+        if ($service.StartMode -ne 'Auto') { Set-Service $name -StartupType Automatic -ErrorAction Stop }
+        if ($service.State -ne 'Running') { Start-Service $name -ErrorAction Stop }
+    }
+    } catch {
+        $failure = $_
+        $block = Get-ComptonHeartbeatBlock -Since $since -Executable $exe
+        if ($block) { throw "HEARTBEAT_ASR_BLOCK: Defender 1121 rule 01443614-CD74-433A-B99E-2ECDC07BFC25 at $($block.TimeCreated) blocked $exe. $($failure.Exception.Message)" }
+        throw $failure
+    }
+    $timer = [Diagnostics.Stopwatch]::StartNew()
+    do {
+        $verified = Get-CimInstance Win32_Service -Filter "Name='$name'" -ErrorAction Stop
+        if ($verified.State -eq 'Running') { break }
+        Start-Sleep -Seconds 2
+    } while ($timer.Elapsed.TotalSeconds -lt 30)
+    if ($verified.State -ne 'Running' -or $verified.StartMode -ne 'Auto') { throw 'Heartbeat service verification failed.' }
+    if ($install) {
+        if ((Get-FileHash -LiteralPath $writer -ErrorAction Stop).Hash -ne $expectedWriter) { throw 'Installed writer failed verification.' }
+        Set-Content -LiteralPath $marker -Value (Get-FileHash -LiteralPath $exe -ErrorAction Stop).Hash -ErrorAction Stop
+    }
+    $timer.Restart()
+    $detail = 'No successful local heartbeat in the last 10 minutes among the last 2000 lines.'
+    do {
+        try { $stamp = Get-ComptonHeartbeatTime } catch { $stamp = $null; $detail = $_.Exception.Message }
+        if ($stamp -and (($service -and $service.State -eq 'Running') -or $stamp -ge $since.ToUniversalTime())) { break }
+        $stamp = $null
+        Start-Sleep -Seconds 5
+    } while ($timer.Elapsed.TotalSeconds -lt 60)
+    if ((Get-Service -Name $name -ErrorAction Stop).Status -ne 'Running') { throw 'Heartbeat stopped during verification.' }
+    if (-not $stamp) {
+        Write-RunnerLog -Level WARNING -Message "HEARTBEAT_TELEMETRY_UNCONFIRMED: $detail"
+        return 'Warning'
+    }
+    Write-RunnerLog -Level INFO -Message "Local heartbeat observed at $($stamp.ToString('o')). Elastic delivery unverified."
+    if ($unmarked) { return 'Warning' }
+    $legacy = Get-ScheduledTask -TaskPath '\' -TaskName 'Compton. Endpoint Heartbeat' -ErrorAction SilentlyContinue
+    if ($legacy -and $legacy.State -ne 'Disabled' -and $legacy.Actions.Count -eq 1 -and
+        $legacy.Actions[0].Arguments -like '*C:\Scripts\Send-EndpointHeartbeat.ps1*') {
+        $legacy | Disable-ScheduledTask -ErrorAction Stop | Out-Null
+    }
+    return 'Success'
+}
+
+function Install-ComptonSmartTools {
+    $paths = @(
+        (Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'smartmontools\bin\smartctl.exe')
+        (Join-Path ([Environment]::GetFolderPath('ProgramFilesX86')) 'smartmontools\bin\smartctl.exe')
+    )
+    $existing = $paths | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
+    if ($existing) {
+        Write-RunnerLog -Level INFO -Message "SMARTTOOLS_PRESENT: $existing"
+        return
+    }
+    $name = 'smartmontools-7.5.win32-setup.exe'
+    $expected = '896337FCC253220614CF8CDBD5CF2321C5AA326A37A04160A672A281E6104C70'
+    $source = "\\SERVER\DeploymentShare\Installers\smartmontools\$name"
+    $folder = Join-Path ([Environment]::GetFolderPath('ProgramFiles')) ('ComptonSmartSetup-' + [guid]::NewGuid().ToString('N'))
+    $file = Join-Path $folder $name
+    $null = New-Item -Path $folder -ItemType Directory -ErrorAction Stop
+    try {
+        if (Test-Path -LiteralPath $source -PathType Leaf -ErrorAction SilentlyContinue) {
+            Copy-Item -LiteralPath $source -Destination $file -ErrorAction Stop
+        } else {
+            $url = "https://github.com/smartmontools/smartmontools/releases/download/RELEASE_7_5/$name"
+            Invoke-WebRequest -UseBasicParsing -Uri $url -OutFile $file -TimeoutSec 90 -ErrorAction Stop
+        }
+        if ((Get-FileHash -LiteralPath $file -Algorithm SHA256 -ErrorAction Stop).Hash -ne $expected) {
+            throw 'smartmontools installer SHA256 mismatch. Installation refused.'
+        }
+        $proc = Start-Process -FilePath $file -ArgumentList '/S' -WorkingDirectory $folder -PassThru -ErrorAction Stop
+        if (-not $proc.WaitForExit(180000)) { throw 'Installer still running after 180 seconds. Check endpoint.' }
+        if ($proc.ExitCode -ne 0) { throw "Installer exit code $($proc.ExitCode)" }
+        $installed = $paths | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
+        if (-not $installed) { throw 'smartctl.exe missing after setup' }
+        Write-RunnerLog -Level INFO -Message "SMARTTOOLS_INSTALLED: $installed"
+    } finally {
+        Remove-Item -LiteralPath $file -Force -ErrorAction SilentlyContinue
+        Remove-Item -LiteralPath $folder -Force -ErrorAction SilentlyContinue
+    }
+}
+
 function Add-SkippedSectionResult {
     [CmdletBinding()]
     param(
@@ -7646,6 +8044,7 @@ try {
     }
 
     $sectionPlan = @(
+        [pscustomobject]@{ Id='ElasticWinRMFirewall'; Name='Elastic VM WinRM firewall rule'; Enabled=$true; Settings=[ordered]@{} }
         [pscustomobject]@{ Id='TechConsoleWinRM'; Name='Tech Console WinRM'; Enabled=$true; Settings=[ordered]@{} }
         [pscustomobject]@{ Id='ForceAutoLogonRemoval'; Name='Remove forced automatic logon'; Enabled=$true; Settings=[ordered]@{} }
         [pscustomobject]@{ Id='EventLogCapacity'; Name='Deep Freeze retained Event Log capacity configuration'; Enabled=$true; Settings=[ordered]@{} }
@@ -7653,13 +8052,15 @@ try {
         [pscustomobject]@{ Id='SystemRestore'; Name='System Restore and verified restore point'; Enabled=$RunSystemRestore; Settings=[ordered]@{} }
         [pscustomobject]@{ Id='PrinterAndPaperCut'; Name='SHARP driver, PaperCut, and printer'; Enabled=$RunPrinterAndPaperCut; Settings=[ordered]@{} }
         [pscustomobject]@{ Id='Office2024Maintenance'; Name='Office LTSC detection, Office 2024 migration, and activation'; Enabled=$RunOffice2024Maintenance; Settings=[ordered]@{} }
-        [pscustomobject]@{ Id='ChromeIncognito'; Name='CC-Student Chrome Incognito startup'; Enabled=$RunChromeIncognito; Settings=[ordered]@{ Patterns=@($ChromeIncognitoComputerPatterns) } }
+        [pscustomobject]@{ Id='ChromeIncognito'; Name='ExampleStudent Chrome Incognito startup'; Enabled=$RunChromeIncognito; Settings=[ordered]@{ Patterns=@($ChromeIncognitoComputerPatterns) } }
         [pscustomobject]@{ Id='ElasticAgent'; Name='Elastic Agent installation'; Enabled=$RunElasticAgent; Settings=[ordered]@{ RequiredDomain=$ElasticAgentRequiredDomain; ForceReinstall=[bool]$ForceElasticAgentReinstall } }
+        [pscustomobject]@{ Id='Smartmontools'; Name='Install smartmontools for SSD inventory'; Enabled=$true; Settings=[ordered]@{} }
+        [pscustomobject]@{ Id='EndpointHeartbeat'; Name='Endpoint heartbeat service'; Enabled=$true; Settings=[ordered]@{} }
         [pscustomobject]@{ Id='BrowserHomepage'; Name='Browser homepage policies'; Enabled=$RunBrowserHomepage; Settings=[ordered]@{ HomepageUrl=$HomepageUrl } }
         [pscustomobject]@{ Id='AdobeReaderPolicy'; Name='Adobe Reader local-only lab policy'; Enabled=$RunAdobeReaderPolicy; Settings=[ordered]@{} }
         [pscustomobject]@{ Id='Honorlock'; Name='Honorlock Chrome extension'; Enabled=$RunHonorlock; Settings=[ordered]@{ Patterns=@($HonorlockComputerPatterns) } }
         [pscustomobject]@{ Id='StellariumLocation'; Name='Stellarium Location Services'; Enabled=$RunStellariumLocation; Settings=[ordered]@{ Patterns=@($StellariumComputerPatterns) } }
-        [pscustomobject]@{ Id='LibraryKioskStartup'; Name='CC-Student library Edge kiosk startup'; Enabled=$RunLibraryKioskStartup; Settings=[ordered]@{} }
+        [pscustomobject]@{ Id='LibraryKioskStartup'; Name='ExampleStudent library Edge kiosk startup'; Enabled=$RunLibraryKioskStartup; Settings=[ordered]@{} }
         [pscustomobject]@{ Id='StartupAppAllowlist'; Name='Windows startup-app allowlist and HP notification suppression'; Enabled=$RunStartupAppAllowlist; Settings=[ordered]@{ AllowedItems=@($AllowedStartupApplications) } }
         [pscustomobject]@{ Id='PostMaintenanceCopilotCleanup'; Name='Post-maintenance Microsoft Copilot cleanup'; Enabled=$RunPostMaintenanceCopilotCleanup; Settings=[ordered]@{} }
     )
@@ -7680,6 +8081,51 @@ try {
         }
 
         try {
+        if ($section.Id -eq 'ElasticWinRMFirewall') {
+            if ((Get-CimInstance Win32_OperatingSystem -ErrorAction Stop).ProductType -ne 1) {
+                Add-SkippedSectionResult -Results $results -SectionId $section.Id -DisplayName $section.Name
+            } else {
+                Set-ElasticWinRMRule
+                [void]$results.Add([pscustomobject]@{
+                    SectionId=$section.Id; DisplayName=$section.Name; ExitCode=0
+                    Success=$true; Status='Success'; RebootRequired=$false
+                })
+            }
+            continue
+        }
+        if ($section.Id -eq 'Smartmontools') {
+            try {
+                if ((Get-CimInstance Win32_OperatingSystem -ErrorAction Stop).ProductType -ne 1) {
+                    Add-SkippedSectionResult -Results $results -SectionId $section.Id -DisplayName $section.Name
+                    continue
+                }
+                Install-ComptonSmartTools
+                [void]$results.Add([pscustomobject]@{
+                    SectionId=$section.Id; DisplayName=$section.Name; ExitCode=0
+                    Success=$true; Status='Success'; RebootRequired=$false
+                })
+            } catch {
+                Write-RunnerLog -Level WARNING -Message "SMARTTOOLS_WARNING: $($_.Exception.Message)"
+                [void]$results.Add([pscustomobject]@{
+                    SectionId=$section.Id; DisplayName=$section.Name; ExitCode=0
+                    Success=$false; NonFatal=$true; Status='Warning'; RebootRequired=$false
+                })
+            }
+            continue
+        }
+        if ($section.Id -eq 'EndpointHeartbeat') {
+            if ((Get-CimInstance Win32_OperatingSystem -ErrorAction Stop).ProductType -ne 1) {
+                Add-SkippedSectionResult -Results $results -SectionId $section.Id -DisplayName $section.Name
+            } else {
+                $heartbeatStatus = Install-ComptonHeartbeatService
+                $heartbeatOK = $heartbeatStatus -eq 'Success'
+                [void]$results.Add([pscustomobject]@{
+                    SectionId=$section.Id; DisplayName=$section.Name; ExitCode=0
+                    Success=$heartbeatOK; NonFatal=(-not $heartbeatOK); Status=$heartbeatStatus; RebootRequired=$false
+                })
+            }
+            continue
+        }
         if ($section.Id -eq 'TechConsoleWinRM') {
             [void]$results.Add((Invoke-TechConsoleWinRMSection))
             continue
@@ -7762,12 +8208,12 @@ try {
     }
 
     [object[]]$resultArray = $results.ToArray()
-    [object[]]$copilotWarnings = @($resultArray | Where-Object {
-        $_.SectionId -eq 'PostMaintenanceCopilotCleanup' -and -not $_.Success -and
+    [object[]]$sectionWarnings = @($resultArray | Where-Object {
+        $_.SectionId -in @('PostMaintenanceCopilotCleanup','EndpointHeartbeat','Smartmontools') -and -not $_.Success -and
         [bool](Get-RunnerPropertyValueSafe -InputObject $_ -Name 'NonFatal')
     })
     [object[]]$failedSections = @($resultArray | Where-Object {
-        -not $_.Success -and -not ($_.SectionId -eq 'PostMaintenanceCopilotCleanup' -and
+        -not $_.Success -and -not ($_.SectionId -in @('PostMaintenanceCopilotCleanup','EndpointHeartbeat','Smartmontools') -and
             [bool](Get-RunnerPropertyValueSafe -InputObject $_ -Name 'NonFatal'))
     })
     $rebootRequired = @($resultArray | Where-Object { $_.RebootRequired }).Count -gt 0
@@ -7780,7 +8226,7 @@ try {
         $finalExitCode = 3010
         $finalStatus = 'SuccessRebootRequired'
     }
-    elseif ($copilotWarnings.Count -gt 0) {
+    elseif ($sectionWarnings.Count -gt 0) {
         $finalExitCode = 0
         $finalStatus = 'SuccessWithWarnings'
     }

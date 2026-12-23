@@ -3,8 +3,11 @@
 .SYNOPSIS
     Detects repeated Script 07 maintenance reboots; optionally performs bounded recovery.
 .NOTES
-    ScriptVersion: 1.5.4
-    LastUpdated: 2026-10-29
+    ScriptVersion: 1.5.10
+    LastUpdated: 2026-12-21
+    Changes: Match current and older Script 07 requests, validate new-boot evidence,
+             and read back all Script 09 services before reporting recovery.
+    Changes: Reduce idle SMB checks and back off after idle failures; preserve startup and active recovery.
     Default invocation is diagnostic-only. Install while THAWED.
     Do not share this file after entering your password.
 #>
@@ -27,12 +30,12 @@ param(
 $DeepFreezeCommandLinePassword = ''
 
 # REQUIRED for automatic recovery: a real, persistent UNC folder.
-# Example ONLY: '\\filesvr\MaintenanceRecovery$'
+# Example ONLY: '\\SERVER\MaintenanceRecovery$'
 # SYSTEM creates its private per-computer folder using the computer account.
 # Configure the Samba self-provisioning ACLs before fleet deployment.
 # Folder ownership must match this computer account before state is trusted.
 $PersistentStateRoot = '\\SERVER\ComptonRebootRecovery$'
-$PersistentStateAccountDomain = 'COMPTON'
+$PersistentStateAccountDomain = 'EXAMPLE'
 
 $MinimumCompletedRestarts = 3
 $LookbackMinutes = 30
@@ -48,18 +51,24 @@ $EvidenceCollectionTimeoutSeconds = 120
 # Temporary repair display; no license/Shared PC mode changes are made.
 $EnableRepairScreen = $true
 $RepairScreenTitle = 'IT REPAIR IN PROGRESS'
-$RepairScreenMessage = 'Please wait while IT repairs this computer. Do not turn it off. For help, call ext. 2181.'
+$RepairScreenMessage = 'Please wait while IT repairs this computer. Do not turn it off. Contact your IT help desk for assistance.'
 
-# Approved hashes from the actual scripts reviewed in this conversation.
-# Add a new hash only after reviewing a replacement script's behavior.
-$ApprovedUpdaterHashes = @('99888F0BB500925EDCDC2D6A1F08C1E0F923D791BE7CD2CFEE6FDB9276D076A8','A0848FD185FB81C33ED358FC59D18532B3B072652349D5E1F0504B3080A7AF04')
-$ApprovedScript07Hashes = @('48A1CE608236264D02F5812550CE13D40C847615D108D147C335D0A3DAFA5B3F')
-$ApprovedScript09Hashes = @('EF87737B620259BBCBD3A73526A567027BC00223C6EA6F133808B5C6A1AC42DA')
+# Both paths name the same administrator-maintained deployment share.
+$DeploymentManifestPaths = @(
+    '\\SERVER\DeploymentShare\DeploymentManifest.json'
+    '\\FALLBACK-SERVER\DeploymentShare\DeploymentManifest.json'
+)
 # ==========================================================================
+
+# Local reboot detection and the task schedule remain every minute.
+# Only confirmed-idle SMB access is throttled. Startup and active recovery bypass this interval.
+$IdleShareCheckMinutes = 15
+$ShareCheckJitterSeconds = 120
+$ShareFailureBackoffMinutes = @(5,10,20,30)
 
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version 2.0
-$script:Version = '1.5.4'
+$script:Version = '1.5.10'
 $script:Name = 'Watch-RebootRecovery.ps1'
 $script:RunId = [guid]::NewGuid().ToString()
 $script:Incident = $null
@@ -76,6 +85,8 @@ $script:Boot = $null
 $script:PublishedStatus = $null
 $script:Mutex = $null
 $script:MutexHeld = $false
+$script:SharePoll = $null
+$script:MayLatchIncident=$false
 $LocalRoot = Join-Path $env:ProgramData 'Compton\RebootRecovery'
 $InstalledScript = Join-Path $LocalRoot $script:Name
 $LogRoot = 'C:\Logs'
@@ -96,6 +107,21 @@ function Test-NormalMaintenance {
     return ($Now.DayOfWeek -eq [DayOfWeek]::Sunday -and $Now.TimeOfDay -ge $Start -and $Now.TimeOfDay -lt $End)
 }
 
+function Test-MaintenanceRestart {
+    param([string]$Process,[string]$Comment)
+    if ($Process -notmatch '(?i)(^|\\)shutdown\.exe(?:\s|\(|$)') {return $false}
+    # Only the scheduled Script 07 messages. Exclude manual repair and watchdog restarts.
+    return ($Comment -in @(
+        'Pending reboot flags detected during maintenance closeout.',
+        'Reboot flags remain after initial reboot. Issuing second reboot.',
+        'Reboot flags remain after two reboots. Issuing third and final automatic reboot.',
+        'State reset occurred. Performing initial forced reboot for update cycle.',
+        'Pending maintenance restart indicators. Stage 1 of 3.',
+        'Pending maintenance restart indicators. Stage 2 of 3.',
+        'Pending maintenance restart indicators. Stage 3 of 3.'
+    ))
+}
+
 function Get-LoopDecision {
     param([object[]]$Requests, [datetime[]]$Boots, [datetime]$Now, [int]$Minutes = 30, [int]$Threshold = 3)
     $start = $Now.AddMinutes(-$Minutes)
@@ -114,13 +140,7 @@ function Get-LoopDecision {
         } | Sort-Object TimeCreated -Descending | Select-Object -First 1)
         if ($last.Count -eq 0) {continue}
         $request=$last[0]
-        if ($request.Process -notmatch '(?i)(^|\\)shutdown\.exe(?:\s|\(|$)') {continue}
-        if ($request.Comment -notin @(
-            'Pending reboot flags detected during maintenance closeout.',
-            'Reboot flags remain after initial reboot. Issuing second reboot.',
-            'Reboot flags remain after two reboots. Issuing third and final automatic reboot.',
-            'State reset occurred. Performing initial forced reboot for update cycle.'
-        )) {continue}
+        if (!(Test-MaintenanceRestart -Process $request.Process -Comment $request.Comment)) {continue}
         $requestKey=$request.TimeCreated.ToUniversalTime().ToString('o')+'|'+$request.Process+'|'+$request.Comment
         if ($usedRequests.ContainsKey($requestKey)) {continue}
         $usedRequests[$requestKey]=$true
@@ -150,7 +170,7 @@ function Protect-Text {
 
 function Get-RebootEvidence {
     $since = (Get-Date).AddMinutes(-$LookbackMinutes - 10)
-    $requests = @(Read-Events -Filter @{LogName='System'; Id=1074; StartTime=$since} | ForEach-Object {
+    $requests = @(Read-Events -Filter @{LogName='System'; ProviderName='User32'; Id=1074; StartTime=$since} | ForEach-Object {
         $xml = [xml]$_.ToXml()
         $fields = @{}
         foreach ($entry in @($xml.Event.EventData.Data)) { $fields[[string]$entry.Name] = [string]$entry.InnerText }
@@ -295,11 +315,43 @@ function Get-FreezeState {
     throw "Deep Freeze state is unknown (DFC exit $code). Recovery refused."
 }
 
-function Assert-PinnedScript {
-    param([string]$Path, [string[]]$AllowedHashes)
+function Get-RecoveryDeploymentManifest {
+    foreach ($manifestPath in $DeploymentManifestPaths) {
+        try {
+            $json = [IO.File]::ReadAllText($manifestPath)
+        }
+        catch [System.IO.IOException] {
+            continue
+        }
+        try {
+            $manifest = ConvertFrom-Json -InputObject $json -ErrorAction Stop
+            if ($manifest.SchemaVersion -ne 1 -or $manifest.Files -isnot [array] -or $manifest.Files.Count -eq 0) {
+                throw 'Unexpected manifest structure.'
+            }
+        }
+        catch {
+            throw "Invalid deployment manifest at $manifestPath. Expected schema version 1 and a nonempty Files array."
+        }
+        return $manifest
+    }
+    throw ('Cannot read the deployment manifest from ' + ($DeploymentManifestPaths -join ' or ') + '.')
+}
+
+function Assert-ManifestScript {
+    param([Parameter(Mandatory)][string]$Path)
     if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { throw ('Required script is missing: ' + $Path) }
-    $hash = (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash
-    if ($hash -notin $AllowedHashes) { throw ('Script hash is not approved: ' + (Split-Path -Leaf $Path) + '. Review its new version before adding its hash to this watchdog.') }
+    $name = [IO.Path]::GetFileName($Path)
+    $manifest = Get-RecoveryDeploymentManifest
+    $entries = @($manifest.Files | Where-Object { $_.Name -ieq $name })
+    if ($entries.Count -ne 1) { throw "DeploymentManifest.json must have exactly one entry for $name. Found $($entries.Count)." }
+    $hashProperty = $entries[0].PSObject.Properties['SHA256']
+    if ($null -eq $hashProperty -or $hashProperty.Value -isnot [string] -or $hashProperty.Value -notmatch '\A[0-9A-Fa-f]{64}\z') {
+        throw "DeploymentManifest.json has no valid SHA-256 for $name."
+    }
+    $actual = (Get-FileHash -LiteralPath $Path -Algorithm SHA256 -ErrorAction Stop).Hash
+    if ($actual -ine $hashProperty.Value) {
+        throw "Script hash mismatch for $name. DeploymentManifest.json expects $($hashProperty.Value). Local SHA-256 is $actual."
+    }
     $tokens = $null; $errors = $null
     [void][Management.Automation.Language.Parser]::ParseFile($Path, [ref]$tokens, [ref]$errors)
     if ($errors.Count -gt 0) { throw ('PowerShell parser errors in ' + (Split-Path -Leaf $Path)) }
@@ -312,15 +364,22 @@ function Save-Json {
     try {
         $bytes = (New-Object Text.UTF8Encoding($false)).GetBytes($text)
         $stream = New-Object IO.FileStream($temp, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
-        try { $stream.Write($bytes,0,$bytes.Length); $stream.Flush($true) } finally { $stream.Dispose() }
-        if (Test-Path -LiteralPath $Path) { [IO.File]::Replace($temp,$Path,[System.Management.Automation.Language.NullString]::Value) }
-        if (-not (Test-Path -LiteralPath $Path)) { [IO.File]::Move($temp,$Path) }
+        try {
+            $stream.Write($bytes,0,$bytes.Length)
+            # Only the latest local status is disposable. Keep durable writes on all recovery receipts.
+            if ($Path -eq $LatestPath) { $stream.Flush() } else { $stream.Flush($true) }
+        } finally { $stream.Dispose() }
+        if ([IO.File]::Exists($Path)) { [IO.File]::Replace($temp,$Path,[System.Management.Automation.Language.NullString]::Value) }
+        else { [IO.File]::Move($temp,$Path) }
         if ([IO.File]::ReadAllText($Path) -cne $text) { throw 'Persistent write readback did not match.' }
     }
     finally { Remove-Item -LiteralPath $temp -Force -ErrorAction SilentlyContinue }
 }
 
 function Open-PersistentState {
+    # A second read must not inherit the first transaction if its receipt is gone or invalid.
+    $script:State=$null
+    $script:StatePath=$null
     if ($PersistentStateRoot -notmatch '^\\\\[^\\]+\\[^\\]+(?:\\.*)?$' -or $PersistentStateRoot -match '(?i)EXAMPLE|YOURSERVER|CHANGEME') {
         throw 'Configure PersistentStateRoot with a real, durable UNC folder before enabling recovery.'
     }
@@ -354,7 +413,7 @@ function Open-PersistentState {
             $candidate.ThawAttempts -notin @(0,1) -or $candidate.ForceAttempts -notin @(0,1)) {
             throw 'Persistent recovery state is invalid. Automatic reset is refused.'
         }
-        $started=[datetime]::Parse($candidate.StartedUtc)
+        $started=ConvertTo-ShareCheckUtc $candidate.StartedUtc
         if ($started.ToUniversalTime() -gt (Get-Date).ToUniversalTime().AddMinutes(5)) {throw 'Persistent recovery state has a future timestamp.'}
         $incidentGuid=[guid]::Parse($candidate.IncidentId)
         $expectedFolder=Join-Path $machineFolder $incidentGuid.ToString()
@@ -370,22 +429,186 @@ function Open-PersistentState {
         }
         if ($candidate.FinalFreezeAttempts -notin @(0,1)) {throw 'Invalid final-freeze attempt count.'}
         # Assign only AFTER validation; malformed receipts must never be overwritten.
+        if ($candidate.SuspendedTasks -isnot [array]) {throw 'Invalid suspended-task list.'}
+        foreach ($saved in $candidate.SuspendedTasks) {
+            if ($saved.WasEnabled -isnot [bool] -or [string]::IsNullOrWhiteSpace($saved.Name) -or
+                $saved.Path -notmatch '^\\(?:[^\\]+\\)*$' -or ($saved.Name+$saved.Path) -match '[*?\[\]]') {
+                throw 'Invalid saved task identity. No tasks will be restored.'
+            }
+        }
+        if ($candidate.Phase -eq 'ForceRequested' -and ($candidate.ForceAttempts -ne 1 -or !$candidate.ForceBootUtc -or !$candidate.ForceStartedUtc)) {
+            throw 'Incomplete force-repair receipt.'
+        }
         $script:State=$candidate
     }
     return $machineFolder
 }
 
-function Open-StateWithRetry {
-    for ($attempt=1;$attempt -le 3;$attempt++) {
-        try {return Open-PersistentState}
-        catch {
-            if ($attempt -ge 3) {throw}
-            Start-Sleep -Seconds 10
+function ConvertTo-ShareCheckUtc {
+    param($Value)
+    # ConvertFrom-Json can materialize ISO dates as DateTime objects. Avoid
+    # culture-dependent string coercion, which can discard fractional seconds.
+    if ($Value -is [datetime]) {return $Value.ToUniversalTime()}
+    if ($Value -is [datetimeoffset]) {return $Value.UtcDateTime}
+    return ([datetimeoffset]::Parse([string]$Value,[Globalization.CultureInfo]::InvariantCulture)).UtcDateTime
+}
+
+function Initialize-ShareCheckPolicy {
+    param([string]$IdentitySid)
+    if ([string]::IsNullOrEmpty($IdentitySid)) {$IdentitySid=[Security.Principal.WindowsIdentity]::GetCurrent().User.Value}
+    # Local hints control polling only. Remote, owner-validated receipts remain
+    # authoritative for every recovery action and consumed reboot attempt.
+    $sha=[Security.Cryptography.SHA256]::Create()
+    try {
+        $rootText=$PersistentStateRoot.TrimEnd('\').ToUpperInvariant()+'|'+$PersistentStateAccountDomain.ToUpperInvariant()
+        $rootKey=([BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($rootText)))).Replace('-','')
+        $spread=$sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($env:COMPUTERNAME.ToUpperInvariant()))
+    }
+    finally {$sha.Dispose()}
+    $script:SharePoll=[pscustomobject]@{
+        Path=(Join-Path $LocalRoot 'SharePolling.local.json')
+        BootUtc=$script:Boot.ToUniversalTime().ToString('o')
+        IdentitySid=$IdentitySid
+        RootKey=$rootKey
+        JitterSeconds=([BitConverter]::ToUInt32($spread,0) % ($ShareCheckJitterSeconds+1))
+        Hint=$null
+    }
+    try {
+        Assert-NoReparsePath -Path $script:SharePoll.Path
+        if (-not (Test-Path -LiteralPath $script:SharePoll.Path -PathType Leaf)) {return}
+        if ((Get-Item -LiteralPath $script:SharePoll.Path -Force).Length -gt 16384) {throw 'Local polling hint is oversized.'}
+        $hint=Get-Content -LiteralPath $script:SharePoll.Path -Raw -Encoding UTF8 | ConvertFrom-Json
+        foreach ($field in @('SchemaVersion','ComputerName','BootUtc','IdentitySid','RootKey','KnownPhase','FailureCount','LastAttemptUtc','LastSuccessUtc','NextAttemptUtc')) {
+            if ($null -eq $hint.PSObject.Properties[$field]) {throw 'Incomplete local polling hint.'}
         }
+        $hint.BootUtc=(ConvertTo-ShareCheckUtc $hint.BootUtc).ToString('o')
+        if ($hint.SchemaVersion -ne 1 -or $hint.ComputerName -ne $env:COMPUTERNAME -or
+            $hint.BootUtc -cne $script:SharePoll.BootUtc -or $hint.IdentitySid -ne $script:SharePoll.IdentitySid -or
+            $hint.RootKey -cne $script:SharePoll.RootKey) {return}
+        if ($hint.KnownPhase -notin @('Unknown','Idle','Detected','ThawRequested','AfterThaw','UpdatingScripts','AwaitingEvaluation','ClosingServices','ForceRequested','FreezeRequested','Completed','NeedsAttention')) {throw 'Invalid local polling phase.'}
+        if ($hint.FailureCount -isnot [int] -and $hint.FailureCount -isnot [long]) {throw 'Invalid local polling failure count.'}
+        if ($hint.FailureCount -lt 0 -or $hint.FailureCount -gt 30) {throw 'Invalid local polling failure count.'}
+        $now=[datetime]::UtcNow
+        $attempt=ConvertTo-ShareCheckUtc $hint.LastAttemptUtc
+        $next=ConvertTo-ShareCheckUtc $hint.NextAttemptUtc
+        $maxMinutes=[Math]::Max($IdleShareCheckMinutes,($ShareFailureBackoffMinutes | Measure-Object -Maximum).Maximum)
+        if ($attempt -gt $now.AddSeconds(60) -or $next -lt $attempt -or
+            $next -gt $attempt.AddMinutes($maxMinutes).AddSeconds($ShareCheckJitterSeconds+60)) {throw 'Invalid local polling times.'}
+        if ($hint.LastSuccessUtc) {
+            if ((ConvertTo-ShareCheckUtc $hint.LastSuccessUtc) -gt $attempt.AddSeconds(60)) {throw 'Invalid local polling success time.'}
+        }
+        $hint.LastAttemptUtc=$attempt.ToString('o')
+        $hint.NextAttemptUtc=$next.ToString('o')
+        if ($hint.LastSuccessUtc) {$hint.LastSuccessUtc=(ConvertTo-ShareCheckUtc $hint.LastSuccessUtc).ToString('o')}
+        $script:SharePoll.Hint=$hint
+    }
+    catch {
+        $script:SharePoll.Hint=$null
+        Write-Warning 'Local share polling hint could not be trusted. A fresh remote state check is required.' -WarningAction Continue
     }
 }
 
-function Save-State { Save-Json -Path $script:StatePath -Value $script:State }
+function Get-ShareCheckDecision {
+    param($Hint,[datetime]$NowUtc=([datetime]::UtcNow),[bool]$LoopDetected=$false,[switch]$ForceCheck)
+    # A new boot (or missing/invalid hint) always reads the durable receipt.
+    # Active/unknown recovery and newly detected loops never wait for an idle
+    # timer. A cached receipt is never used to authorize a repair or reboot.
+    if ($ForceCheck) {return [pscustomobject]@{CheckNow=$true;Reason='Explicit check'}}
+    if ($null -eq $Hint) {return [pscustomobject]@{CheckNow=$true;Reason='Startup or unknown state'}}
+    if ($LoopDetected) {return [pscustomobject]@{CheckNow=$true;Reason='New local reboot evidence'}}
+    if ($Hint.KnownPhase -notin @('Idle','Completed','NeedsAttention')) {
+        return [pscustomobject]@{CheckNow=$true;Reason='Active or unknown recovery'}
+    }
+    $due=ConvertTo-ShareCheckUtc $Hint.NextAttemptUtc
+    if ($NowUtc -ge $due) {return [pscustomobject]@{CheckNow=$true;Reason='Scheduled share recheck'}}
+    return [pscustomobject]@{CheckNow=$false;Reason=$(if ($Hint.FailureCount -gt 0) {'Idle failure backoff'} else {'Idle interval'})}
+}
+
+function Set-ShareCheckResult {
+    param([switch]$Succeeded)
+    if ($null -eq $script:SharePoll) {return}
+    try {
+        $now=[datetime]::UtcNow
+        $prior=$script:SharePoll.Hint
+        $phase='Unknown';$failures=0;$lastSuccess=$null
+        if ($null -ne $prior) {
+            $phase=$prior.KnownPhase
+            $failures=[int]$prior.FailureCount
+            $lastSuccess=$prior.LastSuccessUtc
+        }
+        if ($Succeeded) {
+            $phase='Idle'
+            if ($null -ne $script:State) {$phase=[string]$script:State.Phase}
+            $failures=0;$lastSuccess=$now.ToString('o')
+            if ($phase -in @('Idle','Completed','NeedsAttention')) {
+                $seconds=60*$IdleShareCheckMinutes+$script:SharePoll.JitterSeconds
+            }
+            else {$seconds=60}
+        }
+        else {
+            $failures=[Math]::Min(30,$failures+1)
+            if ($phase -in @('Idle','Completed','NeedsAttention')) {
+                $index=[Math]::Min($failures-1,$ShareFailureBackoffMinutes.Count-1)
+                $seconds=60*$ShareFailureBackoffMinutes[$index]+$script:SharePoll.JitterSeconds
+            }
+            else {
+                # Preserve prompt recovery after a restart or during an active
+                # transaction. These use at most one attempt per scheduled run.
+                $seconds=60
+            }
+        }
+        $hint=[pscustomobject]@{
+            SchemaVersion=1;ComputerName=$env:COMPUTERNAME
+            BootUtc=$script:SharePoll.BootUtc;IdentitySid=$script:SharePoll.IdentitySid;RootKey=$script:SharePoll.RootKey
+            KnownPhase=$phase;FailureCount=$failures;LastAttemptUtc=$now.ToString('o')
+            LastSuccessUtc=$lastSuccess;NextAttemptUtc=$now.AddSeconds($seconds).ToString('o')
+        }
+        Assert-NoReparsePath -Path $script:SharePoll.Path
+        Save-Json -Path $script:SharePoll.Path -Value $hint
+        $script:SharePoll.Hint=$hint
+    }
+    catch {
+        # Local bookkeeping must not turn a valid remote transaction into a
+        # recovery failure. A missing hint simply requires a fresh remote read.
+        $script:SharePoll.Hint=$null
+        Write-Warning 'Could not save the local share polling hint. Remote recovery checks remain enabled.' -WarningAction Continue
+    }
+}
+
+function Open-StateWithRetry {
+    # Retry on the next scheduled invocation, rather than opening the same SMB
+    # share up to three times within twenty seconds on every endpoint.
+    try {
+        $folder=Open-PersistentState
+        Set-ShareCheckResult -Succeeded
+        return $folder
+    }
+    catch {
+        Set-ShareCheckResult
+        throw
+    }
+}
+
+function Save-State {
+    Save-Json -Path $script:StatePath -Value $script:State
+    # Record transitions only after the authoritative remote commit succeeds.
+    Set-ShareCheckResult -Succeeded
+}
+
+function Write-CheckedTelemetryLine {
+    param([Parameter(Mandatory)][string]$Path,[Parameter(Mandatory)][string]$JsonLine)
+    # A void-returning framework is valid. Explicit rejection must stop the associated checkpoint.
+    $responses = @(Write-MaintenanceTelemetryLine -Path $Path -JsonLine $JsonLine -ErrorAction Stop)
+    foreach ($response in $responses) {
+        if ($null -eq $response) { continue }
+        if ($response -is [bool] -and -not $response) { throw 'The maintenance framework rejected the telemetry append.' }
+        if ($response -is [Collections.IDictionary]) {
+            if ($response.Contains('Success') -and $false -eq $response['Success']) { throw 'Telemetry append failed.' }
+        } elseif ($response.PSObject.Properties['Success'] -and $false -eq $response.Success) {
+            throw 'Telemetry append failed.'
+        }
+    }
+}
 
 function Send-Event {
     param([string]$Status, [string]$Message, $Details = $null, [string]$Type = 'endpoint.reboot_recovery')
@@ -394,12 +617,12 @@ function Send-Event {
         '@timestamp'=(Get-Date).ToUniversalTime().ToString('o'); EventType=$Type; SchemaVersion=1
         ComputerName=$env:COMPUTERNAME; Domain=$script:DomainName; ScriptName=$script:Name; ScriptVersion=$script:Version
         RunId=$script:RunId; IncidentId=$script:Incident; Status=$Status
-        Severity=$(if ($Status -match '^(LoopDetected|NeedsAttention|Error|Cooldown-NeedsAttention)$') { 'Critical' } else { 'Info' })
-        Message=$Message; RecoveryEnabled=[bool]($Recover -or $CollectEvidenceOnly -or ($Install -and $EnableRecovery)); DetailsJson=$(if ($null -ne $Details) { ConvertTo-Json -InputObject $Details -Depth 12 -Compress } else { $null })
+        Severity=$(if ($Status -match '^(LoopDetected|NeedsAttention|Error|Cooldown-NeedsAttention)$') { 'Critical' } elseif ($Status -eq 'PersistentStorageBackoff') { 'Warning' } else { 'Info' })
+        Message=$Message; RecoveryEnabled=[bool]($Recover -or $CollectEvidenceOnly -or ($Install -and $EnableRecovery)); DetailsJson=$(if ($null -ne $Details) { Protect-Text (ConvertTo-Json -InputObject $Details -Depth 12 -Compress) } else { $null })
     }
     $append=$true
     $lastSent=$null
-    if ($Status -in @('AuditNoLoop','NoLoopDetected','AuditSundayExcluded','DeferredSundayMaintenance','Cooldown-Completed','Cooldown-NeedsAttention')) {
+    if ($Status -in @('AuditNoLoop','NoLoopDetected','AuditSundayExcluded','DeferredSundayMaintenance','Cooldown-Completed','Cooldown-NeedsAttention','PersistentStorageBackoff')) {
         try {
             if (Test-Path -LiteralPath $LatestPath) {
                 $previous=Get-Content -LiteralPath $LatestPath -Raw -Encoding UTF8 | ConvertFrom-Json
@@ -410,9 +633,16 @@ function Send-Event {
         catch {$append=$true}
     }
     if ($script:TelemetryReady -and $append) {
-        $lastSent=(Get-Date).ToUniversalTime().ToString('o')
-        $event.TelemetryLastSentUtc=$lastSent
-        Write-MaintenanceTelemetryLine -Path $TelemetryPath -JsonLine (ConvertTo-Json -InputObject $event -Depth 5 -Compress)
+        $event.TelemetryLastSentUtc=[datetime]::UtcNow.ToString('o')
+        try {
+            Write-CheckedTelemetryLine -Path $TelemetryPath -JsonLine (ConvertTo-Json -InputObject $event -Depth 5 -Compress)
+            $lastSent=$event.TelemetryLastSentUtc
+        } catch {
+            $event.TelemetryLastSentUtc=$null
+            $event['DeliveryError']='Maintenance telemetry append failed.'
+            Save-Json -Path $LatestPath -Value $event
+            throw 'Maintenance telemetry append failed.'
+        }
     }
     $event.TelemetryLastSentUtc=$lastSent
     Save-Json -Path $LatestPath -Value $event
@@ -443,7 +673,7 @@ function Add-Evidence {
     finally { $sha.Dispose() }
     $json=ConvertTo-Json -InputObject $entry -Depth 4 -Compress
     if ($null -ne $script:EvidenceWriter) { $script:EvidenceWriter.WriteLine($json); $script:EvidenceWriter.Flush() }
-    if ($script:TelemetryReady) { Write-MaintenanceTelemetryLine -Path $TelemetryPath -JsonLine $json }
+    if ($script:TelemetryReady) { Write-CheckedTelemetryLine -Path $TelemetryPath -JsonLine $json }
     $script:EvidenceCount++; $script:EvidenceBytes += $size
 }
 
@@ -687,7 +917,6 @@ function Invoke-BoundedEvidenceCollection {
             }
         }
         $process.WaitForExit()
-        $process.WaitForExit()
         if ($null -eq $process.ExitCode) {throw 'Native process exit code is unavailable; operation refused.'}
         if ($process.ExitCode -ne 0) {throw ('Evidence collector failed with exit code '+$process.ExitCode+'. Inspect the latest recovery report and protected collector output.')}
         [void](Open-PersistentState)
@@ -710,7 +939,7 @@ function Replay-EvidenceAfterThaw {
     if ($script:State.EvidenceReplayDone) { return }
     if (-not $script:TelemetryReady -or -not (Test-Path -LiteralPath $script:State.EvidencePath -PathType Leaf)) { throw 'Persistent incident evidence is unavailable for replay.' }
     foreach ($line in Get-Content -LiteralPath $script:State.EvidencePath -Encoding UTF8) {
-        if (-not [string]::IsNullOrWhiteSpace($line)) { Write-MaintenanceTelemetryLine -Path $TelemetryPath -JsonLine $line }
+        if (-not [string]::IsNullOrWhiteSpace($line)) { Write-CheckedTelemetryLine -Path $TelemetryPath -JsonLine $line }
     }
     $script:State.EvidenceReplayDone=$true
     Save-State
@@ -726,11 +955,15 @@ function Get-TaskArgumentText {
 }
 
 function Get-RebootTasks {
-    return @(Get-ScheduledTask | Where-Object {
+    # Only act on the single Windows PowerShell action managed by the scheduler.
+    return @(Get-ScheduledTask -ErrorAction Stop | Where-Object {
+        $acts=@($_.Actions)
+        if ($acts.Count -ne 1 -or !$acts[0].PSObject.Properties['Execute'] -or
+            [string]$acts[0].Execute -notin @($Pwsh,'powershell.exe')) {return $false}
         $argsText=Get-TaskArgumentText -Task $_
-        ($argsText -match '(?i)-File\s+"?C:\\Scripts\\07_Force_Reboot_Install_Updates\.ps1"?(?:\s|$)' -or
-         $argsText -match '(?i)-ActionId\s+"?ForceRebootInstallUpdates"?(?:\s|$)') -and
-        $argsText -notmatch '(?i)-(Force|ManualResume)(?:\s|$)'
+        ($argsText -match '(?i)(?:^|\s)-File\s+"?C:\\Scripts\\07_Force_Reboot_Install_Updates\.ps1"?(?:\s|$)' -or
+         $argsText -match '(?i)(?:^|\s)-File\s+"?C:\\Scripts\\Invoke-MaintenanceScript\.ps1"?\s+-ActionId\s+"?ForceRebootInstallUpdates"?(?:\s|$)') -and
+        $argsText -notmatch '(?i)(?:^|\s)"?-(Force|ManualResume)"?(?:\s|:|$)'
     })
 }
 
@@ -755,7 +988,7 @@ function Suspend-RebootTasks {
 }
 
 function Restore-RebootTasks {
-    Assert-PinnedScript -Path $Script07 -AllowedHashes $ApprovedScript07Hashes
+    Assert-ManifestScript -Path $Script07
     foreach ($saved in @($script:State.SuspendedTasks)) {
         $task=Get-ScheduledTask -TaskName $saved.Name -TaskPath $saved.Path -ErrorAction Stop
         $stillMatches=@(Get-RebootTasks | Where-Object {$_.TaskName -eq $saved.Name -and $_.TaskPath -eq $saved.Path}).Count -gt 0
@@ -782,13 +1015,36 @@ function Invoke-ChildScript {
     finally {$process.Dispose()}
 }
 
+# Read back the same service scope used by Script 09 with its default arguments.
+function Get-CloseoutServiceEvidence {
+    $services = @(Get-CimInstance -ClassName Win32_Service -OperationTimeoutSec 15 -ErrorAction Stop)
+    foreach ($name in 'wuauserv','BITS','UsoSvc','WaaSMedicSvc','DoSvc','uhssvc') {
+        $rows = @($services | Where-Object { $_.Name -eq $name })
+        $state = 'Missing'
+        $mode = $null
+        $ok = $false
+        if ($rows.Count -eq 1) {
+            $state = [string]$rows[0].State
+            $mode = [string]$rows[0].StartMode
+            $ok = $state -eq 'Stopped' -and ($mode -eq 'Disabled' -or
+                ($name -eq 'DoSvc' -and $mode -in 'Auto','Manual'))
+        } elseif ($rows.Count -eq 0 -and $name -eq 'uhssvc') {
+            $state = 'OptionalAbsent'
+            $ok = $true
+        } elseif ($rows.Count -gt 1) { $state = 'Ambiguous' }
+        [pscustomobject]@{Name=$name;State=$state;StartMode=$mode;Verified=$ok}
+    }
+}
+
 function Assert-BackgroundClosed {
-    $wrong=@(Get-CimInstance Win32_Service -ErrorAction Stop | Where-Object {
-        $_.Name -in @('wuauserv','BITS','UsoSvc') -and ($_.State -ne 'Stopped' -or $_.StartMode -ne 'Disabled')
-    })
-    if ($wrong.Count -gt 0) { throw 'Background update services are not all stopped and disabled. Manual investigation is required.' }
-    $rebootTasks=@(Get-ScheduledTask -ErrorAction Stop | Where-Object {$_.TaskName -eq 'Reboot' -and $_.TaskPath -eq '\Microsoft\Windows\UpdateOrchestrator\'})
-    if (@($rebootTasks | Where-Object {$_.Settings.Enabled}).Count -gt 0) { throw 'The Windows Update Reboot task remains enabled.' }
+    $wrong=@(Get-CloseoutServiceEvidence | Where-Object { !$_.Verified })
+    if ($wrong.Count) { throw ('Background service state unverified for '+($wrong.Name -join ', ')+'.') }
+    $tasks=@(Get-ScheduledTask -TaskPath '\Microsoft\Windows\UpdateOrchestrator\' -ErrorAction Stop)
+    foreach ($task in $tasks) {
+        if ($task.TaskName -eq 'Reboot' -and ($task.State -ne 'Disabled' -or $task.Settings.Enabled -ne $false)) {
+            throw 'The Update Orchestrator Reboot task is not confirmed disabled.'
+        }
+    }
 }
 
 function Initialize-RepairScreenModule {
@@ -865,6 +1121,29 @@ function New-RecoveryState {
     }
 }
 
+function Test-RepairReport {
+    param($Report,[datetime]$BootUtc,[datetime]$RequestedUtc,[datetime]$NowUtc=[datetime]::UtcNow)
+    if ($Report.ComputerName -ne $env:COMPUTERNAME) {throw 'Foreign Script 07 report.'}
+    $stamp=ConvertTo-ShareCheckUtc $Report.Timestamp
+    if ($stamp -gt $NowUtc.AddMinutes(5)) {throw 'The Script 07 report has a future timestamp.'}
+    # On startup the pre-restart report may still be present. Wait within the existing 25-minute limit.
+    if ($stamp -lt $RequestedUtc -or $stamp -lt $BootUtc) {return $false}
+    if ($Report.Status -eq 'NeedsAttention') {throw 'Script 07 verification failed. Inspect the manual repair report.'}
+    if ($Report.Status -ne 'ReadyForManualFreeze') {return $false}
+    if ($Report.ReadyForManualFreeze -isnot [bool] -or !$Report.ReadyForManualFreeze -or
+        $Report.RebootVerified -isnot [bool] -or !$Report.RebootVerified -or
+        ($Report.RebootsRequested -isnot [int] -and $Report.RebootsRequested -isnot [long]) -or
+        $Report.RebootsRequested -ne 1) {throw 'Invalid Script 07 restart verification evidence.'}
+    if (($Report.PSObject.Properties['PendingReboot'] -and ($Report.PendingReboot -isnot [bool] -or $Report.PendingReboot)) -or
+        ($Report.PSObject.Properties['AssessmentComplete'] -and ($Report.AssessmentComplete -isnot [bool] -or !$Report.AssessmentComplete)) -or
+        ($Report.PSObject.Properties['WindowsServicingOnly'] -and $Report.WindowsServicingOnly) -or
+        ($Report.PSObject.Properties['BackgroundCloseoutStatus'] -and $Report.BackgroundCloseoutStatus -ne 'Verified') -or
+        ($Report.PSObject.Properties['Filesystem410'] -and $Report.Filesystem410.State -ne 'Clear')) {
+        throw 'Conflicting Script 07 repair evidence. Manual review required.'
+    }
+    return $true
+}
+
 function Run-Recovery {
     param([string]$MachineFolder,$Loop)
     if ($script:State.Phase -eq 'FreezeRequested') {
@@ -889,8 +1168,8 @@ function Run-Recovery {
         if ($freeze -eq 'Thawed' -and $script:State.Phase -in @('AfterThaw','UpdatingScripts','AwaitingEvaluation','ClosingServices','ForceRequested')) {Update-RepairDisplay}
         switch ($script:State.Phase) {
             'Detected' {
-                if ($RunUpdaterAfterThaw) { Assert-PinnedScript -Path $Updater -AllowedHashes $ApprovedUpdaterHashes }
-                if (-not $RunUpdaterAfterThaw) { Assert-PinnedScript -Path $Script07 -AllowedHashes $ApprovedScript07Hashes }
+                if ($RunUpdaterAfterThaw) { Assert-ManifestScript -Path $Updater }
+                if (-not $RunUpdaterAfterThaw) { Assert-ManifestScript -Path $Script07 }
                 if ($freeze -eq 'Frozen' -and [string]::IsNullOrWhiteSpace($DeepFreezeCommandLinePassword)) { throw 'Configure the Deep Freeze command-line password before enabling automatic thaw.' }
                 Suspend-RebootTasks
                 Abort-MaintenanceCountdown
@@ -930,14 +1209,14 @@ function Run-Recovery {
                 if (Test-Path -LiteralPath $manualPath) { throw 'A Script 07 manual repair transaction already exists. Review it before starting a second repair.' }
                 if ($RunUpdaterAfterThaw) {
                     if ($script:State.UpdaterAttempted) { throw 'The updater attempt was already consumed; automatic repeat refused.' }
-                    Assert-PinnedScript -Path $Updater -AllowedHashes $ApprovedUpdaterHashes
+                    Assert-ManifestScript -Path $Updater
                     $script:State.UpdaterAttempted=$true;$script:State.Phase='UpdatingScripts';Save-State
                     Send-Event 'UpdatingScripts' 'Running the approved Script 00 once while thawed.'
                     $exitCode=Invoke-ChildScript -Path $Updater -TimeoutSeconds 600
                     if ($exitCode -ne 0) { throw "Script 00 returned exit $exitCode. Recovery will not run Script 07." }
                 }
-                Assert-PinnedScript -Path $Script07 -AllowedHashes $ApprovedScript07Hashes
-                Assert-PinnedScript -Path $Script09 -AllowedHashes $ApprovedScript09Hashes
+                Assert-ManifestScript -Path $Script07
+                Assert-ManifestScript -Path $Script09
                 # Registrar may have restored reboot tasks; quarantine them again.
                 Suspend-RebootTasks
                 $script:State.UpdaterVerified=$true;$script:State.Phase='AwaitingEvaluation';Save-State
@@ -951,8 +1230,8 @@ function Run-Recovery {
                     Send-Event 'WaitingForServicing' 'Waiting for the boot-settle interval before inspecting pending work.'
                     return
                 }
-                Assert-PinnedScript -Path $Script07 -AllowedHashes $ApprovedScript07Hashes
-                Assert-PinnedScript -Path $Script09 -AllowedHashes $ApprovedScript09Hashes
+                Assert-ManifestScript -Path $Script07
+                Assert-ManifestScript -Path $Script09
                 $pending=@(Get-PendingFlags)
                 Send-Event 'PendingWorkEvaluated' 'Pending reboot checks completed while thawed.' $pending
                 # Always run the approved one-reboot Script 07 -Force pass,
@@ -960,7 +1239,7 @@ function Run-Recovery {
                 if ($script:State.ForceAttempts -ge 1) { throw 'The one permitted Script 07 -Force attempt was consumed.' }
                 $script:State.ForceAttempts=1;$script:State.ForceStartedUtc=(Get-Date).ToUniversalTime().ToString('o')
                 $script:State.ForceBootUtc=$script:Boot.ToUniversalTime().ToString('o');$script:State.Phase='ForceRequested';Save-State
-                Send-Event 'SingleForceRepairRequested' 'Invoking the pinned current Script 07 -Force exactly once before automatic refreezing. Its startup continuation only verifies.'
+                Send-Event 'SingleForceRepairRequested' 'Invoking the manifest-verified Script 07 -Force exactly once before automatic refreezing. Its startup continuation only verifies.'
                 $exitCode=Invoke-ChildScript -Path $Script07 -ExtraArguments '-Force' -TimeoutSeconds 900
                 if ($exitCode -notin @(0,3010)) { throw "Script 07 -Force returned exit $exitCode. No second force attempt is permitted." }
                 return
@@ -975,10 +1254,8 @@ function Run-Recovery {
                 }
                 $reportPath='C:\Logs\07_ManualUpdateRepair.latest.json'
                 if (-not (Test-Path -LiteralPath $reportPath)) { Send-Event 'AwaitingScript07Verification' 'Waiting for the Script 07 verification-only startup report.';return }
-                $report=Get-Content -LiteralPath $reportPath -Raw | ConvertFrom-Json
-                if ($report.ComputerName -ne $env:COMPUTERNAME -or ([datetime]$report.Timestamp).ToUniversalTime() -lt ([datetimeoffset]$script:State.ForceStartedUtc).UtcDateTime) { throw 'Script 07 verification report is stale or belongs to a different computer.' }
-                if ($report.Status -eq 'NeedsAttention') { throw 'Script 07 could not verify repair. Inspect its manual repair report and closeout logs.' }
-                if ($report.Status -ne 'ReadyForManualFreeze' -or -not $report.ReadyForManualFreeze -or -not $report.RebootVerified -or $report.RebootsRequested -ne 1) {
+                $report=Get-Content -LiteralPath $reportPath -Raw -Encoding UTF8 -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
+                if (!(Test-RepairReport -Report $report -BootUtc $script:Boot.ToUniversalTime() -RequestedUtc (ConvertTo-ShareCheckUtc $script:State.ForceStartedUtc))) {
                     Send-Event 'AwaitingScript07Verification' 'Script 07 startup verification has not finished; no additional reboot requested.'
                     return
                 }
@@ -999,7 +1276,7 @@ function Abort-MaintenanceCountdown {
     $xml=[xml]$recent[0].ToXml()
     $data=@{}
     foreach ($entry in @($xml.Event.EventData.Data)) {$data[[string]$entry.Name]=[string]$entry.InnerText}
-    if ([string]$data['param1'] -notmatch '(?i)shutdown\.exe' -or [string]$data['param6'] -notmatch '^(Pending reboot flags detected during maintenance closeout\.|Reboot flags remain after|State reset occurred\.)') { return }
+    if (!(Test-MaintenanceRestart -Process $data['param1'] -Comment $data['param6'])) {return}
     $oldPreference=$ErrorActionPreference
     try {
         $ErrorActionPreference='Continue'
@@ -1029,6 +1306,29 @@ function Assert-NoRepairPreview {
     }
 }
 
+function Write-Deployment4156 {
+    param([string]$Outcome,[string]$Reason,$Failure=$null)
+    if (!$Deploy) {return}
+    try {
+        $utc=[datetime]::UtcNow
+        $row=[ordered]@{Utc=$utc.ToString('o');Computer=$env:COMPUTERNAME;Version=$script:Version;RunId=$script:RunId;Status=$Outcome;Message=$Reason;Line=$null;ExceptionType=$null;HResult=$null}
+        if ($null -ne $Failure) {
+            $row.Line=$Failure.InvocationInfo.ScriptLineNumber
+            $row.ExceptionType=$Failure.Exception.GetType().FullName
+            $row.HResult='0x{0:X8}' -f $Failure.Exception.HResult
+            $m=Protect-Text ([string]$Failure.Exception.Message)
+            $m=$m -replace '(?i)(password|passwd|secret|token|authorization|credential|api.key|/pwd|bearer)\s*[:= ]+.*','[REDACTED]'
+            $row.Message=($m -split '[\r\n]')[0]
+        }
+        $null=[IO.Directory]::CreateDirectory($LogRoot)
+        $path=Join-Path $LogRoot ('WatchdogDeploy-'+$utc.ToString('yyyyMMdd-HHmmss-fff')+'Z-'+$script:RunId+'-'+$Outcome+'.json')
+        $bytes=[Text.Encoding]::UTF8.GetBytes((ConvertTo-Json -InputObject $row -Compress))
+        $stream=[IO.File]::Open($path,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None)
+        try {$stream.Write($bytes,0,$bytes.Length)} finally {$stream.Dispose()}
+        Write-Host "Watchdog deployment log: $path"
+    } catch {Write-Warning 'Unable to save the independent watchdog deployment record.' -WarningAction Continue}
+}
+
 function Install-Watchdog {
     if ((Get-FreezeState) -ne 'Thawed') { throw 'Install only while Deep Freeze is THAWED so the task and protected script persist.' }
     if (-not (Test-Path -LiteralPath $StartupNoticeSource -PathType Leaf)) {throw 'Show-RecoveryNotice.ps1 is missing. Extract the complete package.'}
@@ -1046,8 +1346,8 @@ function Install-Watchdog {
         $machineFolder=Open-PersistentState
         Assert-NoRepairPreview -MachineFolder $machineFolder
         if (-not $script:TelemetryReady) { throw 'The shared telemetry writer is unavailable.' }
-        if ($RunUpdaterAfterThaw) { Assert-PinnedScript -Path $Updater -AllowedHashes $ApprovedUpdaterHashes }
-        Assert-PinnedScript -Path $Script09 -AllowedHashes $ApprovedScript09Hashes
+        if ($RunUpdaterAfterThaw) { Assert-ManifestScript -Path $Updater }
+        Assert-ManifestScript -Path $Script09
     }
     $sourcePath=$PSCommandPath
     # Function scope PSCommandPath is this file, not the parent shell's command.
@@ -1103,18 +1403,23 @@ if ($ValidateOnly) {
     if (-not (Test-Path -LiteralPath $StartupNoticeSource -PathType Leaf)) {Write-Host 'Show-RecoveryNotice.ps1 is missing.';exit 1}
     [void][Management.Automation.Language.Parser]::ParseFile($StartupNoticeSource,[ref]$tokens,[ref]$errors)
     if ($errors.Count -gt 0) {$errors | ForEach-Object {$_.Message};exit 1}
-    Write-Host 'PowerShell parser: PASS for watchdog and display module. No operational actions performed.'
+    Write-Host 'PowerShell parser PASS for watchdog, notice helper and display module. No operational actions performed.'
     exit 0
 }
 
 try {
     if ([int][bool]$Install+[int][bool]$Uninstall+[int][bool]$Recover+[int][bool]$AcknowledgeIncident -gt 1) { throw 'Choose only one of Install, Uninstall, Recover, or AcknowledgeIncident.' }
+    if ($Deploy -and ($CollectEvidenceOnly -or $Install -or $Uninstall -or $Recover -or $AcknowledgeIncident -or $EnableRecovery -or $Force)) {throw 'Deploy requires a separate invocation.'}
     if ($EnableRecovery -and -not $Install) { throw 'EnableRecovery is used only with Install. Use Recover to run one recovery check.' }
     if ($Force -and ($Install -or $Uninstall -or $AcknowledgeIncident)) {throw 'Force is a one-time recovery test; do not combine it with installation, removal, or acknowledgement.'}
     if ($Force) {$Recover=$true}
     Assert-Administrator
+    Write-Deployment4156 Started 'Deployment preflight'
     if ($MinimumCompletedRestarts -lt 3 -or $LookbackMinutes -lt 10 -or $CooldownHours -lt 24) { throw 'Recovery thresholds may not be weakened below three restarts, ten minutes, or a 24-hour cooldown.' }
     if ($EvidenceCollectionTimeoutSeconds -lt 30 -or $EvidenceCollectionTimeoutSeconds -gt 300) {throw 'Evidence collection time limit must be between 30 and 300 seconds.'}
+    if ($IdleShareCheckMinutes -lt 5 -or $IdleShareCheckMinutes -gt 60 -or $ShareCheckJitterSeconds -lt 0 -or $ShareCheckJitterSeconds -gt 300) {throw 'Invalid idle share polling policy.'}
+    if ($ShareFailureBackoffMinutes.Count -lt 1 -or @($ShareFailureBackoffMinutes | Where-Object {$_ -lt 5 -or $_ -gt 60}).Count -gt 0) {throw 'Share failure delays must be between five and sixty minutes.'}
+    for ($i=1;$i -lt $ShareFailureBackoffMinutes.Count;$i++) {if ($ShareFailureBackoffMinutes[$i] -lt $ShareFailureBackoffMinutes[$i-1]) {throw 'Share failure delays must not decrease.'}}
     Set-PrivateLocalDirectory
     Initialize-Telemetry
     Initialize-RepairScreenModule
@@ -1131,7 +1436,7 @@ try {
     }
     $script:Mutex=New-Object Threading.Mutex($false,'Global\Compton_RebootRecoveryWatchdog')
     try {$script:MutexHeld=$script:Mutex.WaitOne(0)} catch [Threading.AbandonedMutexException] {$script:MutexHeld=$true}
-    if (-not $script:MutexHeld) {Write-Host 'DeploymentDeferred: Another watchdog instance is active.';exit 0}
+    if (-not $script:MutexHeld) {Write-Deployment4156 Deferred 'DeploymentDeferred: Another watchdog instance is active.';Write-Host 'DeploymentDeferred: Another watchdog instance is active.';exit 0}
     $script:Boot=[datetime](Get-CimInstance Win32_OperatingSystem -ErrorAction Stop).LastBootUpTime
     if ($Uninstall) {
         if ((Get-FreezeState) -ne 'Thawed') {throw 'Uninstall while Deep Freeze is thawed so task removal persists.'}
@@ -1145,47 +1450,64 @@ try {
     if ($Deploy) {
         if ($Install -or $Uninstall -or $Recover -or $Force -or $AcknowledgeIncident -or $CollectEvidenceOnly -or $EnableRecovery) {throw 'Deploy cannot be combined with other operational modes.'}
         if ([string]::IsNullOrWhiteSpace($DeepFreezeCommandLinePassword) -or [string]::IsNullOrWhiteSpace($PersistentStateRoot)) {
-            Write-Host 'DeploymentDeferred: Configure the password and persistent share in the source watchdog.'
+            Write-Deployment4156 Deferred 'DeploymentDeferred: Configure the password and persistent share in the source watchdog.';Write-Host 'DeploymentDeferred: Configure the password and persistent share in the source watchdog.'
             exit 0
         }
-        try {$deploymentFreeze=Get-FreezeState} catch {Write-Host 'DeploymentDeferred: DFC state is unavailable.';exit 0}
-        if ($deploymentFreeze -ne 'Thawed') {Write-Host 'DeploymentDeferred: Install while thawed.';exit 0}
-        try {$deploymentFolder=Open-PersistentState} catch {Write-Host 'DeploymentDeferred: Persistent folder is unavailable or invalid.';exit 0}
+        try {$deploymentFreeze=Get-FreezeState} catch {Write-Deployment4156 Deferred 'DeploymentDeferred: DFC state is unavailable.';Write-Host 'DeploymentDeferred: DFC state is unavailable.';exit 0}
+        if ($deploymentFreeze -ne 'Thawed') {Write-Deployment4156 Deferred 'DeploymentDeferred: Install while thawed.';Write-Host 'DeploymentDeferred: Install while thawed.';exit 0}
+        try {$deploymentFolder=Open-PersistentState} catch {Write-Deployment4156 Deferred 'DeploymentDeferred: Persistent folder is unavailable or invalid.';Write-Host 'DeploymentDeferred: Persistent folder is unavailable or invalid.';exit 0}
         if ($null -ne $script:State -and $script:State.Phase -ne 'Completed') {
-            Write-Host 'DeploymentDeferred: An active or latched incident requires review before replacement.'
+            Write-Deployment4156 Deferred 'DeploymentDeferred: An active or latched incident requires review before replacement.';Write-Host 'DeploymentDeferred: An active or latched incident requires review before replacement.'
             exit 0
         }
         $Install=$true
         $EnableRecovery=$true
     }
-    if ($Install) {Install-Watchdog;exit 0}
+    if ($Install) {Install-Watchdog;Write-Deployment4156 Installed 'Installation completed';exit 0}
     if ($AcknowledgeIncident) {
         if (-not $script:TelemetryReady) {throw 'The telemetry writer is required.'}
         [void](Open-PersistentState)
         if ($null -eq $script:State) {throw 'No persistent incident exists.'}
-        if ($script:State.Phase -notin @('NeedsAttention','Completed')) {throw 'An active recovery transaction cannot be acknowledged.'}
+        if ($ExpectedIncidentId -and [guid]::Parse($ExpectedIncidentId) -ne [guid]::Parse($script:State.IncidentId)) {throw 'Incident ID does not match the current receipt.'}
+        if ($script:State.Phase -eq 'Completed') {Write-Host 'Already completed. No further recovery action requested.';exit 0}
+        if ($script:State.Phase -ne 'NeedsAttention') {throw 'An active recovery transaction cannot be acknowledged.'}
         $script:Incident=$script:State.IncidentId
-        Assert-PinnedScript -Path $Script09 -AllowedHashes $ApprovedScript09Hashes
+        $script:MayLatchIncident=$true
+        Assert-ManifestScript -Path $Script09
         Complete-Recovery
         exit 0
     }
     $normal=Test-NormalMaintenance -Now (Get-Date) -Start ([timespan]$NormalSundayStart) -End ([timespan]$NormalSundayEnd)
+    Initialize-ShareCheckPolicy
     $earlyMachineFolder=$null
     $resumeExisting=$false
+    $shareCheckDeferred=$false
+    $loop=$null
     if ($Recover -and -not $normal) {
-        # Read the durable transaction before expensive history queries. An
-        # existing recovery needs continuation, not a new detection decision.
-        $earlyMachineFolder=Open-StateWithRetry
-        $resumeExisting=($null -ne $script:State -and $script:State.Phase -notin @('Completed','NeedsAttention'))
-        if ($resumeExisting) {
-            $script:Incident=$script:State.IncidentId
-            if ($script:State.Phase -in @('ThawRequested','AfterThaw','UpdatingScripts','AwaitingEvaluation','ClosingServices','ForceRequested')) {Update-RepairDisplay}
+        $decision=Get-ShareCheckDecision -Hint $script:SharePoll.Hint -ForceCheck:$Force
+        if (-not $decision.CheckNow) {
+            # Local detection still runs every minute while the share is idle.
+            # New loop evidence immediately overrides an idle delay/backoff.
+            $loop=Get-RebootEvidence
+            $decision=Get-ShareCheckDecision -Hint $script:SharePoll.Hint -LoopDetected ([bool]$loop.Detected) -ForceCheck:$Force
         }
+        if ($decision.CheckNow) {
+            # Startup, unknown state and active transactions read the durable
+            # receipt first, before recovery decisions or expensive history.
+            $earlyMachineFolder=Open-StateWithRetry
+            $resumeExisting=($null -ne $script:State -and $script:State.Phase -notin @('Completed','NeedsAttention'))
+            if ($resumeExisting) {
+            $script:Incident=$script:State.IncidentId
+            $script:MayLatchIncident=$true
+            # The state machine checks the incident age and live DFC before changing the display.
+            }
+        }
+        else {$shareCheckDeferred=$true}
     }
     if ($resumeExisting) {
         $loop=[pscustomobject]@{Detected=($script:State.DetectedRestarts -ge $MinimumCompletedRestarts);CompletedRestarts=$script:State.DetectedRestarts;Requests=@();Note='Resuming existing incident; original reboot evidence retained in incident diagnostics.'}
     }
-    else {$loop=Get-RebootEvidence}
+    elseif ($null -eq $loop) {$loop=Get-RebootEvidence}
     $script:LoopEvidence=$loop
     if (-not $Recover) {
         $status='AuditNoLoop'
@@ -1193,8 +1515,12 @@ try {
         if ($normal) {$status='AuditSundayExcluded'}
         $persistentStatus='NotConfigured'
         if (-not [string]::IsNullOrWhiteSpace($PersistentStateRoot)) {
-            try {[void](Open-PersistentState);$persistentStatus='AvailableInThisExecutionContext'}
-            catch {$persistentStatus='Unavailable: '+(Protect-Text $_.Exception.Message)}
+            $decision=Get-ShareCheckDecision -Hint $script:SharePoll.Hint -LoopDetected ([bool]$loop.Detected)
+            if ($decision.CheckNow) {
+                try {[void](Open-StateWithRetry);$persistentStatus='AvailableInThisExecutionContext'}
+                catch {$persistentStatus='Unavailable: '+(Protect-Text $_.Exception.Message)}
+            }
+            else {$persistentStatus='Cached '+$script:SharePoll.Hint.KnownPhase+'; next check '+$script:SharePoll.Hint.NextAttemptUtc}
         }
         $freezeStatus='Unknown'
         try {$freezeStatus=Get-FreezeState} catch { }
@@ -1213,6 +1539,19 @@ try {
     }
     if (-not $script:TelemetryReady) {throw 'Recovery requires the shared Elastic telemetry writer.'}
     if ($normal) {Send-Event 'DeferredSundayMaintenance' 'Normal Sunday maintenance is excluded from automatic reboot-loop repair.';exit 0}
+    if ($shareCheckDeferred) {
+        $hint=$script:SharePoll.Hint
+        $status='NoLoopDetected'
+        $details=@{CompletedMaintenanceRestarts=$loop.CompletedRestarts}
+        if ($hint.KnownPhase -eq 'NeedsAttention') {$status='Cooldown-NeedsAttention'}
+        elseif ($hint.FailureCount -gt 0) {$status='PersistentStorageBackoff'}
+        elseif ($hint.KnownPhase -eq 'Completed') {$status='Cooldown-Completed'}
+        if ($status -ne 'NoLoopDetected') {
+            $details=@{CachedPhase=$hint.KnownPhase;NextShareCheckUtc=$hint.NextAttemptUtc;ConsecutiveShareFailures=$hint.FailureCount}
+        }
+        Send-Event $status ('Local reboot detection remains active. Remote share check deferred until '+$hint.NextAttemptUtc+'. No recovery action was authorized from cached state.') $details
+        exit 0
+    }
     $machineFolder=$earlyMachineFolder
     if ([string]::IsNullOrEmpty($machineFolder)) {$machineFolder=Open-StateWithRetry}
     Assert-NoRepairPreview -MachineFolder $machineFolder
@@ -1241,6 +1580,7 @@ try {
             Send-Event 'ManualForceRequested' 'Administrator requested a recovery test without the repeated-reboot threshold. Sunday exclusion, cooldown, incident latch, and reboot limits remain active.' @{ActualCompletedRestarts=$loop.CompletedRestarts}
         }
         $script:State=New-RecoveryState -Loop $loop
+        $script:MayLatchIncident=$true
         Save-State
         $script:Incident=$script:State.IncidentId
         if ($Force) {Send-Event 'ManualTestStarted' 'Manual recovery test started; no reboot loop is asserted.' $loop}
@@ -1251,9 +1591,10 @@ try {
     exit 0
 }
 catch {
-    $safeMessage=$_.Exception.Message
-    if (-not [string]::IsNullOrEmpty($DeepFreezeCommandLinePassword)) {$safeMessage=$safeMessage.Replace($DeepFreezeCommandLinePassword,'[REDACTED]')}
-    if ($null -ne $script:State -and $null -ne $script:StatePath -and ($Recover -or $AcknowledgeIncident)) {
+    Write-Deployment4156 Failed 'Deployment exception' $_
+    $safeMessage=Protect-Text $_.Exception.Message
+    if ($script:MayLatchIncident -and $null -ne $script:State -and $null -ne $script:StatePath -and
+        $script:State.Phase -ne 'Completed' -and ($Recover -or $AcknowledgeIncident)) {
         $script:State.Phase='NeedsAttention';$script:State.FailureMessage=$safeMessage
         try {Save-State} catch { }
     }

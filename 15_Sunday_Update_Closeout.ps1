@@ -1,10 +1,11 @@
 ﻿# TechConsoleForcePatch: 1.0.0
 #requires -Version 5.1
 #requires -RunAsAdministrator
-# ScriptVersion: 1.1.12
-# Deep Freeze: check live status, and protection drivers.
-# Changes: Record visible security and critical offers during the existing closeout scan.
-# LastUpdated: 2026-12-15
+# ScriptVersion: 1.1.13
+# LastUpdated: 2026-12-21
+# Closeout requires live service evidence and a clear filesystem.
+# -VerifyOnly is the final operational pass. It can service Secure Boot, run 07 or run 09.
+# -SecureBootAuditOnly reads Secure Boot status and publishes a report without repair.
 # Changes: v1.1.7 uses unique per-run logs and retries temporary log sharing violations.
 # Previous: Manual -Force bypasses the closeout calendar gate; thaw/servicing/Secure Boot safeguards remain.
 # Previous: Bounded servicing assessment replaces process-presence-only closeout block.
@@ -14,8 +15,8 @@
 param([string]$ScriptsRoot='C:\Scripts',[switch]$VerifyOnly,[string]$LogDirectory='C:\Logs',[switch]$SecureBootOnly,[switch]$SecureBootAuditOnly,[switch]$SecureBootStartup,[switch]$Force)
 $ErrorActionPreference='Stop'
 New-Item -Path $LogDirectory -ItemType Directory -Force|Out-Null
-$start=Get-Date;$result=[ordered]@{ComputerName=$env:COMPUTERNAME;ScriptVersion='1.1.12';StartTime=$start.ToString('o');Status='Running';ReadyToFreeze=$false;RemainingUpdates=$null;RebootRequired=$null;FailureMessage=$null;FreezeScheduleControlled=$false;ForceRequested=[bool]$Force}
 $logRunId=[guid]::NewGuid().ToString('N')
+$start=Get-Date;$result=[ordered]@{ScriptName='15_Sunday_Update_Closeout.ps1';RunId=$logRunId;VerifyOnly=[bool]$VerifyOnly;ComputerName=$env:COMPUTERNAME;ScriptVersion='1.1.13';StartTime=$start.ToString('o');Status='Running';ReadyToFreeze=$false;RemainingUpdates=$null;RebootRequired=$null;FailureMessage=$null;FreezeScheduleControlled=$false;ForceRequested=[bool]$Force}
 $log=Join-Path $LogDirectory ($env:COMPUTERNAME+'-15_Sunday_Update_Closeout-'+$start.ToString('yyyyMMdd-HHmmss')+'-'+$PID+'-'+$logRunId+'.log')
 # Phase 4.10. Observation only. Never schedule a repair from this function.
 function Get-CCFilesystem410 {
@@ -41,7 +42,7 @@ function Get-CCFilesystem410 {
     $s.Reason="C: $health / $op"
     if ($op -match 'Spot\s*Fix|Full\s*Repair|Repair\s*Needed' -or $health -eq 'Unhealthy') { $s.State='Attention' }
     elseif ($s.Dirty -eq $true -or $health -eq 'Warning' -or $op -match 'Scan\s*Needed' -or $s.Boot -like 'Explicit*') { $s.State='Review' }
-    elseif ($s.Dirty -eq $false -and $health -eq 'Healthy' -and $op -eq 'OK') { $s.State='Clear' }
+    elseif ($s.Dirty -eq $false -and $health -eq 'Healthy' -and $op -eq 'OK' -and $s.Boot -ne 'Unknown') { $s.State='Clear' }
     if ($s.Dirty -eq $true) { $s.Reason+=' / dirty' }
     elseif ($null -eq $s.Dirty) { $s.Reason+=' / dirty bit unavailable' }
     if ($History) {
@@ -62,6 +63,44 @@ function Get-CCFilesystem410 {
         } catch { if ($_.FullyQualifiedErrorId -match 'NoMatchingEventsFound') { $s.Collected=$true } }
     }
     return $s
+}
+
+function Write-JsonAtomically {
+    param([Parameter(Mandatory)][string]$Path,[Parameter(Mandatory)][string]$Json)
+    # Prepare a complete file on the same volume. Do not delete a good snapshot before replacement.
+    $file = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path)
+    $tmp = $file + '.' + [guid]::NewGuid().ToString('N') + '.tmp'
+    try {
+        $bytes = [Text.Encoding]::UTF8.GetBytes($Json)
+        $stream = [IO.File]::Open($tmp,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None)
+        try { $stream.Write($bytes,0,$bytes.Length); $stream.Flush($true) }
+        finally { $stream.Dispose() }
+        if ([IO.File]::ReadAllText($tmp) -cne $Json) { throw "Snapshot read-back failed for $Path." }
+        if ([IO.File]::Exists($file)) {
+            [IO.File]::Replace($tmp,$file,[System.Management.Automation.Language.NullString]::Value)
+        } else { [IO.File]::Move($tmp,$file) }
+    } finally { if ([IO.File]::Exists($tmp)) { [IO.File]::Delete($tmp) } }
+}
+
+# Read back the same service scope used by Script 09 with its default arguments.
+function Get-CloseoutServiceEvidence {
+    $services = @(Get-CimInstance -ClassName Win32_Service -OperationTimeoutSec 15 -ErrorAction Stop)
+    foreach ($name in 'wuauserv','BITS','UsoSvc','WaaSMedicSvc','DoSvc','uhssvc') {
+        $rows = @($services | Where-Object { $_.Name -eq $name })
+        $state = 'Missing'
+        $mode = $null
+        $ok = $false
+        if ($rows.Count -eq 1) {
+            $state = [string]$rows[0].State
+            $mode = [string]$rows[0].StartMode
+            $ok = $state -eq 'Stopped' -and ($mode -eq 'Disabled' -or
+                ($name -eq 'DoSvc' -and $mode -in 'Auto','Manual'))
+        } elseif ($rows.Count -eq 0 -and $name -eq 'uhssvc') {
+            $state = 'OptionalAbsent'
+            $ok = $true
+        } elseif ($rows.Count -gt 1) { $state = 'Ambiguous' }
+        [pscustomobject]@{Name=$name;State=$state;StartMode=$mode;Verified=$ok}
+    }
 }
 
 function Log([string]$Text){
@@ -100,7 +139,10 @@ function Get-CCFreeze41 {
                 $p=Start-Process -FilePath $file -ArgumentList 'get /ISFROZEN' -PassThru -WindowStyle Hidden -ErrorAction Stop
                 try {
                     $null=$p.Handle
-                    if (!$p.WaitForExit(8000)) {throw 'DFC timed out'}
+                    if (!$p.WaitForExit(8000)) {
+                        try { if (!$p.HasExited) { $p.Kill(); [void]$p.WaitForExit(2000) } } catch { Write-Warning 'Timed-out DFC status query could not be stopped.' }
+                        throw 'DFC timed out'
+                    }
                     $p.Refresh()
                     $code=$p.ExitCode
                     $script:Exit421=$code
@@ -164,11 +206,16 @@ function Run-Script([string]$Name,[string[]]$Extra=@()){
   if($declaresForce -and $childArguments -notcontains '-Force'){$childArguments+='-Force'}
   Log ("Manual Force invocation: child={0}; ForceForwarded={1}" -f $Name,$declaresForce)
  }
+ $global:LASTEXITCODE=$null
  & $exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $path @childArguments | Out-Host
- $code=$LASTEXITCODE;Log "$Name exit=$code";return $code
+ $code=$global:LASTEXITCODE
+ if ($null -eq $code) {throw "No process exit code for $Name."}
+ Log "$Name exit=$code"
+ return [int]$code
 }
 function Servicing-RebootRequired {
  $system=New-Object -ComObject Microsoft.Update.SystemInfo
+ if ($null -eq $system.RebootRequired) {throw 'Windows Update reboot status unavailable.'}
  return ([bool]$system.RebootRequired -or (Test-Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending') -or (Test-Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired'))
 }
 
@@ -176,9 +223,13 @@ function Get-CloseoutServicingSample {
  Test-Window
  $session=New-Object -ComObject Microsoft.Update.Session
  $installer=$session.CreateUpdateInstaller()
+ if ($null -eq $installer.IsBusy) {throw 'Windows Update installer state is unavailable.'}
  $busy=[bool]$installer.IsBusy
  $reboot=Servicing-RebootRequired
  $workers=@(Get-CimInstance Win32_Process -Filter "Name='TiWorker.exe' OR Name='TrustedInstaller.exe' OR Name='MoUsoCoreWorker.exe'" -OperationTimeoutSec 10 -ErrorAction Stop | ForEach-Object {
+  foreach ($field in 'ProcessId','CreationDate','KernelModeTime','UserModeTime','ReadTransferCount','WriteTransferCount','OtherTransferCount') {
+   if ($null -eq $_.$field) {throw "Incomplete servicing worker sample. Missing $field."}
+  }
   [pscustomobject]@{
    Name=[string]$_.Name;Id=[int]$_.ProcessId
    Created=([datetime]$_.CreationDate).ToUniversalTime().ToString('o')
@@ -261,14 +312,15 @@ function Write-CloseoutTelemetry {
  for($attempt=0;$attempt -lt 5;$attempt++){
   $stream=$null
   try{
-   $stream=[IO.File]::Open($path,[IO.FileMode]::Append,[IO.FileAccess]::Write,([IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete))
+   $stream=[IO.File]::Open($path,[IO.FileMode]::Append,[IO.FileAccess]::Write,([IO.FileShare]::Read -bor [IO.FileShare]::Delete))
    $stream.Write($bytes,0,$bytes.Length);$stream.Flush()
    return 'Appended'
   }catch [IO.IOException]{
    if($attempt -lt 4){Start-Sleep -Milliseconds 250}
   }finally{if($null -ne $stream){$stream.Dispose()}}
  }
- $pending=Join-Path $Directory ('SecureBoot-Telemetry-Pending-'+[guid]::NewGuid().ToString('N')+'.ndjson')
+ $prefix=if ($Event.EventType -eq 'maintenance.secure_boot') {'SecureBoot'} else {'Closeout'}
+ $pending=Join-Path $Directory ($prefix+'-Telemetry-Pending-'+[guid]::NewGuid().ToString('N')+'.ndjson')
  [IO.File]::WriteAllBytes($pending,$bytes)
  Write-Warning ('Shared telemetry file remained locked. Event saved locally to '+$pending+'. This separate file is not guaranteed to be collected by Elastic.')
  return ('Pending: '+$pending)
@@ -297,11 +349,11 @@ function Assert-SecureBootWindow($Policy,[switch]$NewUpdate) {
  if((Get-Date).DayOfWeek -ne 'Sunday'){throw 'Secure Boot certificate remediation remains restricted to Sunday, including manual -Force closeout.'}
  $now=Get-Date
  $cutoff=[timespan]::Parse([string]$Policy.RebootCutoff)
- if($now.AddSeconds(60).TimeOfDay -ge $cutoff){throw 'Secure Boot reboot cutoff reached; manual follow-up required.'}
+ if($now.AddSeconds(60).Date -ne $now.Date -or $now.AddSeconds(60).TimeOfDay -ge $cutoff -or $now.AddSeconds(60).TimeOfDay -ge [timespan]'20:45:00'){throw 'Secure Boot reboot cutoff reached; manual follow-up required.'}
  if($NewUpdate -and $now.TimeOfDay -ge [timespan]::Parse([string]$Policy.LatestStart)){throw 'Too late to begin a new Secure Boot update this Sunday.'}
 }
 function Initialize-SecureBootStateDirectory {
- $dir=Join-Path $env:ProgramData 'Example-SecureBootMaintenance'
+ $dir=Join-Path $env:ProgramData 'Compton-SecureBootMaintenance'
  if(Test-Path -LiteralPath $dir){
   $item=Get-Item -LiteralPath $dir -Force
   if($item.Attributes -band [IO.FileAttributes]::ReparsePoint){throw 'Secure Boot state directory must not be a reparse point.'}
@@ -318,9 +370,7 @@ function Initialize-SecureBootStateDirectory {
  return $dir
 }
 function Save-SecureBootState($State,[string]$Path) {
- $temp=$Path+'.tmp'
- $State|ConvertTo-Json -Depth 6|Set-Content -LiteralPath $temp -Encoding UTF8
- Move-Item -LiteralPath $temp -Destination $Path -Force
+ Write-JsonAtomically -Path $Path -Json ($State | ConvertTo-Json -Depth 8)
 }
 function Register-SecureBootResumeTask {
  $exe=Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe'
@@ -331,10 +381,10 @@ function Register-SecureBootResumeTask {
  $deadline=New-ScheduledTaskTrigger -Daily -At '20:15'
  $settings=New-ScheduledTaskSettingsSet -ExecutionTimeLimit (New-TimeSpan -Minutes 10) -MultipleInstances IgnoreNew
  $principal=New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount -RunLevel Highest
- Register-ScheduledTask -TaskName 'Example Secure Boot Update Resume' -Action $action -Trigger @($trigger,$deadline) -Settings $settings -Principal $principal -Force|Out-Null
+ Register-ScheduledTask -TaskName 'Compton Secure Boot Update Resume' -Action $action -Trigger @($trigger,$deadline) -Settings $settings -Principal $principal -Force|Out-Null
 }
 function Remove-SecureBootResumeTask {
- if(Get-ScheduledTask -TaskName 'Example Secure Boot Update Resume' -ErrorAction SilentlyContinue){Unregister-ScheduledTask -TaskName 'Example Secure Boot Update Resume' -Confirm:$false -ErrorAction Stop}
+ if(Get-ScheduledTask -TaskName 'Compton Secure Boot Update Resume' -ErrorAction SilentlyContinue){Unregister-ScheduledTask -TaskName 'Compton Secure Boot Update Resume' -Confirm:$false -ErrorAction Stop}
 }
 function Resume-OwnedSecureBootProtection($State,[string]$StatePath) {
  if($State -and $State.OwnsSuspension){
@@ -356,12 +406,12 @@ function Request-SecureBootReboot($State,$Policy,[string]$StatePath) {
  $State.RebootsRequested=[int]$State.RebootsRequested+1;$State.LastRequestedBoot=$boot
  Save-SecureBootState $State $StatePath
  Assert-SecureBootWindow $Policy
- & "$env:WINDIR\System32\shutdown.exe" /r /t 30 /c 'Example Sunday Secure Boot certificate maintenance'|Out-Null
+ & "$env:WINDIR\System32\shutdown.exe" /r /t 30 /c 'Compton Sunday Secure Boot certificate maintenance'|Out-Null
  if($LASTEXITCODE -ne 0){throw "Secure Boot reboot request failed: $LASTEXITCODE"}
  return 'RebootRequested'
 }
 function Invoke-SecureBootMaintenance {
- $report=[ordered]@{EventType='maintenance.secure_boot';ComputerName=$env:COMPUTERNAME;ScriptName='15_Sunday_Update_Closeout.ps1';ScriptVersion='1.1.12';'@timestamp'=(Get-Date).ToUniversalTime().ToString('o');Status='Checking';Ready=$false;Message=$null;Snapshot=$null;BitLockerProtection=$null;DeepFreezeVersion=$null;Phase=$null;RebootsRequested=0;FreezeScheduleControlled=$false}
+ $report=[ordered]@{EventType='maintenance.secure_boot';ComputerName=$env:COMPUTERNAME;ScriptName='15_Sunday_Update_Closeout.ps1';ScriptVersion='1.1.13';'@timestamp'=(Get-Date).ToUniversalTime().ToString('o');Status='Checking';Ready=$false;Message=$null;Snapshot=$null;BitLockerProtection=$null;DeepFreezeVersion=$null;Phase=$null;RebootsRequested=0;FreezeScheduleControlled=$false}
  $state=$null;$statePath=$null;$held=$false;$mutex=$null
  try{
   if(![Environment]::Is64BitProcess -and [Environment]::Is64BitOperatingSystem){throw 'Run the coordinator in native 64-bit Windows PowerShell.'}
@@ -379,7 +429,7 @@ function Invoke-SecureBootMaintenance {
   $df421=Get-CCFreeze41
   $dfDetected=$df421 -notin 'NotInstalled'
   if(Test-Path -LiteralPath $dfPath){$report.DeepFreezeVersion=((Get-Item -LiteralPath $dfPath).VersionInfo.FileVersion -replace ',\s*','.').Trim()}
-  $existing=Join-Path $env:ProgramData 'Example-SecureBootMaintenance\state.json'
+  $existing=Join-Path $env:ProgramData 'Compton-SecureBootMaintenance\state.json'
   # Audit mode never takes ownership, changes protection, starts tasks, or writes update flags.
   if($SecureBootAuditOnly){
    if(Test-Path -LiteralPath $existing){$report.Status='Audit_PendingState';$report.Message='An earlier maintenance transaction exists; inspect normal coordinator output.'}
@@ -391,16 +441,23 @@ function Invoke-SecureBootMaintenance {
    else{$report.Status='NeedsUpdate'}
    return $report
   }
-  $mutex=New-Object Threading.Mutex($false,'Global\Example_SecureBootMaintenance')
+  $mutex=New-Object Threading.Mutex($false,'Global\Compton_SecureBootMaintenance')
   try{$held=$mutex.WaitOne(0)}catch [Threading.AbandonedMutexException]{$held=$true}
   if(!$held){throw 'Another Secure Boot coordinator is running.'}
   $stateDir=Initialize-SecureBootStateDirectory;$statePath=Join-Path $stateDir 'state.json'
   if(Test-Path -LiteralPath $statePath){
    if((Get-Item -LiteralPath $statePath -Force).Attributes -band [IO.FileAttributes]::ReparsePoint){throw 'State file must not be a reparse point.'}
-   $state=Get-Content -LiteralPath $statePath -Raw|ConvertFrom-Json
-   if($state.SchemaVersion -ne 1 -or $state.ComputerName -ine $computer -or $state.UUID -ne $uuid -or $state.VolumeId -ne $volumeIdentity){$state=$null;throw 'Secure Boot state identity mismatch; manual review required.'}
+  $candidate=Get-Content -LiteralPath $statePath -Raw -Encoding UTF8 | ConvertFrom-Json -ErrorAction Stop
+  if ($candidate.SchemaVersion -ne 1 -or $candidate.ComputerName -ine $computer -or !$uuid -or $candidate.UUID -ne $uuid -or
+      $candidate.VolumeId -ne $volumeIdentity -or $candidate.OwnsSuspension -isnot [bool] -or
+      $candidate.Phase -notin 'Updating','ProtectionResumed','Failed' -or
+      ($candidate.RebootsRequested -isnot [int] -and $candidate.RebootsRequested -isnot [long]) -or
+      $candidate.RebootsRequested -lt 0 -or $candidate.RebootsRequested -gt 3 -or !$candidate.Started -or !$candidate.Policy) {
+    throw 'Invalid Secure Boot state or identity. Check protection manually before resuming.'
   }
-  if($SecureBootStartup -and !$state){$report.Status='NoActiveTransaction';$report.Ready=$snapshot.Complete;return $report}
+  $state=$candidate
+  }
+  if($SecureBootStartup -and !$state){$report.Status='NoActiveTransaction';$report.Ready=($snapshot.Complete -and (!$encrypted -or [string]$volume.ProtectionStatus -eq 'On'));return $report}
   if($state -and $state.Phase -eq 'Failed') { Resume-OwnedSecureBootProtection $state $statePath;throw 'Previous Secure Boot transaction failed; review evidence before removing state.json to permit a new attempt.' }
   # Protection cleanup is allowed outside Sunday, but certificate writes/reboots are not.
   if($state -and ((Get-Date).DayOfWeek -ne 'Sunday' -or (Get-Date).Date -ne [datetime]::Parse($state.Started).Date)){
@@ -416,8 +473,9 @@ function Invoke-SecureBootMaintenance {
   }
   $policyPath=Join-Path $ScriptsRoot 'Maintenance.Policy.json'
   $policy=(Get-Content -LiteralPath $policyPath -Raw|ConvertFrom-Json).SecureBootMaintenance
-  if(!$policy -or !$policy.Enabled){throw 'Secure Boot remediation is disabled or policy is missing.'}
-  if($state){$policy=$state.Policy} # Preserve the transaction policy through updater/policy changes.
+ if(!$policy -or $policy.Enabled -isnot [bool] -or !$policy.Enabled){throw 'Secure Boot remediation is disabled or policy is invalid.'}
+ if($state){$policy=$state.Policy}
+ if($policy.Enabled -isnot [bool] -or !$policy.Enabled -or !$uuid){throw 'Verified equipment identity and explicit pilot approval are required.'}
   if(!(Test-SecureBootPolicyHost $policy 'PilotComputers' $computer)){throw 'Computer is not enrolled in the Secure Boot remediation pilot.'}
   if($dfDetected -and !(Test-SecureBootPolicyHost $policy 'ThawedThroughVerificationComputers' $computer)){throw 'No confirmation that Deep Freeze will remain thawed through verification.'}
   if($encrypted -and $dfDetected){
@@ -462,9 +520,9 @@ function Invoke-SecureBootMaintenance {
    if($state.ResumeBoot -eq $boot){$report.Status=Request-SecureBootReboot $state $policy $statePath;return $report}
    try{$recovery=@(Get-WinEvent -FilterHashtable @{LogName='System';ProviderName='Microsoft-Windows-BitLocker-Driver';Id=24658,24705,24652;StartTime=(Get-CimInstance Win32_OperatingSystem).LastBootUpTime} -ErrorAction Stop)}catch{if($_.FullyQualifiedErrorId -match '^NoMatchingEventsFound'){$recovery=@()}else{throw 'Unable to read BitLocker events for the protected verification boot.'}}
    if($recovery.Count){throw 'BitLocker recovery/mismatch events occurred on the verification boot; manual review required.'}
-   $report.Status='Updated_ProtectedBootVerified';$report.Ready=$true
    Remove-SecureBootResumeTask
    Move-Item -LiteralPath $statePath -Destination (Join-Path $stateDir 'last-completed.json') -Force
+   $report.Status='Updated_ProtectedBootVerified';$report.Ready=$true
    return $report
   }
   Assert-SecureBootWindow $policy
@@ -487,6 +545,7 @@ function Invoke-SecureBootMaintenance {
   }else{$report.Status='UpdateInProgress';$report.Message='No reboot was requested: waiting for documented reboot phase or completion. Next Sunday pass will recheck.'}
   return $report
  }catch{
+  $report.Ready=$false
   $report.Status='BlockedOrFailed';$report.Message=$_.Exception.Message
   if($state -and $statePath){
    try{Resume-OwnedSecureBootProtection $state $statePath;$state.Phase='Failed';Save-SecureBootState $state $statePath}catch{$report.Message+='; PROTECTION CLEANUP FAILED: '+$_.Exception.Message}
@@ -497,7 +556,7 @@ function Invoke-SecureBootMaintenance {
   $report['EndTime']=(Get-Date).ToUniversalTime().ToString('o')
   try{
    try{$report['TelemetryDelivery']=Write-CloseoutTelemetry -Event $report -Directory $LogDirectory}catch{$report['TelemetryDelivery']='Failed: '+$_.Exception.Message;Write-Warning ('Telemetry write failed: '+$_.Exception.Message)}
-   try{$report|ConvertTo-Json -Depth 10|Set-Content -LiteralPath (Join-Path $LogDirectory 'SecureBoot-Maintenance.latest.json') -Encoding UTF8}catch{Write-Warning ('Local report write failed: '+$_.Exception.Message)}
+  try{Write-JsonAtomically -Path (Join-Path $LogDirectory 'SecureBoot-Maintenance.latest.json') -Json ($report|ConvertTo-Json -Depth 10)}catch{Write-Warning ('Local report write failed. '+$_.Exception.Message)}
   }finally{if($held){$mutex.ReleaseMutex()};if($mutex){$mutex.Dispose()}}
  }
 }
@@ -514,23 +573,38 @@ try{
  Test-Window
  # Early passes install; the final pass performs an independent scan and closeout.
  if(!$VerifyOnly){
-  $enable=Run-Script '01_Enable_Windows_Update_Services.ps1';if($enable -eq 3010){$result.Status='RebootStillRequired';throw 'Startup maintenance requested a reboot; update installation deferred.'};if($enable -ne 0){throw 'Unable to open update services.'}
-  $update=Run-Script '06_Weekend_Windows_Updates.ps1';if($update -notin @(0,3010)){throw 'Windows update pass did not complete successfully; review 06 telemetry.'};if($update -eq 3010){$result.RebootRequired=$true;$result.Status='RebootStillRequired';throw 'Script 06 completed its pass and reports a reboot requirement/request. Closeout stops here; no duplicate Script 07 reboot is requested.'}
+  $enable=Run-Script '01_Enable_Windows_Update_Services.ps1'
+  $result['EnableServicesExitCode']=$enable
+  if($enable -eq 3010){$result.RebootRequired=$true;$result.Status='RebootStillRequired';throw 'Startup maintenance requested a reboot. Update installation deferred.'}
+  if($enable -ne 0){throw "Unable to open update services. Script 01 exit $enable."}
+  $update=Run-Script '06_Weekend_Windows_Updates.ps1'
+  $result['UpdatePassExitCode']=$update
+  if($update -notin @(0,3010)){throw "Script 06 exit $update. Review Windows Update telemetry."}
+  if($update -eq 3010){$result.RebootRequired=$true;$result.Status='RebootStillRequired';throw 'Script 06 reports a reboot requirement. No duplicate Script 07 restart requested.'}
  }
  Test-Window
  $secureBootResult = Invoke-SecureBootMaintenance
  $result['SecureBoot'] = $secureBootResult
- if ($secureBootResult.Status -in @('RebootRequested','RebootAlreadyRequested')) { $result.Status='RebootStillRequired'; throw 'Secure Boot reboot queued; further update work deferred.' }
+ if ($secureBootResult.Status -in @('RebootRequested','RebootAlreadyRequested')) {
+  $result.RebootRequired=$true;$result.Status='RebootStillRequired';throw 'Secure Boot reboot queued. Further update work deferred.'
+ }
+ Test-Window
  $result.RebootRequired=Servicing-RebootRequired
  if($result.RebootRequired){
-  $result.Status='RebootStillRequired';Log 'Windows servicing requires a reboot; requesting Sunday servicing-only reboot.'
+  if (!$secureBootResult.Ready -and ($secureBootResult.Phase -or $secureBootResult.Status -eq 'UpdateInProgress')) {
+   throw 'Secure Boot transaction requires review. No separate servicing restart requested.'
+  }
+  Log 'Windows servicing requires a reboot. Requesting a servicing-only restart.'
   $reboot=Run-Script '07_Force_Reboot_Install_Updates.ps1' @('-WindowsServicingOnly')
-  if($reboot -notin @(0,3010)){throw 'Reboot script failed.'}
+  $result['ServicingRestartExitCode']=$reboot
+  if($reboot -notin @(0,3010)){throw "Script 07 restart check failed with exit $reboot."}
+  $result.Status='RebootStillRequired'
  }else{
   $session=New-Object -ComObject Microsoft.Update.Session
   $searcher=$session.CreateUpdateSearcher()
   $scan=$searcher.Search("IsInstalled=0 and IsHidden=0 and Type='Software'")
   if([int]$scan.ResultCode -ne 2){throw "Final update scan was not successful: ResultCode=$($scan.ResultCode)"}
+  if ($null -eq $scan.Updates -or $null -eq $scan.Updates.Count) {throw 'Final scan returned no usable collection.'}
   $result.RemainingUpdates=$scan.Updates.Count
   try {
    $result['VisibleScanUtc']=[datetime]::UtcNow.ToString('o')
@@ -574,29 +648,60 @@ try{
    Test-Window
    if(Servicing-RebootRequired){$result.Status='RebootStillRequired';throw 'Reboot became required before disabling update services.'}
    $finalSession=New-Object -ComObject Microsoft.Update.Session
-   if($finalSession.CreateUpdateInstaller().IsBusy){throw 'Update installer became busy before disabling update services.'}
+   $finalBusy=$finalSession.CreateUpdateInstaller().IsBusy
+   if($null -eq $finalBusy -or $finalBusy){throw 'Update installer busy or unknown before disabling update services.'}
    $result['DisableServicesAttempted']=$true
    $disable=Run-Script '09_Disable_Windows_Update_Services.ps1'
    $result['DisableServicesExitCode']=$disable
-   if($disable -notin @(0,3010)){throw '09 closeout failed.'}
-   $wrong=@(Get-CimInstance Win32_Service -ErrorAction Stop|Where-Object {$_.Name -in @('wuauserv','UsoSvc','BITS') -and ($_.StartMode -ne 'Disabled' -or $_.State -ne 'Stopped')})
-   if($wrong.Count){throw 'Update-service closeout verification failed.'}
+   if ($disable -eq 3010) {
+    $result.RebootRequired=$true
+    $result.Status='RebootStillRequired'
+    throw 'Script 09 reported a reboot requirement. Recheck closeout after restarting.'
+   }
+   if ($disable -ne 0) {throw "Script 09 closeout failed with exit $disable."}
    Test-Window
-   if(Servicing-RebootRequired){$result.Status='RebootStillRequired'}elseif(!$secureBootResult.Ready){throw ('Secure Boot verification incomplete: '+$secureBootResult.Status+'; '+$secureBootResult.Message)}elseif(!(Get-SecureBootSnapshot).Complete){throw 'Secure Boot completion changed during closeout.'}else{$result.Status='ReadyToFreeze';$result.ReadyToFreeze=$true}
+   $result.RebootRequired=Servicing-RebootRequired
+   $result['ServiceVerification']=@(Get-CloseoutServiceEvidence)
+   $wrong=@($result.ServiceVerification | Where-Object { !$_.Verified })
+   if ($wrong.Count) {throw ('Update service verification failed for '+($wrong.Name -join ', ')+'.')}
+   if($result.RebootRequired){$result.Status='RebootStillRequired'}
+   elseif(!$secureBootResult.Ready){throw ('Secure Boot verification incomplete. '+$secureBootResult.Status+' '+$secureBootResult.Message)}
+   elseif(!(Get-SecureBootSnapshot).Complete){throw 'Secure Boot completion changed during closeout.'}
+   else{
+    Test-Window
+    $result.Status='ReadyToFreeze'
+    $result.ReadyToFreeze=$true
+   }
   }
  }
  $fs=Get-CCFilesystem410
  $result['Filesystem410']=($fs | ConvertTo-Json -Compress)
- if ($result.ReadyToFreeze -and $fs.State -in @('Attention','Review')) {
-    $result.ReadyToFreeze=$false
-    $result.Status='FilesystemReviewRequired'
+ if ($result.ReadyToFreeze -and $fs.State -ne 'Clear') {
+  $result.ReadyToFreeze=$false
+  $result.Status='FilesystemReviewRequired'
+  $result.FailureMessage="Filesystem $($fs.State). $($fs.Reason). Boot check $($fs.Boot)."
  }
  Log "Status=$($result.Status); ReadyToFreeze=$($result.ReadyToFreeze). External freeze schedule is not controlled."
-}catch{if($result.Status -ne 'RebootStillRequired'){$result.Status='VerificationFailed'};$result.FailureMessage=$_.Exception.Message;Log $_.Exception.Message}
+}catch{
+ $result.ReadyToFreeze=$false
+ if($result.Status -ne 'RebootStillRequired'){$result.Status='VerificationFailed'}
+ $result.FailureMessage=$_.Exception.Message
+ try {Log $result.FailureMessage} catch {Write-Warning 'Closeout text log unavailable.'}
+}
 finally{
  $result['EndTime']=(Get-Date).ToString('o')
- $result|ConvertTo-Json -Depth 10|Set-Content (Join-Path $LogDirectory '15_Sunday_Update_Closeout.latest.json') -Encoding UTF8
- $event=[ordered]@{EventType='maintenance.sunday_update_closeout';Timestamp=(Get-Date).ToUniversalTime().ToString('o');ComputerName=$env:COMPUTERNAME;ScriptName='15_Sunday_Update_Closeout.ps1';Details=$result}
- try{$null=Write-CloseoutTelemetry -Event $event -Directory $LogDirectory}catch{Write-Warning ('Closeout telemetry write failed: '+$_.Exception.Message)}
+ $result['ExitCode']=if($result.ReadyToFreeze -or $result.Status -eq 'UpdatePassVerified_NoPendingReboot'){0}elseif($result.Status -eq 'RebootStillRequired'){3010}else{2}
+ $latest=Join-Path $LogDirectory '15_Sunday_Update_Closeout.latest.json'
+ $stamp=[datetime]::UtcNow.ToString('o')
+ $event=[ordered]@{EventType='maintenance.sunday_update_closeout';Timestamp=$stamp;'@timestamp'=$stamp;ComputerName=$env:COMPUTERNAME;ScriptName=$result.ScriptName;ScriptVersion=$result.ScriptVersion;RunId=$result.RunId;StartTime=$result.StartTime;EndTime=$result.EndTime;Status=$result.Status;ExitCode=$result.ExitCode;Details=$result}
+ # Only the local copy can know the delivery result.
+ try{$delivery=Write-CloseoutTelemetry -Event $event -Directory $LogDirectory}
+ catch{$delivery='Failed. '+$_.Exception.Message;Write-Warning $delivery}
+ $result['TelemetryDelivery']=$delivery
+ try {Write-JsonAtomically -Path $latest -Json ($result|ConvertTo-Json -Depth 12)}
+ catch {
+  Write-Warning "Could not publish the latest closeout file. $($_.Exception.Message)"
+  if($result.ExitCode -eq 0){$result.ExitCode=2}
+ }
 }
-if($result.ReadyToFreeze -or $result.Status -eq 'UpdatePassVerified_NoPendingReboot'){exit 0};if($result.Status -eq 'RebootStillRequired'){exit 3010};exit 2
+exit $result.ExitCode

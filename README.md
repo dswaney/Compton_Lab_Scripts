@@ -1,5 +1,11 @@
 # Compton College Lab Maintenance Scripts
 
+**Public edition.** Keep `TechUtils.Files` beside the utility. It verifies 11 dependencies and omits earlier site-specific modules. Menu options 13, 17 and 20 are informational in this edition. The current [system repair](08_System_Repair.ps1), [post-deployment](Post-Deployment.ps1) and [application maintenance](04_Sunday_Lab_Application_Maintenance.ps1) scripts are separate tools. Review their requirements before use. Public and site packages have different hashes.
+
+**Imaging safeguards.** The public post-deployment script stops before making changes unless the operator selects `-ConfirmDeployment` and supplies approved values for `-ScriptsSourcePath`, `-DellCommandUpdateSharePath` and `-DotNetDesktopRuntimeSharePath`. Configure additional paths for each optional feature before enabling it. Optional printer, agent, software, update, firmware, activation and reboot settings default to off. Supply a trusted staging environment and verify both deployment sources before any pilot.
+
+**[Package 3.0.25 · December 23, 2026](PUBLIC-CHANGES.md)** includes Tech Utils 1.16.0 and the weekly maintenance changes. Keep [TechUtils.Files](TechUtils.Files) beside the technician script. Script 05 uses local example paths. The files are sanitized references. Restore site settings in a restricted staging area, test on pilot computers and regenerate checksums before deployment.
+
 [![PowerShell](https://img.shields.io/badge/PowerShell-5.1-5391FE?logo=powershell&logoColor=white)](https://learn.microsoft.com/powershell/)
 [![Platform](https://img.shields.io/badge/Platform-Windows%2011-0078D4?logo=windows11&logoColor=white)](https://www.microsoft.com/windows/windows-11)
 [![Execution](https://img.shields.io/badge/Execution-SYSTEM-success)](#scheduled-task-deployment)
@@ -16,7 +22,7 @@ The active endpoint scripts are designed primarily for 64-bit Windows PowerShell
 - [Project goals](#project-goals)
 - [Repository inventory](#repository-inventory)
 - [Detailed script descriptions](#detailed-script-descriptions)
-- [Script 08 n8n repair approvals](#n8n-repair-approval-process)
+- [Script 08 repair and verification](#08_system_repairps1)
 - [Command-line switches](#command-line-switches)
 - [Supporting files](#supporting-files)
 - [Scheduled task deployment](#scheduled-task-deployment)
@@ -44,15 +50,15 @@ The active endpoint scripts are designed primarily for 64-bit Windows PowerShell
 | File | Current responsibility |
 |---|---|
 | [`Post-Deployment.ps1`](./Post-Deployment.ps1) | Prepares newly deployed HP or Dell computers, services vendor drivers/firmware, installs PaperCut and Action1, removes Copilot through the shared module, refreshes `C:\Scripts`, registers tasks, activates Office LTSC 2024 when present, updates applications and Windows, and optionally reboots. Selects native WinGet and configures tar archive extraction for SYSTEM runs. |
-| [`00_Update-Scripts-FromShare.ps1`](./00_Update-Scripts-FromShare.ps1) | Manifest-driven, self-updating synchronization of approved files from the configured primary or fallback deployment share; validates syntax and hashes, creates rollback copies, retires superseded files, and reconciles scheduled tasks. When Ethernet is down, uses an existing all-user CC-IOT profile or provisions a manual WPA3-Personal profile if a passphrase is configured locally. Waits for the source share before syncing. |
+| [`00_Update-Scripts-FromShare.ps1`](./00_Update-Scripts-FromShare.ps1) | Manifest-driven, self-updating synchronization of approved files from the configured primary or fallback deployment share; validates syntax and hashes, creates rollback copies, retires superseded files, and reconciles scheduled tasks. When Ethernet is down, uses an existing all-user EXAMPLE-WIFI profile or provisions a manual WPA3-Personal profile if a passphrase is configured locally. Waits for the source share before syncing. |
 | [`01_Enable_Windows_Update_Services.ps1`](./01_Enable_Windows_Update_Services.ps1) | Bootstraps the current package, restores Windows Update services/tasks/policies, verifies service recovery, applies standard Windows UI configuration, and can reboot when critical update services cannot be recovered. |
-| [`02_Remove_User_Profiles.ps1`](./02_Remove_User_Profiles.ps1) | Removes eligible stale user profiles with protected-profile, loaded-profile, age, timeout, and disk-space safeguards; applies the standard Windows 11 user environment. Skips profile deletion on CP*, CCPD*, CCDP*, and PD* computers. Copilot and Edge ownership have moved to Script 04. |
+| [`02_Remove_User_Profiles.ps1`](./02_Remove_User_Profiles.ps1) | Removes eligible stale user profiles with protected-profile, loaded-profile, age, timeout, and disk-space safeguards; applies the standard Windows 11 user environment. Skips profile deletion on CP*, PROTECTED*, EXEMPT*, and PD* computers. Copilot and Edge ownership have moved to Script 04. |
 | [`03_Weekend_Apps_Update.ps1`](./03_Weekend_Apps_Update.ps1) | Inventories available application upgrades, updates supported packages through WinGet, handles pinned/unknown packages according to switches, services Office Click-to-Run, and publishes per-application results. Uses native WinGet and tar extraction under SYSTEM and matches available upgrades against installed inventory. |
-| [`04_Sunday_Lab_Application_Maintenance.ps1`](./04_Sunday_Lab_Application_Maintenance.ps1) | Consolidated Sunday application/configuration runner: restore point, printing, Office migration/activation, Chrome Incognito startup, Elastic Agent, browser defaults/homepages, Adobe lab policy, Stellarium location, startup allowlist, Event Log capacity configuration, RemoteAccess/IP-routing controls, OneDrive startup policy, and final Copilot cleanup. Honorlock remains embedded but disabled because GPO owns it. Includes SSB-130 student browser startup, account-specific OneDrive logon tasks, ForceAutoLogon removal, retained Event Log sizing and readback, domain workstation WinRM configuration, and domain-based Elastic targeting when enabled. |
-| [`05_Weekend_HP_Drivers_Update.ps1`](./05_Weekend_HP_Drivers_Update.ps1) | Vendor-aware HP/Dell maintenance with safe driver filtering, HPIA/DCU workflows, HP BIOS Internet-update policy, AV scheduled power-on, Dell Wake-on-LAN validation, Dell cleanup of orphaned HP software, and hardware/driver telemetry. Applies HP Wake-on-LAN/S5 settings and invokes the shared Dell BIOS configuration. |
+| [`04_Sunday_Lab_Application_Maintenance.ps1`](./04_Sunday_Lab_Application_Maintenance.ps1) | Consolidated Sunday application/configuration runner: restore point, printing, Office migration/activation, Chrome Incognito startup, Elastic Agent, browser defaults/homepages, Adobe lab policy, Stellarium location, startup allowlist, Event Log capacity configuration, RemoteAccess/IP-routing controls, OneDrive startup policy, and final Copilot cleanup. Honorlock remains embedded but disabled because GPO owns it. Includes DEMO-925 student browser startup, account-specific OneDrive logon tasks, ForceAutoLogon removal, retained Event Log sizing and readback, domain workstation WinRM configuration, and domain-based Elastic targeting when enabled. |
+| [`05_Weekend_HP_Drivers_Update.ps1`](./05_Weekend_HP_Drivers_Update.ps1) | Vendor-aware HP/Dell maintenance with safe driver filtering, HPIA/DCU workflows, HP BIOS Internet-update policy, Sunday and Monday midnight power-on for all supported targets, Dell Wake-on-LAN validation, Dell cleanup of orphaned HP software, and hardware/driver telemetry. Applies HP Wake-on-LAN/S5 settings and invokes the shared Dell BIOS configuration. |
 | [`06_Weekend_Windows_Updates.ps1`](./06_Weekend_Windows_Updates.ps1) | Installs Microsoft/Windows updates with PSWindowsUpdate, optionally resets Windows Update components, compares pre/post compliance, records detailed results, automatically schedules required reboots during Sunday 01:00–20:45 local maintenance while thawed; supports manual overrides and coordinator opt-out. |
 | [`07_Force_Reboot_Install_Updates.ps1`](./07_Force_Reboot_Install_Updates.ps1) | Coordinates a persistent, verified multi-reboot cycle; supports scheduled, startup-resume, maintenance-closeout, and final-verification modes; records the source of persistent reboot flags. |
-| [`08_System_Repair.ps1`](./08_System_Repair.ps1) | Performs DISM/SFC, storage, WMI, RPC, Explorer, Windows Update, management-agent, disk-usage, and cleanup diagnostics/repairs. Persistent corruption requires explicit opt-in plus a matching, unexpired n8n approval before source-WIM/in-place repair escalation. Detects and conditionally repairs PNRP key access permissions. |
+| [`08_System_Repair.ps1`](./08_System_Repair.ps1) | Runs online component repair, checks filesystem health and reports Windows Installer storage. Persistent corruption goes to a technician for review. |
 | [`09_Disable_Windows_Update_Services.ps1`](./09_Disable_Windows_Update_Services.ps1) | Applies and verifies the post-maintenance Windows Update service, scheduled-task, and registry-policy state. |
 | [`10_Sync_System_Time.ps1`](./10_Sync_System_Time.ps1) | Detects domain or standalone time mode, configures Windows Time, safely restarts/resynchronizes it, validates offset/source/stratum, and publishes recent time-service evidence. |
 | [`14_Endpoint_Health_Inventory.ps1`](./14_Endpoint_Health_Inventory.ps1) | Produces the authoritative endpoint snapshot: hardware, OS, BIOS settings/version, warranty, security, networking, drivers, health findings, remediation candidates, normalized software records, uninstall tombstones, live UAC checks, and detailed pending-reboot evidence. Correlates crash events and reports console observations, script versions and storage evidence. Periodic inventory reuses cached collectors and skips the full Windows Installer audit. |
@@ -62,7 +68,7 @@ The active endpoint scripts are designed primarily for 64-bit Windows PowerShell
 | [`Show-RecoveryNotice.ps1`](./Show-RecoveryNotice.ps1) | Startup-only recovery display helper; does not repair, change Deep Freeze state, or reboot. |
 | [`RepairScreen.psm1`](./RepairScreen.psm1) | Edition-aware temporary repair display and verified restoration helpers. |
 | [`Repair-MicrosoftEdgeUpdate.ps1`](./Repair-MicrosoftEdgeUpdate.ps1) | Detection-first Edge Update repair for the fixed `MicrosoftEdgeUpdateRepair` remediation class; verifies policy, services, tasks, updater state, and optional signed Enterprise MSI repair. |
-| [`Repair-Windows-ComponentStore.ps1`](./Repair-Windows-ComponentStore.ps1) | Script 08 escalation helper: identifies the matching `install.wim` index, stages a compatible ADK DISM when needed, tries WIM and Windows Update repair sources, verifies DISM/SFC, and can launch a guarded in-place repair while the computer is thawed. |
+| [`Repair-Windows-ComponentStore.ps1`](./Repair-Windows-ComponentStore.ps1) | Standalone advanced repair helper. It identifies the matching `install.wim` index, stages a compatible ADK DISM when needed, tries WIM and Windows Update repair sources, verifies DISM/SFC, and can launch a guarded in-place repair while the computer is thawed. |
 
 ### Administrative, framework, and validation files
 
@@ -93,7 +99,7 @@ The public copy intentionally uses placeholder deployment paths. Do not commit p
 
 ### `00_Update-Scripts-FromShare.ps1`
 
-The updater persists the last working source roots so a self-update does not revert to public placeholders. It validates `DeploymentManifest.json`, restricts deployment to an internal approved-file list, directly deploys critical supplemental files during manifest transitions, compares actual source and local SHA-256 hashes, parses PowerShell before and after installation, rejects updater downgrades, updates itself last, and relaunches with the working source configuration. Manifest SHA-256 fields are metadata: this updater uses actual share-file hashes rather than enforcing the manifest hash as an approval boundary. Superseded numbered scripts are retired only after Script 04 validates successfully.
+Script 00 synchronizes approved files from the configured share and validates launcher actions, including their Sunday queue slots. Configure the preferred and fallback share paths and approved Wi-Fi profile in a restricted copy. Review fallback connectivity before enabling unattended updates.
 
 ### `01_Enable_Windows_Update_Services.ps1`
 
@@ -103,7 +109,7 @@ Normal operation prepares the endpoint for the maintenance window by synchronizi
 
 Enumerates local profiles without using destructive broad deletion. It excludes configured accounts, system/special profiles, and loaded hives; can enforce an age threshold; measures profile sizes; removes OneDrive tasks associated with deleted profiles; maintains resumable cleanup state; limits concurrent deletion jobs; and records deleted, skipped, deferred, timed-out, and failed profiles plus recovered disk space.
 
-Hostnames beginning with `CP`, `CCDP`, or `PD` skip profile deletion; environment preference work remains separate.
+Replace the example account and device exclusions first. The sanitized copy blocks live profile deletion while the example administrator or operator remains in the exclusion list. Inspect the proposed scope with `-WhatIf` before enabling deletion.
 
 It also applies the standard Windows 11 UI preferences to current, loaded, offline, and Default User hives. As of version 2.5.0, it no longer removes Copilot or configures Edge InPrivate; those recurring functions belong to Script 04.
 
@@ -111,34 +117,38 @@ It also applies the standard Windows 11 UI preferences to current, loaded, offli
 
 Refreshes WinGet sources, captures available-upgrade inventory, runs the general upgrade operation, and performs targeted retries where appropriate. It can include unknown versions, optionally include pinned packages or Microsoft Store sources, intentionally defers self-servicing packages such as App Installer, services Office Click-to-Run, detects pending reboot state, and writes normalized per-application before/after/failure telemetry plus a latest application-inventory file.
 
+Version 2.3.22 uses the shared x64 Acrobat and Reader cache and limits Remote Update Manager to other supported Adobe applications. The [optional Action1 handoff](Candidates/Action1/README.md) remains separate from scheduled maintenance.
+
 ### `04_Sunday_Lab_Application_Maintenance.ps1`
+
+Version 1.19.40 removes BitLocker enablement and recovery key backup from Sunday maintenance. Script 14 continues to report observations.
 
 Runs each major section independently so a child script's functions, strict mode, or `exit` cannot terminate the remaining workflow. Current sections are:
 
 1. Enables System Restore, initializes shadow-copy services, creates and verifies a restore point, and removes obsolete managed restore points.
-2. Maintains the SHARP driver, PaperCut Print Deploy, and `StudentSecurePrint` connection.
+2. Maintains the SHARP driver, PaperCut Print Deploy, and `ExampleQueue` connection.
 3. Detects Office products, migrates supported older perpetual/LTSC suites, and—only when Deep Freeze is installed—replaces Microsoft 365 Apps with Office LTSC 2024; verifies machine-wide activation.
-4. Configures Chrome Incognito at `CC-Student` sign-in on targeted `SSB-122-*`, `SSB-114*`, and `SSB-171*` computers, opening `https://www.compton.edu`. Chrome must already be installed; existing Winlogon/autologon settings are preserved.
+4. Configures Chrome Incognito at `ExampleStudent` sign-in on targeted `DEMO-762-*`, `DEMO-564*`, and `DEMO-972*` computers, opening `https://www.example.invalid`. Chrome must already be installed; existing Winlogon/autologon settings are preserved.
 5. Installs, enrolls, repairs, or verifies Elastic Agent for configured computer-name prefixes.
-6. Sets `https://www.compton.edu` as the Chrome, Edge, and Firefox homepage/startup page; suppresses Chrome sign-in/onboarding/default-browser prompts; applies a supported default-associations XML that makes Chrome the handler for HTTP, HTTPS, `.htm`, and `.html`.
+6. Sets `https://www.example.invalid` as the Chrome, Edge, and Firefox homepage/startup page; suppresses Chrome sign-in/onboarding/default-browser prompts; applies a supported default-associations XML that makes Chrome the handler for HTTP, HTTPS, `.htm`, and `.html`.
 7. Applies Adobe Reader/Acrobat machine policy that suppresses Pro trials, upsells, account sign-in, Document Cloud, cloud connectors, and first-run online experiences while preserving local PDF functions.
 8. Retains the embedded Honorlock installer for rollback/reference, but leaves it disabled because Group Policy owns deployment.
 9. Enables Windows Location Services for Stellarium on configured labs.
 10. Enforces the startup-app allowlist for existing users and Default User, and suppresses HP notification consumer popups without removing HP hardware-support components.
 11. Runs final Copilot cleanup after application maintenance so Copilot restored by Edge or other servicing is removed before inventory.
 
-Version 1.19.15 also disables and verifies RemoteAccess/IPv4 routing, applies targeted OneDrive startup/sign-in behavior while excluding MISAdmin profile changes, and configures retained Event Log capacity while thawed. Event Log registry limits can be repaired when the service/RPC API is unavailable; configuration alone does not prove retained-volume growth, which needs verification after a thawed restart.
+Version 1.19.15 also disables and verifies RemoteAccess/IPv4 routing, applies targeted OneDrive startup/sign-in behavior while excluding ExampleAdmin profile changes, and configures retained Event Log capacity while thawed. Event Log registry limits can be repaired when the service/RPC API is unavailable; configuration alone does not prove retained-volume growth, which needs verification after a thawed restart.
 
 The current startup allowlist contains `DWRCST.EXE`, `initialise.bat`, `OneDrive.exe`, `student.exe`, `teacher.exe`, and `RtkAudUService64.exe`. Non-allowlisted startup entries are disabled, not uninstalled.
 
 ### `05_Weekend_HP_Drivers_Update.ps1`
 
-Detects the hardware vendor and chooses the matching workflow. HP uses HPIA and HP CMSL; Dell uses Dell Command Update and verifies its supporting service and .NET Desktop Runtime. Normal scheduled operation permits safe unattended driver/application classes while BIOS, firmware, storage, chipset, controller, Intel RST, VMD, NVMe, and other boot-sensitive categories require explicit switches.
+Public defaults use local examples under `%ProgramFiles%\Example\DriverResources`. Stage only trusted packages and supply the correct paths before use. The script detects the hardware vendor and chooses the matching workflow. HP uses HPIA and HP CMSL; Dell uses Dell Command Update and verifies its supporting service and .NET Desktop Runtime. Normal scheduled operation permits safe unattended driver/application classes while BIOS, firmware, storage, chipset, controller, Intel RST, VMD, NVMe, and other boot-sensitive categories require explicit switches.
 
 Additional platform controls include:
 
 - Idempotently disabling HP BIOS Internet/network firmware updates through the supplied BCU/password resources.
-- Setting the AV-computer scheduled power-on policy, including HP models that expose separate integer hour/minute settings.
+- Scheduling Sunday and Monday power-on at 00:00 local firmware time for supported HP and Dell computers, including AV machines. Use `-AuditPowerOn` to inspect the schedule and `-PowerOnOnly` to limit changes to that schedule.
 - Verifying Dell BIOS wired Wake-on-LAN and physical Ethernet-adapter wake settings.
 - Removing orphaned HP management/support software, services, tasks, and inactive component-driver packages from Dell images while preserving printer, scanner, and active peripheral support.
 - Recording hardware, storage, Device Manager, installed-driver, driver-change, vendor-utility, update-selection, and failure telemetry.
@@ -155,160 +165,11 @@ Normal scheduled operation finishes existing pending work through the ordinary v
 
 ### `08_System_Repair.ps1`
 
-Runs detection-first repairs with disruptive operations controlled by switches. Major areas include DISM component-store detection/repair, SFC and CBS corruption extraction, volume scan/SpotFix/offline repair, SSD/NVMe SMART and reliability data, WMI, DNS/network reset options, RPC root-cause testing, Explorer crash/hang and shell-extension diagnostics, Search/Explorer cache repair, Action1 validation, SoftwareDistribution cleanup, and optional HP driver-only repair when CBS evidence supports it.
+Version 4.14.11 verifies online DISM and SFC repairs and reports unresolved corruption for technician review. Scheduled maintenance no longer invokes an n8n approval workflow, a WIM repair or an in-place upgrade. The separate component-store helper requires its own review.
 
-Component-store escalation is disabled by default. With `-AutoRepairOnDetection`, Script 08 first completes its ordinary online DISM/SFC workflow and repeats DISM/SFC verification. If corruption remains, escalation requires **both** `-AllowComponentStoreEscalation` and a matching, unexpired n8n approval. Missing approval, rejection, expiration, an unreadable key file, or a failed API lookup defers escalation. Once authorized, Script 08 invokes `Repair-Windows-ComponentStore.ps1`, which:
+The Sunday 06:15 queue slot uses `SystemRepairWeekly` with `-SundaySpotFix`. The launcher checks the slot and script version markers. Script 08 checks the maintenance window and volume state before attempting a repair, then records the result. Keep Script 08, the launcher and the registrar together.
 
-1. Verifies that Deep Freeze is either not installed or explicitly reports `Thawed`.
-2. Matches the installed Windows edition, architecture, and language to the correct `install.wim` index.
-3. Tries `DISM /RestoreHealth` with the matching WIM index and then Windows Update as an additional source.
-4. Runs SFC and a final DISM scan.
-5. If corruption remains, verifies that the expanded setup media is compatible, copies and hashes it locally, suspends BitLocker when necessary, records and disables Compton maintenance tasks, and launches Windows Setup in upgrade mode.
-6. Uses a SYSTEM startup task to verify DISM/SFC after Setup reboots and restores the maintenance tasks that were enabled before the repair.
-
-The in-place repair retains installed applications, user data, profiles, domain membership, and Windows settings. It refuses to launch when Deep Freeze is Frozen, its state cannot be verified, the media is older than the installed build, required setup files are missing, or free disk space is insufficient.
-
-Script 08 is also the sole cleanup owner. It consolidates old maintenance logs, prunes expired archives and Deep Freeze events, rotates oversized `Maintenance-Telemetry.ndjson`, cleans safe contents beneath `C:\Temp`, and removes retired HP BIOS staging. Reparse points and security-blocked targets are intentional skips rather than health warnings. Copilot removal remains an explicit `-AllowCopilotRemoval` fallback.
-
-#### n8n repair approval process
-
-The workflow connects endpoint repair telemetry in Elastic to a technician approval dashboard and an authenticated lookup API. Approving a request records a decision; it does not start repair remotely. Script 08 checks that decision when persistent corruption is detected again during its next eligible execution. In the current full task rotation this is normally Sunday at 08:00, within the launcher's Sunday 00:00–10:00 policy window. A targeted update preserves the endpoint's existing schedule.
-
-![Script 08 n8n workflow: request collection, approval lookup, dashboard, and decision handling](./docs/images/script08-repair-approval-workflow.png)
-
-[Open the workflow image at full size](./docs/images/script08-repair-approval-workflow.png).
-
-1. **Detect and repair normally.** Script 08 runs its online repair sequence and checks DISM/SFC again. A clean result needs no escalation approval.
-2. **Request approval when corruption remains.** Script 08 computes a SHA-256 fingerprint from the uppercase computer name, `WindowsInPlaceRepair`, and the sorted corruption signals. It looks up the exact computer/fingerprint pair. Without authorization, it emits `endpoint.remediation.approval_required` and a deferred `endpoint.remediation.result` event, and leaves escalation unstarted.
-3. **Collect requests.** The n8n schedule queries Elastic. The workflow normalizes each event and inserts only fingerprints absent from `script08_repair_approvals`. Each new row starts as `Pending`, with an expiration 14 days after the event's request timestamp.
-4. **Review and decide.** A technician opens the Basic Auth protected dashboard, enters their name, and selects Approve or Reject. The decision branch validates the form and checks that the matching row is still pending and unexpired before updating it.
-5. **Check again on the endpoint.** On the next run, Script 08 rechecks corruption and queries the approval API. It accepts only a Boolean `approved: true`, exact `Approved` status, matching computer and fingerprint, and a future `expiresAt`. All checks must pass along with the escalation switch.
-6. **Escalate in stages.** The helper tries the matching WIM source and, where applicable, Windows Update fallback. An in-place Windows repair is considered only if those stages leave corruption or fail in a way that permits escalation. Deep Freeze, media, disk-space, and other helper safeguards still apply.
-7. **Verify and report.** Script 08 publishes repair-result telemetry. A Setup handoff requiring reboot is recorded as `StartedRebootRequired`, not proof of a completed repair. The helper's SYSTEM startup task performs post-upgrade DISM/SFC verification and restores the previously enabled maintenance tasks.
-
-The fingerprint omits the run ID and timestamp so repeated reports of the same signals deduplicate. A change in the corruption signals changes the fingerprint and requires a matching decision for the new identity.
-
-##### Workflow branches and node responsibilities
-
-| Branch | Nodes and purpose |
-|---|---|
-| Request collection | `Schedule Trigger` → `Find Approval Requests` → `Normalize Approval Requests` → `Only New Fingerprints` → `Insert Pending Approval`. Read Elastic events, normalize the latest item per fingerprint, and insert new pending rows. |
-| Endpoint lookup | `Script 08 Approval Lookup` → `Validate Lookup Request` → `Lookup Request Valid` → `Get Approval Record` → `Evaluate Approval Status` → `Return Approval Status`. Invalid input uses `Reject Invalid Lookup`. |
-| Dashboard | `Script 08 Approval Dashboard` → `Get Pending Approvals` → `Build Approval Dashboard` → `Return Approval Dashboard`. Render pending rows or a visible empty-state page. |
-| Decision | `Script 08 Approval Decision` → `Validate Approval Decision` → `Approval Decision Valid` → `Get Pending Decision Record` → `Evaluate Decision Target` → `Decision Can Be Applied` → `Apply Approval Decision` → `Return to Approval Dashboard`. Invalid and stale requests use their rejection branches. |
-
-`Find Approval Requests` uses an authenticated POST to `logs-compton.maintenance-*/_search`. The collector queries the last 30 days, sorts newest first, and currently retrieves up to 100 events. Adjust collection frequency and result limits if the backlog can exceed that count. `maintenance_event.EventType` is mapped as `keyword`, so the exact term query uses that field directly:
-
-```json
-{
-  "size": 100,
-  "sort": [{ "@timestamp": { "order": "desc" } }],
-  "_source": [
-    "@timestamp",
-    "maintenance_event.RunId",
-    "maintenance_event.ComputerName",
-    "maintenance_event.ScriptVersion",
-    "maintenance_event.RemediationClass",
-    "maintenance_event.Fingerprint",
-    "maintenance_event.Status",
-    "maintenance_event.Reason",
-    "maintenance_event.Approval",
-    "maintenance_event.Repair",
-    "maintenance_event.Evidence"
-  ],
-  "query": {
-    "bool": {
-      "filter": [
-        { "term": { "maintenance_event.EventType": "endpoint.remediation.approval_required" } },
-        { "range": { "@timestamp": { "gte": "now-30d" } } }
-      ]
-    }
-  }
-}
-```
-
-`Only New Fingerprints` must check whether the fingerprint exists **across all statuses**, not just pending rows. Keep Always Output Data off for that insertion filter so an existing approved/rejected record is not inserted again. `Normalize Approval Requests` sets `repairOutcome` to `NotRun` and `corruptionStillPresent` to `true` for new requests.
-
-##### Data table and decision handling
-
-Select the **`script08_repair_approvals`** data table in every lookup, insert, dashboard, and decision data-table node.
-
-| Fields | Meaning |
-|---|---|
-| `fingerprint`, `computerName`, `runId` | Repair identity and originating execution. Fingerprints are 64 lowercase hexadecimal characters; computer names are normalized to uppercase. |
-| `requestStatus`, `requestedAt`, `lastSeenAt`, `expiresAt` | Request state and timestamps. New requests are pending and expire after 14 days from the request event. |
-| `decisionAt`, `decidedBy` | Technician decision audit. The submitted name is 2–100 characters. |
-| `reason`, `scriptVersion` | Displayed request evidence and emitting script version. |
-| `repairOutcome`, `failureDetail`, `corruptionStillPresent`, `consumedAt` | Fields reserved for repair lifecycle tracking; initial values do not establish the final repair result. |
-| `id`, `createdAt`, `updatedAt` | n8n-managed row metadata. |
-
-The decision lookup/update matches the fingerprint, computer name, and `Pending` status. The target evaluator rejects missing, stale, already-decided, or expired requests. Map only the decision's `requestStatus`, `decisionAt`, and `decidedBy` into the update. Do not overwrite identity/evidence fields with blank values or set `corruptionStillPresent` to false merely because approval was granted.
-
-The dashboard lists pending requests only, so an approved row disappears from that page. It remains in the table and can still return `approved: true` through the lookup API until expiration. This workflow currently does **not** consume approvals or automatically update table rows from repair-result events. Review final outcomes in Elastic/helper logs. Expired or rejected rows are not automatically renewed because deduplication checks all statuses; an administrator must manage a deliberate reapproval through the table/workflow. A pending row may remain visible after expiry, but the decision and endpoint expiry checks still prevent authorization.
-
-##### Webhooks, authentication, and browser responses
-
-Publish the workflow before using production URLs. The deployment uses the DNS host `n8n.compton.edu:5678`:
-
-| Method | Production URL | Authentication |
-|---|---|---|
-| GET | `http://n8n.compton.edu:5678/webhook/script08/approvals` | Basic Auth, `Script 08 Approval Administrator` credential. |
-| POST | `http://n8n.compton.edu:5678/webhook/script08/approval-decision` | The same administrator Basic Auth credential. |
-| GET | `http://n8n.compton.edu:5678/webhook/script08/approval-status` | Header Auth, `Script 08 Approval API` credential; header `x-compton-remediation-key`. |
-
-The lookup takes URL-encoded `computerName` and `fingerprint` query parameters and returns JSON with `approved`, `status`, identity, decision information, expiration, and reason. `NotFound` means the lookup succeeded but no matching record exists; it must return `approved: false`.
-
-Configure the dashboard webhook to **Using Respond to Webhook Node**. `Return Approval Dashboard` uses **Text**, body `{{ $json.html }}`, response code **200**, and header `Content-Type: text/html; charset=utf-8`. Enable Always Output Data on `Get Pending Approvals` so zero rows still reach the builder; the builder ignores the empty `{}` item and renders “No pending Script 08 repair approvals were found.”
-
-Forms and the **303** redirect after a decision must use the same DNS host as the dashboard. Build absolute URLs for the matching execution mode: `/webhook-test/` for a listening test execution and `/webhook/` for the published workflow. Do not mix the internal IP host with the DNS host. n8n's sandboxed HTML can submit `Origin: null`; the decision validation must retain its expected-host/referrer checks for that case rather than disabling request validation.
-
-Use a complete workflow test execution when checking HTML responses. Executing a single node or editing/pinning webhook output does not prove that the browser received an HTTP response. Test URLs need an active listener; an unregistered test endpoint or an unpublished production endpoint can return 404.
-
-##### Endpoint configuration and scheduled deployment
-
-Script 08 v4.9.2 reads the key on demand from **`\\filesvr\labscripts\Installers\approval-key.txt`**. Store only the API key in that file, matching the n8n Header Auth credential. No key is embedded in this repository. The script reads and trims the file; it does not create the file or change its permissions. The administrator manages share/file access separately. Validate access under SYSTEM, since an interactive administrator's access does not establish the computer account's access.
-
-| Script 08 parameter | Default |
-|---|---|
-| `ApprovalStatusUrl` | `http://n8n.compton.edu:5678/webhook/script08/approval-status` |
-| `ApprovalApiKeyPath` | `\\filesvr\labscripts\Installers\approval-key.txt` |
-| `ApprovalLookupTimeoutSeconds` | `15` seconds |
-| `ComponentStoreRepairScriptPath` | `\\filesvr\labscripts\Repair-Windows-ComponentStore.ps1` |
-| `ComponentStoreImagePath` | `\\filesvr\labscripts\Installers\25H2\sources\install.wim` |
-| `ComponentStoreSetupMediaPath` | `\\filesvr\labscripts\Installers\25H2` |
-| `ComponentStoreAdkPath` | `\\filesvr\labscripts\Installers\ADK\Deployment Tools` |
-
-The configured endpoint must be an absolute HTTP/HTTPS production `/webhook/script08/approval-status` URL with no preexisting query, fragment, or embedded credentials. Redirects are refused. An unavailable API/key, malformed response, identity mismatch, non-Boolean approval, or expired decision prevents escalation. The currently configured HTTP endpoint is intended for the protected deployment network; an HTTPS deployment can be supplied through `ApprovalStatusUrl`.
-
-Deploy Script 08 together with the updated launcher, task-registration script, and matching deployment manifest/checksums to the central package. Existing share-based distribution then installs the approved files on endpoints. Updating GitHub alone does not copy them to the deployment share or update a running n8n workflow.
-
-For an existing repair task, preview and apply only its action from an elevated Windows PowerShell session:
-
-```powershell
-Set-Location C:\Scripts
-.\Register-Tasks_SYSTEM.ps1 -SystemRepairOnly -WhatIf
-.\Register-Tasks_SYSTEM.ps1 -SystemRepairOnly
-```
-
-This mode accepts either `11. System Repair` (current package) or `12. System Repair` (older endpoint schedule), requires exactly one matching SYSTEM task, and preserves its triggers, settings, principal, and enabled state. It does not start the task. The direct action includes `-AutoRepairOnDetection -AllowComponentStoreEscalation`; Weekly repair leaves the Copilot fallback disabled, matching the supplied production registrar; Script 04 remains the recurring Copilot owner.
-
-A full reconciliation uses `Invoke-MaintenanceScript.ps1 -ActionId SystemRepairWeekly`, whose fixed child arguments contain those same two switches. The launcher continues enforcing maintenance policy/dependencies/locking and refuses an older Script 08 without the n8n approval integration. Registration also checks that integration before enabling the repair action.
-
-##### Validation and troubleshooting
-
-The October 8 validation covered a synthetic `TEST-COMPUTER` request: insertion, dashboard review, technician approval, authenticated lookup returning `approved: true`, deletion of the test row, and a subsequent `NotFound`/`approved: false` response. A SYSTEM-context lookup confirmed that the endpoint could retrieve the shared key and call the production API. No in-place repair was run during that test.
-
-| Symptom | Check |
-|---|---|
-| Empty dashboard | Pending rows may genuinely be absent or already approved. Verify the collector's Elastic results and the selected table. |
-| Blank page | Follow the entire execution through the builder and response node; verify the Text response body, content type, and empty-row output setting. |
-| 404 after submitting | Check published/listening mode, POST path, absolute form URL, and redirect URL. |
-| Decision takes the false branch | Inspect validation and target output: identity, allowed decision, technician name, trusted request origin/referrer, pending status, and expiry. |
-| `ApprovalLookupUnavailable` | Check DNS/connectivity, production endpoint, matching Header Auth key, and shared-file readability under SYSTEM without printing the key. |
-| `NotFound` | Confirm exact computer/fingerprint identity and that collection has inserted the request. This is a successful lookup with no authorization. |
-| Approved but escalation deferred | Recheck expiry, current fingerprint, repair switches, persistent corruption, and helper prerequisites. |
-
-Windows PowerShell parser and scheduled-task validation remain required for the final package; this repository update does not claim a real corruption repair or completed Windows Setup lifecycle test.
+Scripts 08 and 14 report Windows Installer usage. The Adobe cleanup path applies a guarded policy. Never use the size report alone to select cached MSI or MSP files for deletion.
 
 ### `09_Disable_Windows_Update_Services.ps1`
 
@@ -320,7 +181,9 @@ Selects domain-hierarchy or configured NTP behavior, repairs Windows Time startu
 
 ### `14_Endpoint_Health_Inventory.ps1`
 
-Version 1.10.2 adds `-InventoryOnly`: operational health and incremental selected system-error reporting refresh from a hostname/serial-bound full-inventory cache. Static/privileged weekly collectors retain their original observation time and cached status; periodic reporting does not rerun auditing setup, WinRM setup, Autopilot hash generation or software inventory. Seed the full cache while thawed before relying on frozen reporting. Registry auditing setup remains restricted to SSC* computers; its numeric policy query and registry ACL path handling are corrected. Domain policy can subsequently remove audit success, and a cached weekly auditing result does not prove live audit policy remains enabled.
+Version 1.19.9 adds Windows Installer cache size and installer event evidence. Full inventory, periodic reporting and four Monday verification tasks serve different purposes. A BitLocker observation alone does not prove that a recovery key is accessible in the tenant.
+
+Version 1.10.2 adds `-InventoryOnly`: operational health and incremental selected system-error reporting refresh from a hostname/serial-bound full-inventory cache. Static/privileged weekly collectors retain their original observation time and cached status; periodic reporting does not rerun auditing setup, WinRM setup, Autopilot hash generation or software inventory. Seed the full cache while thawed before relying on frozen reporting. Registry auditing setup remains restricted to DEMO* computers; its numeric policy query and registry ACL path handling are corrected. Domain policy can subsequently remove audit success, and a cached weekly auditing result does not prove live audit policy remains enabled.
 
 
 Collects one fault-tolerant weekly `endpoint.health` snapshot and separate events for findings, remediation candidates, and tracked software. Major inventory areas include:
@@ -346,6 +209,8 @@ Version 1.12.4 adds:
 - Deep Freeze Installed/DetectionStatus/evidence on software events (`endpoint.software` schema 1.2), allowing Office dashboards to select `DeepFreeze.Installed:true`. Existing historical documents are not rewritten.
 
 ### `15_Sunday_Update_Closeout.ps1`
+
+Version 1.1.13 checks live service evidence and filesystem readiness. Its `-VerifyOnly` switch is an operational closeout pass and can invoke other maintenance scripts.
 
 Version 1.1.7 retains the Sunday update passes and final service closeout, and adds a Secure Boot certificate coordinator invoked by Script 01. `-SecureBootAuditOnly` reports deployment status, a live firmware query, separately labeled registry evidence, BitLocker protection and Deep Freeze version without updating certificates or changing protection. A denied firmware query preserves the other evidence and reports `Updated_FirmwareQueryRestricted` when applicable; it cannot establish readiness or authorize remediation. Run audits as SYSTEM to match the maintenance execution context.
 
@@ -448,6 +313,8 @@ Keep the computer thawed through the single manual repair reboot and verificatio
 | 05 | `-IncludeBIOS` | Off. Permits BIOS/firmware update classes subject to remaining vendor checks; does not enable every boot-sensitive driver class. |
 | 05 | `-All` | Off. Broadens selection to all permitted vendor update classes, including BIOS/firmware and otherwise-blocked storage/chipset/controller classes. |
 | 05 | `-SkipAvAutoPowerOn` | Off. Skips the AV computer scheduled power-on configuration. |
+| 05 | `-AuditPowerOn` | Read the firmware schedule without changing it. |
+| 05 | `-PowerOnOnly` | Apply the supported two-day schedule without general driver maintenance. |
 | 08 | `-AutoRepairOnDetection` | Off. Enables the ordinary automatic repair workflow when faults are detected; separate disruptive-repair gates still apply. |
 | 08 | `-AllowWmiRepair` | **On**. Permits the WMI repair path when its detection/repair conditions are met. |
 | 08 | `-AllowNetworkReset` | Off. Permits network reset operations. |
@@ -460,7 +327,6 @@ Keep the computer thawed through the single manual repair reboot and verificatio
 | 08 | `-AllowExplorerHealthRepair` | **On**. Permits the Explorer health repair path. |
 | 08 | `-AllowSearchServiceRestart` | **On**. Permits Windows Search service restart when the workflow calls for it. |
 | 08 | `-AllowHpDriverRepairFromCbs` | Off. Permits HP driver-only repair when CBS evidence meets the script's conditions. |
-| 08 | `-AllowComponentStoreEscalation` | Off. Permits escalation after ordinary repair/verification fails; a matching unexpired n8n approval is also required. This switch alone is insufficient. |
 | 08 | `-AllowCopilotRemoval` | Off. Enables shared-module Copilot cleanup as a manual fallback; recurring ownership remains Script 04. |
 | 08 | `-AggressiveCleanup` | Off. Enables additional aggressive cleanup paths. |
 | 08 | `-ClearEventLogs` | Off. Enables event-log clearing; removes diagnostic history. |
@@ -530,15 +396,15 @@ The manifest lists each managed file's version and hash. The update utility vali
 
 The supplied "Watchguard" files are the **Reboot Recovery Watchdog**, not a WatchGuard firewall product. Runtime files belong at the root beside Script 00; the [`Reboot-Recovery-Watchdog`](./Reboot-Recovery-Watchdog) folder retains supporting tests and setup notes.
 
-- `Watch-RebootRecovery.ps1` 1.5.4 correlates three distinct completed Script 07 restarts within 30 minutes, excludes the normal Sunday 00:15–21:45 window, and uses durable per-computer SMB incident state with ownership checks, attempt limits, failed-incident latching, and a 24-hour completed-incident cooldown. Explicitly configured recovery can request one thaw restart, one Script 07 manual repair, and one final frozen restart. Missing state, telemetry, approved hashes, or freeze proof blocks automatic actions.
+- `Watch-RebootRecovery.ps1` 1.5.10 correlates three distinct completed Script 07 restarts within 30 minutes, excludes the normal Sunday 00:15–21:45 window, and uses durable per-computer SMB incident state with ownership checks, attempt limits, failed-incident latching, and a 24-hour completed-incident cooldown. Explicitly configured recovery can request one thaw restart, one Script 07 manual repair, and one final frozen restart. Missing state, telemetry, approved hashes, or freeze proof blocks automatic actions.
 - The supplied setting `AutomaticFreezeAfterVerifiedRepair=true` means verified recovery can automatically refreeze and restart. This differs from older bundled documentation claiming it always leaves the endpoint thawed. Ordinary Script 15 readiness still does not control the external freeze schedule.
 - Script 00 synchronizes runtime files and calls watchdog `-Deploy`; that mode enables recovery only after private configuration, thaw/state checks, and successful installation. Public copies have blank passwords, so deployment defers. Do not publish privately configured scripts.
-- Existing `ApprovedUpdaterHashes`, `ApprovedScript07Hashes`, and `ApprovedScript09Hashes` are retained, not silently expanded. Sanitization and future code changes alter hashes. Review the final production scripts and explicitly maintain these recovery trust pins before an attended pilot.
-- `Show-RecoveryNotice.ps1` displays recovery status without repairs/reboots; `RepairScreen.psm1` implements temporary repair display and restore behavior. Root `RepairScreen.psm1` has newer version metadata than the bundled supporting copy; they are documented as separate supplied files.
+- The watchdog compares required script hashes against the administrator-controlled deployment manifest. Regenerate the manifest from reviewed deployment files whenever the bytes change.
+- `Show-RecoveryNotice.ps1` displays recovery status without repairs/reboots; `RepairScreen.psm1` implements temporary repair display and restore behavior. The three runtime files in the support folder match the corresponding root copies.
 - `New-RebootRecoveryShare.ps1` sets up a dedicated Windows SMB share. The Linux `Configure-RecoveryShare.py` mentioned in the uploaded instructions was **not included**; obtain and review it separately if using Samba. Do not assume that deployment step is available here.
 - `Test-RebootRecoveryWatchdog.ps1` and `Test-RepairScreen.ps1` are isolated offline test helpers; `Preview-RepairScreen.ps1` is a manual display pilot. Their presence is not evidence of a successful Windows deployment.
 - `Collect-DeepFreezeDiagnostics.ps1` collects local service, driver, event and vendor evidence into a report/ZIP without changing freeze state or rebooting.
-- `Compton_Tech_Utils.ps1` is an interactive technician console with embedded maintenance components; it is not an additional scheduled maintenance task. Embedded files retain their own reviewed versions and verified hashes; updating a root script does not update that embedded bundle.
+- `Compton_Tech_Utils.ps1` 1.16.0 is an interactive console. Run `.\Compton_Tech_Utils.ps1 -VerifyOnly` to check all 11 readable dependencies offline. See the [download checks](PUBLIC-CHANGES.md#download-checks) before testing vendor access.
 - `Add-DellAHCIPreflightToBootWim.ps1` prepares deployment media with guarded Dell RAID-to-AHCI preflight and offline image servicing; it is not an endpoint repair task.
 - `Set-Dell-BIOS-Settings.ps1` provides direct-CIM Dell BIOS power configuration/audit. `Check-ADPasswordExpiry.ps1` is an administrative AD password-expiry query helper.
 
@@ -560,7 +426,7 @@ The supplied "Watchguard" files are the **Reboot Recovery Watchdog**, not a Watc
 | 05:00 | 08. Force Reboot Install Updates | `07_Force_Reboot_Install_Updates.ps1` |
 | 05:30 | 09. Weekend Windows Updates - 2nd Pass | `06_Weekend_Windows_Updates.ps1` |
 | 06:05 | 11. Force Reboot Install Updates 2 | `07_Force_Reboot_Install_Updates.ps1` |
-| 06:15 | 12. System Repair | `08_System_Repair.ps1 -AutoRepairOnDetection -AllowComponentStoreEscalation` |
+| 06:15 | 12. System Repair | `SystemRepairWeekly -QueueSlot 0615 -SundaySpotFix` through the launcher |
 | 07:00 | 13. Force Reboot Install Updates 3 | `07_Force_Reboot_Install_Updates.ps1` |
 | 08:00 | 14. Endpoint Health Inventory | `14_Endpoint_Health_Inventory.ps1` |
 | 18:00 | 15. Sunday Update Closeout - 1st Pass | `15_Sunday_Update_Closeout.ps1` |
@@ -574,21 +440,19 @@ Additional managed triggers:
 |---|---|
 | Every four hours | `10_Sync_System_Time.ps1` |
 | Monday–Saturday at 00:00/04:00/08:00/12:00/16:00/20:00, up to 10 minutes random delay | `14A. Endpoint Health Refresh Every 4 Hours` → fixed `EndpointHealthInventoryPeriodic` action → Script 14 `-InventoryOnly` |
-| At system startup on Sundays | `Register-Tasks_SYSTEM.ps1 -SundayWifiReconnect` checks Ethernet, requests the saved CC-IOT profile if needed, and logs share reachability to `C:\Logs\Sunday-WiFi-Reconnect.log`. |
+| At system startup on Sundays | `Register-Tasks_SYSTEM.ps1 -SundayWifiReconnect` checks Ethernet, requests the saved EXAMPLE-WIFI profile if needed, and logs share reachability to `C:\Logs\Sunday-WiFi-Reconnect.log`. |
 | At system startup | `07_Force_Reboot_Install_Updates.ps1 -StartupResume` |
+| Monday at 03:00, 03:30, 04:00 and 04:30 | Script 14 verifies Windows, applications and boot state, then publishes the results. |
 | Monday at 7:00 AM, with run-after-missed-start | `16_Check_Deep_Freeze_Status.ps1` |
 
-Task start times are fixed and do not prove that the previous task has finished. Use telemetry to monitor duration and overlap.
+Scheduled times identify queue slots. Check launcher and child telemetry to verify the actual start, completion and outcome.
 
-### October 15 production schedule integration
+### Queue and closeout behavior
 
-The production timetable supplied in registrar v1.8 is retained in registrar v4.14.2, retaining the existing fixed-action launcher, drift checks, legacy task cleanup, repair approval checks, and startup-resume task. Sunday tasks have run-after-missed-start disabled; Monday's `16. Deep Freeze Audit` retains it. Obsolete names from the previous repository timetable are removed during reconciliation so old application, repair, inventory, or Deep Freeze tasks do not run alongside replacements.
+Registrar 4.16.6 checks the launcher and inventory parameters and reconciles the four Monday tasks. The fixed actions in launcher 2.3.13 determine which scripts and arguments a scheduled task may run.
 
 The final verification task retains the supplied name `10. Disable Windows Update Services`, but its action is Script 15 `-VerifyOnly` at 20:30. It can still request a reboot and only disables services after clean verification. The 08:00 inventory is a morning snapshot; evening readiness comes from Script 15 telemetry.
 
-Policy v1.1.0 removes retired Scripts 04/11/12/13 entries, explicitly covers active Script 04, and permits Script 15 starts on Sunday from 18:00 through 20:45. Scripts 01/06/07/09 also have a Sunday 20:45 policy end to match their evening use. Script 15 independently rejects operations at or after 20:45. Updater and Edge remediation have explicit policy exemptions matching the previous missing-entry behavior; remediation still requires its fixed action and finding metadata. The launcher rechecks the window after acquiring either execution mutex; it serializes Script 15 passes separately from ordinary maintenance to avoid nested updater locking.
-
-`SystemRepairWeekly` uses `-AutoRepairOnDetection -AllowComponentStoreEscalation`, matching the supplied production task. Copilot removal remains an explicit manual fallback and is owned by Script 04 in recurring maintenance. The supplied unrestricted legacy launcher was not substituted for the fixed-action launcher, because it does not accept `-ActionId` and would break existing repository-registered tasks.
 
 Script 07 ordinary scheduled/startup mode now requires Sunday 01:00–20:45 local time, including countdown completion, and verifies Deep Freeze is thawed. Its explicit `-Force` manual repair runs on any day but requests only one reboot followed by verification. Preservation of servicing-only mode across the ordinary state machine remains follow-up work. Script 15 serializes its own invocations through the launcher, but its direct child operations do not participate in the ordinary global maintenance mutex. Confirm the external thaw/freeze window and pilot the complete schedule on Windows; registering tasks does not start them.
 
@@ -597,8 +461,8 @@ Script 07 ordinary scheduled/startup mode now requires Sunday 01:00–20:45 loca
 1. Update and test files in a controlled staging location.
 2. Run `Test-AllMaintenanceScripts.ps1` with 64-bit Windows PowerShell 5.1.
 3. Run any applicable functional tests, including telemetry concurrency when framework logging changes.
-4. Copy approved files to the protected production deployment share and keep the fallback synchronized.
-5. Run `Update-DeploymentManifest.ps1` after every managed-file change.
+4. Restore protected environment settings in the isolated staging copy. Keep the optional `Candidates` folder out of deployment.
+5. Rebuild `DeploymentManifest.json` from reviewed staged files. Verify every hash before publishing the approved set to the protected primary and fallback shares.
 6. Pilot Script 00 on one endpoint and verify hashes, rollback behavior, task reconciliation, and latest JSON.
 7. Confirm retired scripts/tasks were removed and Script 04 sections reflect the intended production switches.
 8. Validate Elastic ingestion and current-state dashboards before broad deployment.
@@ -637,7 +501,7 @@ Script 08 owns retention and consolidation so cleanup behavior is not duplicated
 ## Security considerations
 
 - Restrict write access to the production deployment share, `C:\Scripts`, manifests, policies, modules, and scheduled tasks.
-- Keep Autologon credentials, Elastic enrollment tokens, Dell TechDirect credentials, BIOS passwords, and the Script 08 approval API key out of the public repository. Site-specific Script 08 paths and the supplied workflow image document this deployment; review those settings before reuse elsewhere.
+- Keep Wi-Fi, autologon, enrollment, Deep Freeze, firmware, API and warranty credentials outside Git. Use secured configuration in the deployment environment.
 - The public copy must contain blank or placeholder credential values.
 - Base64 is obfuscation, not encryption.
 - Require parser validation and manifest regeneration before deployment.
@@ -667,8 +531,8 @@ The following files are retained under [`Retired`](./Retired) for history only. 
 
 - Updater 4.12.0 fetches and verifies the current task registrar from the active share after synchronization and any self-relaunch. It reconciles tasks even when all files are current, then verifies the updater, Sunday application maintenance, and health inventory actions. Both direct script actions and the fixed launcher ActionIds are supported.
 - The existing registrar 4.12.0 is retained: Sunday application maintenance runs at 02:00 and endpoint health inventory at 09:00. Unrelated tasks and repair approval safeguards are preserved.
-- Profile cleanup 2.5.1 removes only ForceAutoLogon when enabled CC-Students autologon is detected; other autologon values are preserved.
-- Sunday application maintenance 1.18.0 replaces managed Edge startup with Chrome Incognito for CC-Student in SSB-122-*, SSB-114*, and SSB-171*. Chrome opens https://www.compton.edu; Chrome must already be installed.
+- Profile cleanup 2.5.1 removes only ForceAutoLogon when enabled ExampleStudents autologon is detected; other autologon values are preserved.
+- Sunday application maintenance 1.18.0 replaces managed Edge startup with Chrome Incognito for ExampleStudent in DEMO-762-*, DEMO-564*, and DEMO-972*. Chrome opens https://www.example.invalid; Chrome must already be installed.
 - Time synchronization 2.0.11 ensures Netlogon is Automatic and Running on domain-joined computers before synchronization.
 - Public deployment settings remain sanitized, and the Elastic enrollment section remains disabled until configured for production. Generate a production manifest after restoring site configuration; public hashes apply to repository bytes only.
 - Fix-Old-00-Script.ps1 is a temporary deployment aid and is excluded from this repository update.
@@ -693,7 +557,7 @@ The following files are retained under [`Retired`](./Retired) for history only. 
 
 ## October 16, 2026 endpoint reporting and Secure Boot pilot (package 3.0.20)
 
-- Synchronizes supplied Scripts 01 2.8.8, 02 2.5.22, 14 1.10.2, 15 1.1.2, launcher 2.3.2, registrar 4.14.0 and policy 1.3.0. Both uploaded Script 02 copies were identical; its manual `hr-ib2130` exclusion is preserved and runtime telemetry version is aligned to 2.5.22.
+- Synchronizes supplied Scripts 01 2.8.8, 02 2.5.22, 14 1.10.2, 15 1.1.2, launcher 2.3.2, registrar 4.14.0 and policy 1.3.0. Both uploaded Script 02 copies were identical; its manual `ExampleStaff` exclusion is preserved and runtime telemetry version is aligned to 2.5.22.
 - Retains the repository updater 4.12.2 implementation: the supplied same-version updater omitted the existing component-store repair-helper approval and closeout task verification, so those repository safeguards are preserved.
 - Periodic reporting runs Monday–Saturday without changing the Sunday timetable. The launcher correlation-state fix avoids colliding with its validated input parameter.
 - Secure Boot remediation lists remain empty. An encrypted updated endpoint passed the SYSTEM audit and its `AlreadyUpdated`/firmware-verified/BitLocker-On event was observed in Elastic. This validates audit/reporting only; update, suspension, restart, protection-resume and frozen-boot remediation still require an attended pilot.

@@ -1,7 +1,19 @@
 ﻿# TechConsoleForcePatch: 1.0.0
 # ScriptName: 05_Weekend_HP_Drivers_Update.ps1
-# ScriptVersion: 3.4.14
-# LastUpdated: 2026-12-11
+# ScriptVersion: 3.4.15
+# LastUpdated: 2026-12-21
+#requires -Version 5.1
+#requires -RunAsAdministrator
+# ChangeLog: v3.4.15 schedules Sunday and Monday ONLY at 00:00 local BIOS time
+# on all supported HP and Dell computers including AV. No extra wake days.
+# -AuditPowerOn (alias -WhatIf) inspects the schedule only. No firmware writes,
+# driver maintenance, password changes, or published logs. HP uses a temporary export.
+# -PowerOnOnly applies the schedule only and publishes separate diagnostics.
+# Normal scheduled runs retain BIOS setup protection, WOL and driver maintenance.
+# -SkipAvAutoPowerOn remains an explicit AV opt-out. -Force cannot bypass safety checks.
+# Use the matching Set-Dell-BIOS-Settings.ps1. No BIOS update flag is required.
+# Exit 0 completed or frozen deferral, 1 run error, 2 unresolved issues,
+# 4 reporting failure. Read BiosAutoPowerOn.Compliant for the actual schedule.
 # Purpose: Weekend vendor driver update script with clean HP + Dell support,
 #          HP-only HPCMSL maintenance after vendor detection,
 #          YAML logging, colored output,
@@ -36,6 +48,7 @@
 #            v3.4.3 fixes HP BCU AV scheduled-power-on configuration formatting by
 #            indenting option/integer values and validating the generated REPSET file.
 
+# Public defaults refer to local example resources only. Supply verified paths for the target environment.
 [CmdletBinding()]
 param([string]$WorkingRoot = 'C:\Temp\DriverUpdates',
     [string]$YamlLogFolder = 'C:\Logs',
@@ -43,19 +56,20 @@ param([string]$WorkingRoot = 'C:\Temp\DriverUpdates',
     [switch]$IncludeBIOS,
     [switch]$All,
     [switch]$SkipAvAutoPowerOn,
-    [string]$HpBiosConfigShare = '\\SERVER\DeploymentShare\HP_Bios_Config',
-    [string]$DellCommandConfigureShare = '\\SERVER\DeploymentShare\Dell\Command Configure',
-    [string]$HpiaSourceFolder = '\\SERVER\DeploymentShare\HPImageAssistant',
-    [string]$HpiaInstallerSharePath = '\\SERVER\DeploymentShare\HPImageAssistant.exe',
+    [string]$HpBiosConfigShare = "$env:ProgramFiles\Example\DriverResources\Firmware\HP",
+    [string]$DellCommandConfigureShare = "$env:ProgramFiles\Example\DriverResources\Firmware\Dell",
+    [string]$HpiaSourceFolder = "$env:ProgramFiles\Example\DriverResources\HPIA",
+    [string]$HpiaInstallerSharePath = "$env:ProgramFiles\Example\DriverResources\HPImageAssistant.exe",
     [string]$HpiaInternetLandingPage = 'https://ftp.ext.hp.com/pub/caps-softpaq/cmit/HPIA.html',
     [string]$LocalHpiaFolder = 'C:\ProgramData\Example\HPImageAssistant',
-    [string]$DellCommandUpdateSharePath = '\\SERVER\DeploymentShare\Dell-Command-Update-Windows-Universal-Application.exe',
-    [string]$DotNetDesktopRuntimeSharePath = '\\SERVER\DeploymentShare\windowsdesktop-runtime-8.0.25-win-x64.exe',
+    [string]$DellCommandUpdateSharePath = "$env:ProgramFiles\Example\DriverResources\DellCommandUpdate.exe",
+    [string]$DotNetDesktopRuntimeSharePath = "$env:ProgramFiles\Example\DriverResources\windowsdesktop-runtime-8.0.25-win-x64.exe",
     [string]$DotNetDesktopRuntimeInternetUrl = 'https://aka.ms/dotnet/8.0/windowsdesktop-runtime-win-x64.exe',
-    [string]$DellCommandUpdateWingetId = 'Dell.CommandUpdate.Universal'
-,
+    [string]$DellCommandUpdateWingetId = 'Dell.CommandUpdate.Universal',
     [switch]$Force,
-    [string]$DellBiosSettingsScript = '\\SERVER\DeploymentShare\Set-Dell-BIOS-Settings.ps1'
+    [string]$DellBiosSettingsScript = "$env:ProgramFiles\Example\DriverResources\Set-Dell-BIOS-Settings.ps1",
+    [Alias('WhatIf')][switch]$AuditPowerOn,
+    [switch]$PowerOnOnly
 )
 
 Set-StrictMode -Version Latest
@@ -65,7 +79,7 @@ $ErrorActionPreference = 'Stop'
 # Script metadata
 # -----------------------------
 $script:ScriptName        = '05_Weekend_HP_Drivers_Update.ps1'
-$script:ScriptVersion     = '3.4.14'
+$script:ScriptVersion     = '3.4.15'
 $script:StartTime         = Get-Date
 $script:RunFailures       = New-Object System.Collections.Generic.List[string]
 $script:InstalledList     = New-Object System.Collections.Generic.List[string]
@@ -96,7 +110,7 @@ $script:BaselinePath       = Join-Path $script:BaselineFolder '05_Hardware_Basel
 $script:TelemetryNdjson    = Join-Path $YamlLogFolder 'Maintenance-Telemetry.ndjson'
 $script:LatestTelemetry    = Join-Path $YamlLogFolder '05_Weekend_HP_Drivers_Update.latest.json'
 $script:OldLogsFolder       = Join-Path $YamlLogFolder 'Old Logs'
-$script:RunTimestamp        = Get-Date -Format 'yyyy-MM-dd_HHmmss'
+$script:RunTimestamp        = (Get-Date -Format 'yyyy-MM-dd_HHmmss_fff')+'-'+$script:RunId.Substring(0,8)
 $script:TextLogPath         = Join-Path $YamlLogFolder ("{0}-05_Weekend_HP_Drivers_Update-{1}.log" -f $script:ComputerName, $script:RunTimestamp)
 $script:TextLogStagingRoot  = 'C:\Temp\Example-Script05-Logs'
 $script:WorkingTextLogPath  = Join-Path $script:TextLogStagingRoot ([System.IO.Path]::GetFileName($script:TextLogPath))
@@ -108,7 +122,234 @@ $script:HPIAInstallExitCode   = $null
 $script:DellConfigureExitCode = $null
 $script:DellScanExitCode      = $null
 $script:DellApplyExitCode     = $null
-$script:AvAutoPowerOn = [pscustomobject]@{ Status = 'NotRun'; Time = '00:00'; Days = 'Sunday,Monday,Tuesday,Wednesday,Thursday,Friday'; Vendor = $null; Message = $null }
+$script:AuditSchedule=[bool]$AuditPowerOn
+$script:RunMode=if ($AuditPowerOn) { 'AuditPowerOn' } elseif ($PowerOnOnly) { 'PowerOnOnly' } else { 'Maintenance' }
+$script:WorkBase=$WorkingRoot
+$script:OwnedWorkPath=$null
+$script:PowerBcu=$null
+$script:ReportingFailure=$null
+$script:TextPublished=$false
+$script:CollectedBefore=$false
+$script:ComparedAfter=$false
+$script:HelperCalled=$false
+$script:OmitSchedule=$false
+$script:ScheduleStarted=$false
+$script:DellBiosHelperExitCode=$null
+$script:DellBiosHelperVersion=$null
+$script:FreezeState='Unchecked'
+$script:FreezeNote=$null
+$script:RebootRequired=$false
+if ($PowerOnOnly) {
+    $script:LatestTelemetry=Join-Path $YamlLogFolder '05_BiosPowerOn.latest.json'
+    $script:TextLogPath=Join-Path $YamlLogFolder ("{0}-05_PowerOnOnly-{1}.log" -f $script:ComputerName,$script:RunTimestamp)
+    $script:WorkingTextLogPath=Join-Path $script:TextLogStagingRoot ([IO.Path]::GetFileName($script:TextLogPath))
+}
+
+# Fixed, local firmware policy. The real-time clock belongs to the workstation.
+function New-PowerOnRecord {
+    param([string]$Vendor)
+    return [pscustomobject][ordered]@{
+        Status='NotRun'; Vendor=$Vendor; Time='00:00'; Days='Sunday,Monday'
+        Clock='LocalBIOS'; Backend=$null; Compliant=$null; Attempted=$false
+        BeforeDays=$null; BeforeTime=$null; BeforeMode=$null
+        ObservedDays=$null; ObservedTime=$null; ObservedMode=$null
+        SundayEnabled=$null; MondayEnabled=$null; CheckedUtc=$null
+        Message=$null
+    }
+}
+
+function New-PowerReading {
+    param([string]$Mode,[int]$Hour,[int]$Minute,[System.Collections.IDictionary]$Days)
+    if ($Hour -lt 0 -or $Hour -gt 23 -or $Minute -lt 0 -or $Minute -gt 59) { throw 'Invalid BIOS clock values.' }
+    $on=@(
+        foreach ($day in 'Sunday','Monday','Tuesday','Wednesday','Thursday','Friday','Saturday') {
+            if (!$Days.Contains($day) -or $Days[$day] -isnot [bool]) { throw "No unambiguous $day BIOS value." }
+            if ($Days[$day]) { $day }
+        }
+    )
+    $time='{0:00}:{1:00}' -f $Hour,$Minute
+    $names=$on -join ','
+    return [pscustomobject]@{
+        Mode=$Mode; Time=$time; Days=$names; Sun=$Days.Sunday; Mon=$Days.Monday
+        Match=($Mode -eq 'SelectDays' -and $time -eq '00:00' -and $names -eq 'Sunday,Monday')
+    }
+}
+
+function Set-PowerObservation {
+    param($Record,$Reading,[switch]$Before)
+    if ($Before) {
+        $Record.BeforeDays=$Reading.Days
+        $Record.BeforeTime=$Reading.Time
+        $Record.BeforeMode=$Reading.Mode
+        return
+    }
+    $Record.ObservedDays=$Reading.Days
+    $Record.ObservedTime=$Reading.Time
+    $Record.ObservedMode=$Reading.Mode
+    $Record.SundayEnabled=$Reading.Sun
+    $Record.MondayEnabled=$Reading.Mon
+    $Record.CheckedUtc=[datetime]::UtcNow.ToString('o')
+    $Record.Compliant=$Reading.Match
+    if (!$Reading.Match) { $Record.Status='NeedsChanges' }
+    elseif ($Record.Attempted) { $Record.Status='Configured' }
+    else { $Record.Status='AlreadyCompliant' }
+}
+
+function Clear-PowerObservation {
+    param($Record)
+    foreach ($field in 'ObservedDays','ObservedTime','ObservedMode','SundayEnabled','MondayEnabled','CheckedUtc','Compliant') {
+        $Record.$field=$null
+    }
+    $Record.Status='Unverified'
+}
+
+function Get-DellPowerFields {
+    # Put the two required days before the deselections. Never leave a zero-day plan.
+    return [ordered]@{
+        AutoOn='SelectDays'; AutoOnHr='0'; AutoOnMn='0'
+        AutoOnSun='Enabled'; AutoOnMon='Enabled'; AutoOnTue='Disabled'
+        AutoOnWed='Disabled'; AutoOnThur='Disabled'; AutoOnFri='Disabled'; AutoOnSat='Disabled'
+    }
+}
+
+function ConvertTo-DellSetting {
+    param([string]$Name,[AllowNull()]$Value)
+    if ($null -eq $Value) { return '' }
+    $word=([string]$Value).Trim()
+    if ($Name -in 'AutoOnHr','AutoOnMn' -and $word -match '^\d{1,2}$') { return [string]([int]$word) }
+    if ($word -match '^Enabled?$') { return 'Enabled' }
+    if ($word -match '^Disabled?$') { return 'Disabled' }
+    if ($word -match '^Select\s*Days$') { return 'SelectDays' }
+    return $word
+}
+
+function Get-DellCimAttributes {
+    param([System.Collections.IDictionary]$Wanted)
+    $map=@{}
+    foreach ($class in 'EnumerationAttribute','IntegerAttribute') {
+        $rows=@(Get-CimInstance -Namespace 'root\dcim\sysman\biosattributes' -ClassName $class -OperationTimeoutSec 20 -ErrorAction Stop)
+        foreach ($item in $rows) {
+            $name=[string]$item.AttributeName
+            if ($name -in 'AutoOnThu','AutoOnThurs') { $name='AutoOnThur' }
+            if (!$Wanted.Contains($name)) { continue }
+            if ($map.ContainsKey($name)) { throw "Ambiguous Dell BIOS attribute $name." }
+            $map[$name]=$item
+        }
+    }
+    return $map
+}
+
+function Read-DellPower {
+    param([hashtable]$Attributes)
+    $values=@{}
+    $days=[ordered]@{}
+    foreach ($name in (Get-DellPowerFields).Keys) {
+        if (!$Attributes.ContainsKey($name)) { throw "Missing Dell BIOS attribute $name." }
+        $values[$name]=ConvertTo-DellSetting $name $Attributes[$name].CurrentValue
+        if (!$values[$name]) { throw "Empty Dell BIOS attribute $name." }
+    }
+    if ($values.AutoOnHr -notmatch '^\d{1,2}$' -or $values.AutoOnMn -notmatch '^\d{1,2}$') {
+        throw 'Invalid Dell AutoOn hour or minute.'
+    }
+    foreach ($day in 'Sunday','Monday','Tuesday','Wednesday','Thursday','Friday','Saturday') {
+        $key=if ($day -eq 'Thursday') { 'AutoOnThur' } else { 'AutoOn'+$day.Substring(0,3) }
+        if ($values[$key] -notin 'Enabled','Disabled') { throw "Unknown Dell $key selection." }
+        $days[$day]=($values[$key] -eq 'Enabled')
+    }
+    return New-PowerReading $values.AutoOn ([int]$values.AutoOnHr) ([int]$values.AutoOnMn) $days
+}
+
+function Get-VendorFreezeState {
+    # Query only. Never initiate a thaw, change the schedule or request a restart.
+    try {
+        $folders=@("$env:ProgramFiles\Faronics\Deep Freeze","$env:SystemDrive\Program Files (x86)\Faronics\Deep Freeze")
+        $files=@("$env:WINDIR\SysWOW64\DFC.exe","$env:WINDIR\System32\DFC.exe") + @(
+            foreach ($folder in $folders) { "$folder\Install C-0\DFC.exe"; "$folder\DFC.exe" }
+        )
+        foreach ($file in $files) {
+            if (!(Test-Path -LiteralPath $file -PathType Leaf -ErrorAction Stop)) { continue }
+            $info=[Diagnostics.ProcessStartInfo]::new()
+            $info.FileName=$file
+            $info.Arguments='get /ISFROZEN'
+            $info.UseShellExecute=$false
+            $info.CreateNoWindow=$true
+            $proc=[Diagnostics.Process]::Start($info)
+            try {
+                if (!$proc.WaitForExit(8000)) {
+                    try { $proc.Kill() } catch { }
+                    throw 'DFC status check timed out.'
+                }
+                switch ($proc.ExitCode) {
+                    0 { return 'Thawed' }
+                    1 { return 'Frozen' }
+                    default { throw "Unexpected DFC status $($proc.ExitCode)." }
+                }
+            } finally { $proc.Dispose() }
+        }
+        # Do not equate a missing command with an unprotected machine.
+        $pattern='DeepFrz|DfDisk|FarDisk|DFVol|DFServ|Deep\s*Freeze'
+        foreach ($class in 'Win32_SystemDriver','Win32_Service') {
+            $list=@(Get-CimInstance -ClassName $class -OperationTimeoutSec 15 -ErrorAction Stop)
+            if (!$list.Count) { throw "No results for $class." }
+            foreach ($entry in $list) {
+                if ("$($entry.Name) $($entry.DisplayName) $($entry.PathName)" -match $pattern) {
+                    throw "Deep Freeze component $($entry.Name) is present without DFC."
+                }
+            }
+        }
+        foreach ($entry in (Get-ChildItem -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Services' -ErrorAction Stop)) {
+            if ($entry.PSChildName -match $pattern) { throw 'Deep Freeze service registration found without DFC.' }
+        }
+        foreach ($entry in (Get-ChildItem -LiteralPath "$env:WINDIR\System32\drivers" -Filter '*.sys' -ErrorAction Stop)) {
+            if ($entry.Name -match $pattern) { throw 'Deep Freeze driver found without DFC.' }
+        }
+        foreach ($folder in $folders) {
+            if (Test-Path -LiteralPath "$folder\Install C-0\FrzState2k.exe" -ErrorAction Stop) {
+                throw 'Deep Freeze installation found without DFC.'
+            }
+        }
+        return 'NotInstalled'
+    } catch {
+        $script:FreezeNote=$_.Exception.Message
+        return 'Unknown'
+    }
+}
+function Write-JsonAtomically {
+    param([Parameter(Mandatory)][string]$Path,[Parameter(Mandatory)][string]$Json)
+    # Prepare a complete file on the same volume. Do not delete a good snapshot before replacement.
+    $file = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path)
+    $tmp = $file + '.' + [guid]::NewGuid().ToString('N') + '.tmp'
+    try {
+        $bytes = [Text.Encoding]::UTF8.GetBytes($Json)
+        $stream = [IO.File]::Open($tmp,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None)
+        try { $stream.Write($bytes,0,$bytes.Length); $stream.Flush($true) }
+        finally { $stream.Dispose() }
+        if ([IO.File]::ReadAllText($tmp) -cne $Json) { throw "Snapshot read-back failed for $Path." }
+        if ([IO.File]::Exists($file)) {
+            [IO.File]::Replace($tmp,$file,[System.Management.Automation.Language.NullString]::Value)
+        } else { [IO.File]::Move($tmp,$file) }
+    } finally { if ([IO.File]::Exists($tmp)) { [IO.File]::Delete($tmp) } }
+}
+
+function Write-VendorTelemetryLine {
+    param([Parameter(Mandatory)][string]$Path,[Parameter(Mandatory)][string]$JsonLine)
+    # A void-returning framework is valid. Explicit rejection must stop the associated checkpoint.
+    $responses = @(Write-MaintenanceTelemetryLine -Path $Path -JsonLine $JsonLine -ErrorAction Stop)
+    foreach ($response in $responses) {
+        if ($null -eq $response) { continue }
+        if ($response -is [bool] -and -not $response) { throw 'The maintenance framework rejected the telemetry append.' }
+        if ($response -is [Collections.IDictionary]) {
+            if ($response.Contains('Success') -and $false -eq $response['Success']) { throw 'Telemetry append failed.' }
+        } elseif ($response.PSObject.Properties['Success'] -and $false -eq $response.Success) {
+            throw 'Telemetry append failed.'
+        }
+    }
+}
+
+
+$script:BiosAutoPowerOn=New-PowerOnRecord ''
+$script:AvAutoPowerOn=New-PowerOnRecord ''
+$script:AvAutoPowerOn.Status='Skipped'
 $script:HpNetworkBiosUpdate = [pscustomobject]@{
     Status      = 'NotRun'
     SettingName = $null
@@ -142,11 +383,6 @@ $script:DellHpCleanup = [pscustomobject]@{
 # -----------------------------
 # Logging helpers
 # -----------------------------
-# Load the shared framework from the same directory as this script.
-$MaintenanceFrameworkPath = 'C:\Scripts\Maintenance.Framework.psm1'
-Import-Module -Name $MaintenanceFrameworkPath -Force -DisableNameChecking -ErrorAction Stop
-$MaintenanceConfig = Initialize-MaintenanceEnvironment -ScriptRoot 'C:\Scripts' -LogRoot 'C:\Logs'
-
 function Move-PreviousScriptLogs {
     [CmdletBinding()]
     param()
@@ -164,8 +400,7 @@ function Move-PreviousScriptLogs {
     $patterns = @(
         '*-05_Weekend_HP_Drivers_Update-*.log',
         '05_Weekend_HP_Drivers_Update.log',
-        '*-05_Weekend_Vendor_Drivers_Update-*.yml',
-        '05_Weekend_HP_Drivers_Update.latest.json'
+        '*-05_Weekend_Vendor_Drivers_Update-*.yml'
     )
 
     $files = foreach ($pattern in $patterns) {
@@ -229,6 +464,7 @@ function Write-Log {
         default { Write-Host $line }
     }
 
+    if ($script:AuditSchedule -or !$ready) { return }
     try {
         if (-not (Test-Path -LiteralPath $script:TextLogStagingRoot -PathType Container)) {
             New-Item -Path $script:TextLogStagingRoot -ItemType Directory -Force | Out-Null
@@ -237,6 +473,7 @@ function Write-Log {
         Add-Content -LiteralPath $script:WorkingTextLogPath -Value $line -Encoding UTF8 -ErrorAction Stop
     }
     catch {
+        $script:ReportingFailure="Cannot append to staging text log."
         Write-Warning ("Failed to write staging text log '{0}': {1}" -f $script:WorkingTextLogPath, $_.Exception.Message)
     }
 }
@@ -246,6 +483,7 @@ function Publish-CompletedTextLog {
     param()
 
     if (-not (Test-Path -LiteralPath $script:WorkingTextLogPath -PathType Leaf)) {
+        $script:ReportingFailure="Missing staged text log."
         Write-Warning ("Completed script 05 staging log was not found: {0}" -f $script:WorkingTextLogPath)
         return
     }
@@ -263,9 +501,11 @@ function Publish-CompletedTextLog {
             -Force `
             -ErrorAction Stop
 
+        $script:TextPublished=$true
         Write-Host ("Published completed script 05 text log for Elastic: {0}" -f $script:TextLogPath) -ForegroundColor Green
     }
     catch {
+        $script:ReportingFailure="Failed to publish the staged text log."
         Write-Warning ("Unable to publish completed script 05 text log to '{0}': {1}" -f $script:TextLogPath, $_.Exception.Message)
     }
 }
@@ -375,6 +615,13 @@ function Save-YamlLog {
     $lines.Add('run:') | Out-Null
     $lines.Add(("  status: {0}" -f (ConvertTo-YamlSafeString $Status))) | Out-Null
     $lines.Add(("  vendor: {0}" -f (ConvertTo-YamlSafeString $script:DetectedVendor))) | Out-Null
+    $lines.Add("  mode: $(ConvertTo-YamlSafeString $script:RunMode)")
+    $lines.Add("  freeze_state: $(ConvertTo-YamlSafeString $script:FreezeState)")
+    $lines.Add('  bios_auto_power_on:')
+    foreach ($field in $script:BiosAutoPowerOn.PSObject.Properties) {
+        $value=if ($field.Value -is [bool]) { $field.Value.ToString().ToLowerInvariant() } else { ConvertTo-YamlSafeString $field.Value }
+        $lines.Add("    $($field.Name): $value")
+    }
 
     $lines.Add('  actions:') | Out-Null
     if ($script:YamlActionLines.Count -eq 0) {
@@ -453,14 +700,93 @@ function Ensure-Folder {
     }
 }
 
-function Ensure-WorkingFolderPermissions {
-    param([Parameter(Mandatory)][string]$Path)
-
-    try {
-        & icacls.exe $Path '/grant' '*S-1-1-0:(OI)(CI)F' '/T' '/C' | Out-Null
+# Work only inside this run's new directory, never clean a caller's parent.
+function Assert-SafeRunDirectory {
+    param([string]$Path)
+    if ($Path -notmatch '^[A-Za-z]:\\[^\\]' -or $Path -match '(?:^|\\)\.{1,2}(?:\\|$)|[?*"]') {
+        throw 'WorkingRoot must be a literal local subdirectory.'
     }
-    catch {
-        Write-Log ("Unable to relax working folder permissions on {0}: {1}" -f $Path, $_.Exception.Message) 'WARN'
+    $drive=[IO.DriveInfo]::new($Path.Substring(0,3))
+    if ($drive.DriveType -ne [IO.DriveType]::Fixed) { throw 'WorkingRoot must be on a fixed drive.' }
+    $p=$Path.Substring(0,2)
+    foreach ($piece in $Path.Substring(3).Split('\')) {
+        if (!$piece -or $piece -match '[:/]|[ .]$') { throw 'Invalid working directory component.' }
+        $p+='\'+$piece
+        if (Test-Path -LiteralPath $p -ErrorAction Stop) {
+            $item=Get-Item -LiteralPath $p -Force -ErrorAction Stop
+            if (!$item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw "Unsafe working directory $p." }
+        }
+    }
+}
+
+function New-PrivateRunDirectory {
+    param([string]$Base)
+    $base=$Base.TrimEnd('\')
+    Assert-SafeRunDirectory $base
+    Ensure-Folder $base
+    $path=Join-Path $base ('Script05-'+$script:RunId)
+    if (Test-Path -LiteralPath $path) { throw 'Run directory already exists.' }
+    $security=[Security.AccessControl.DirectorySecurity]::new()
+    $security.SetAccessRuleProtection($true,$false)
+    foreach ($sid in 'S-1-5-18','S-1-5-32-544') {
+        $identity=[Security.Principal.SecurityIdentifier]::new($sid)
+        $rule=[Security.AccessControl.FileSystemAccessRule]::new($identity,'FullControl','ContainerInherit,ObjectInherit','None','Allow')
+        $security.AddAccessRule($rule)
+    }
+    if ($PSVersionTable.PSVersion.Major -eq 5) {
+        $null=[IO.Directory]::CreateDirectory($path,$security)
+    } else {
+        $null=[IO.FileSystemAclExtensions]::Create([IO.DirectoryInfo]::new($path),$security)
+    }
+    Assert-SafeRunDirectory $path
+    $acl=Get-Acl -LiteralPath $path -ErrorAction Stop
+    if (!$acl.AreAccessRulesProtected) { throw 'Run folder permissions not protected.' }
+    foreach ($rule in $acl.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier])) {
+        if ($rule.IdentityReference.Value -notin 'S-1-5-18','S-1-5-32-544') { throw 'Unexpected permissions in run folder.' }
+    }
+    $script:OwnedWorkPath=$path
+    return $path
+}
+
+function Remove-PrivateRunDirectory {
+    if (!$script:OwnedWorkPath) { return }
+    $path=$script:OwnedWorkPath
+    try {
+        Assert-SafeRunDirectory $path
+        if ((Split-Path -Path $path -Leaf) -cne ('Script05-'+$script:RunId) -or $path -ine $WorkingRoot) {
+            throw 'Refused a cleanup path outside this run.'
+        }
+        # Never traverse an unexpected directory link during recursive cleanup.
+        $pending=[Collections.Generic.Stack[string]]::new()
+        $pending.Push($path)
+        while ($pending.Count) {
+            $folder=[IO.DirectoryInfo]::new($pending.Pop())
+            foreach ($entry in $folder.EnumerateFileSystemInfos()) {
+                if ($entry.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'A link needs manual inspection.' }
+                if ($entry.Attributes -band [IO.FileAttributes]::Directory) { $pending.Push($entry.FullName) }
+            }
+        }
+        Remove-WorkingFolderRobust -Path $path
+    } catch { Add-RunFailure "Run directory retained at $path. $($_.Exception.Message)" }
+}
+
+function Get-RegisteredHpSoftware {
+    param([string]$Pattern,[string]$Exclusion)
+    # Read just these string values. One malformed unrelated registry value
+    # must not invalidate the entire uninstall inventory.
+    foreach ($root in 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall','HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall') {
+        if (!(Test-Path -LiteralPath $root)) { continue }
+        foreach ($key in (Get-ChildItem -LiteralPath $root -ErrorAction Stop)) {
+            try {
+                $name=$key.GetValue('DisplayName',$null)
+                if ($name -isnot [string] -or $name -notmatch $Pattern -or $name -match $Exclusion) { continue }
+                [pscustomobject]@{
+                    DisplayName=$name; QuietUninstallString=[string]$key.GetValue('QuietUninstallString','')
+                    UninstallString=[string]$key.GetValue('UninstallString',''); KeyPath=$key.PSPath
+                }
+            } catch { Add-RunFailure "Could not read a software registration at $($key.PSChildName)." }
+            finally { $key.Dispose() }
+        }
     }
 }
 
@@ -970,7 +1296,7 @@ function Expand-HpiaSoftPaq {
 
         # Some HP SoftPaq builds ignore -f and extract to C:\SWSetup\SPxxxxx.
         # If that occurs, locate a newly extracted HPIA instance and copy its
-        # complete folder into the managed Example destination.
+        # complete folder into the managed local destination.
         $recentHpiaExe = Get-ChildItem `
             -Path 'C:\SWSetup' `
             -Filter 'HPImageAssistant.exe' `
@@ -1806,8 +2132,8 @@ function Invoke-HPCMSLUpdateInFreshPowerShell {
     Write-Log 'Starting isolated HPCMSL install/update using PowerShellGet/PSResourceGet when available...' 'INFO'
     Add-YamlAction 'Starting isolated HPCMSL install/update before HP driver updates.'
 
-    $helperPath = Join-Path $env:TEMP ('HPCMSL_Update_Helper_{0}.ps1' -f ([guid]::NewGuid().ToString('N')))
-    $helperLog  = Join-Path $env:TEMP ('HPCMSL_Update_Helper_{0}.log' -f ([guid]::NewGuid().ToString('N')))
+    $helperPath = Join-Path $WorkingRoot ('HPCMSL_Update_Helper_{0}.ps1' -f ([guid]::NewGuid().ToString('N')))
+    $helperLog  = Join-Path $WorkingRoot ('HPCMSL_Update_Helper_{0}.log' -f ([guid]::NewGuid().ToString('N')))
 
     $helperScript = @"
 `$ErrorActionPreference = 'Stop'
@@ -2195,11 +2521,8 @@ function Invoke-HPDriverUpdates {
     Write-Log ("HPIA reports for this run will be isolated in: {0}" -f $hpiaReportFolder) 'INFO'
     Ensure-Folder -Path $hpiaDownloadFolder
     Ensure-Folder -Path $hpiaExtractFolder
-    Ensure-Folder -Path 'C:\Temp'
-
-    # HPIA is more reliable under Task Scheduler/SYSTEM when TEMP/TMP are local and TLS 1.2 is forced.
-    $env:TEMP = 'C:\Temp'
-    $env:TMP  = 'C:\Temp'
+    $env:TEMP=$WorkingRoot
+    $env:TMP=$WorkingRoot
 
     try {
         [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
@@ -2258,8 +2581,13 @@ function Invoke-HPDriverUpdates {
         Add-YamlAction ("HPIA report generated: {0}" -f $report.FullName)
     }
 
-    if ($reportFiles.Count -eq 0 -and $listExitCode -notin @(0,256,257,3010,3011,4096)) {
-        throw "HPIA list pass failed or generated no reports. Exit code: $listExitCode ($listStatus). Review $hpiaReportFolder."
+    if ($listExitCode -notin @(0,256,257,3010,3011,4096)) {
+        throw "HPIA analysis failed with exit $listExitCode ($listStatus). Filtered installation cancelled."
+    }
+    if ($listExitCode -eq 4096) { Add-RunFailure 'HPIA cannot confirm this platform or reference.'; return }
+    if ($listExitCode -eq 3010) { $script:RebootRequired=$true; Add-RunFailure 'HPIA requested a reboot before installation.'; return }
+    if ($listExitCode -ne 256 -and !@($reportFiles | Where-Object { $_.Extension -in '.xml','.json' -and $_.Length -gt 0 }).Count) {
+        throw 'HPIA produced no usable structured report. No driver installation attempted.'
     }
 
     $selectedSoftPaqs = @(New-HpiaDriverSPList -ReportFolder $hpiaReportFolder -SPListPath $hpiaSPListPath -NotOlderThan $script:StartTime)
@@ -2292,6 +2620,7 @@ function Invoke-HPDriverUpdates {
     Add-YamlAction ("HPIA filtered SPList install command: {0} {1}" -f $hpiaExe, ($hpiaInstallArgs -join ' '))
 
     Write-Progress -Activity 'HP Image Assistant' -Status 'Installing filtered safe driver SoftPaqs' -PercentComplete 75
+    Assert-VendorWriteAllowed
     $hpiaInstallProc = Start-Process -FilePath $hpiaExe -ArgumentList ($hpiaInstallArgs -join ' ') -Wait -PassThru -NoNewWindow
     $installExitCode = [int]$hpiaInstallProc.ExitCode
     $script:HPIAInstallExitCode = $installExitCode
@@ -2328,6 +2657,7 @@ function Invoke-HPDriverUpdates {
             return
         }
         3010 {
+            $script:RebootRequired=$true
             Write-Log 'HPIA filtered SPList install completed successfully. Reboot required.' 'WARN'
             Add-YamlAction 'HPIA filtered SPList install completed successfully and indicated reboot required.'
             return
@@ -2338,26 +2668,17 @@ function Invoke-HPDriverUpdates {
             return
         }
         3020 {
+            Add-RunFailure 'One or more HP installations failed (3020).'
             Write-Log 'HPIA reported one or more installation failures. Failed update details were captured in telemetry.' 'WARN'
             Add-YamlAction 'HPIA returned 3020; failed installation details captured.'
             return
         }
         4096 {
-            Write-Log 'HPIA completed but did not find applicable filtered driver updates for this platform.' 'OK'
-            Add-YamlAction 'HPIA completed but did not find applicable filtered driver updates for this platform.'
+            Add-RunFailure 'HP could not confirm the platform or install applicability.'
+            Add-YamlAction 'HPIA returned 4096. Platform or update applicability unconfirmed.'
             return
         }
-        8193 {
-            Write-Log 'HPIA filtered install returned 8193. Checking whether reports/logs were generated before failing the run.' 'WARN'
-            Add-YamlAction 'HPIA filtered install returned 8193; checking for reports/logs before hard failure.'
-            $generatedReports = @(Get-ChildItem -Path $hpiaReportFolder -File -Recurse -ErrorAction SilentlyContinue)
-            if ($generatedReports.Count -gt 0) {
-                Write-Log ("HPIA generated {0} report/log file(s) despite exit code 8193. Continuing so the scheduled workflow does not hard fail." -f $generatedReports.Count) 'WARN'
-                Add-YamlAction ("HPIA generated {0} report/log file(s) despite exit code 8193. Continuing without hard failure." -f $generatedReports.Count)
-                return
-            }
-            throw "HPIA failed with exit code 8193 and produced no report/log files in $hpiaReportFolder."
-        }
+        8193 { throw 'HPIA reported an analysis or report error (8193). Prior list files cannot prove a successful install.' }
         default {
             throw "HP Image Assistant filtered SPList install failed or returned an unexpected exit code: $installExitCode ($installStatus). Review reports in $hpiaReportFolder."
         }
@@ -2432,6 +2753,7 @@ function Invoke-HpDellCommandUpdateCleanup {
                 Write-Log "Removing $name ($code) from this HP computer." 'INFO'
                 $process = Start-Process -FilePath "$env:SystemRoot\System32\msiexec.exe" -ArgumentList @('/x', $code, '/qn', '/norestart') -Wait -PassThru -ErrorAction Stop
                 if ($process.ExitCode -in @(3010,1641)) {
+                    $script:RebootRequired=$true
                     Write-Log "$name uninstall reported a reboot requirement (exit $($process.ExitCode)). Verify after restart." 'WARN'
                     Add-YamlAction "$name uninstall requires reboot."
                 }
@@ -2471,18 +2793,7 @@ function Invoke-DellHpSoftwareCleanup {
         $peripheralExclusion = '(?i)print|printer|scan|scanner|imaging|plotter|monitor|display|keyboard|mouse|webcam|camera'
 
         Write-Log 'Checking installed applications for HP management/support software.' 'INFO'
-        $uninstallRoots = @(
-            'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*',
-            'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*'
-        )
-        $apps = @(Get-ItemProperty -Path $uninstallRoots -ErrorAction SilentlyContinue | Where-Object {
-            $displayName = if ($_.PSObject.Properties.Name -contains 'DisplayName') { [string]$_.DisplayName } else { '' }
-            -not [string]::IsNullOrWhiteSpace($displayName) -and
-            $displayName -match $appNames -and
-            $displayName -notmatch $peripheralExclusion
-        } | Sort-Object @{ Expression = {
-            if ($_.PSObject.Properties.Name -contains 'DisplayName') { [string]$_.DisplayName } else { '' }
-        } } -Unique)
+        $apps=@(Get-RegisteredHpSoftware -Pattern $appNames -Exclusion $peripheralExclusion | Sort-Object DisplayName -Unique)
 
         foreach ($app in $apps) {
             try {
@@ -2497,17 +2808,23 @@ function Invoke-DellHpSoftwareCleanup {
                 if ([string]::IsNullOrWhiteSpace($uninstall)) { throw 'No uninstall command is registered.' }
 
                 Write-Log ("Uninstalling HP application: {0}" -f $displayName) 'INFO'
-                if ($uninstall -match '(?i)msiexec(?:\.exe)?\s+.*?(\{[0-9A-F-]+\})') {
-                    $process = Start-Process msiexec.exe -ArgumentList @('/x', $Matches[1], '/qn', '/norestart') -Wait -PassThru -WindowStyle Hidden
+                if ($uninstall -match '(?i)^\s*"?(?:[a-z]:\\Windows\\(?:System32|SysWOW64)\\)?msiexec(?:\.exe)?"?\s+.*?(\{[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\})') {
+                    $process = Start-Process -FilePath "$env:SystemRoot\System32\msiexec.exe" -ArgumentList @('/x', $Matches[1], '/qn', '/norestart') -Wait -PassThru -WindowStyle Hidden
                 }
                 else {
                     $match = [regex]::Match($uninstall, '^\s*"([^"]+)"\s*(.*)$')
                     if ($match.Success) { $exe = $match.Groups[1].Value; $arguments = $match.Groups[2].Value }
                     else { $parts = $uninstall -split '\s+', 2; $exe = $parts[0]; $arguments = if ($parts.Count -gt 1) { $parts[1] } else { '' } }
+                    if ($exe -notmatch '^[A-Za-z]:\\.+\.exe$' -or !(Test-Path -LiteralPath $exe -PathType Leaf)) {
+                        throw 'Invalid or ambiguous registered uninstaller path. Review manually.'
+                    }
                     if ($arguments -notmatch '(?i)(/quiet|/qn|/silent|/s\b)') { $arguments = ($arguments + ' /quiet /norestart').Trim() }
                     $process = Start-Process -FilePath $exe -ArgumentList $arguments -Wait -PassThru -WindowStyle Hidden
                 }
                 if ($process.ExitCode -notin @(0, 1605, 1614, 1641, 3010)) { throw "Uninstaller exit code=$($process.ExitCode)." }
+                if ($process.ExitCode -notin 1641,3010 -and (Test-Path -LiteralPath $app.KeyPath -ErrorAction Stop)) {
+                    throw 'Application registration still present after uninstall.'
+                }
                 $script:DellHpCleanup.ApplicationsRemoved += $displayName
                 if ($process.ExitCode -in @(1641,3010)) { $script:DellHpCleanup.RebootRequired = $true }
             }
@@ -2576,9 +2893,10 @@ function Invoke-DellHpSoftwareCleanup {
         }
 
         $packages = @(Get-HpManagementDriverPackages)
-        $activeInfNames = @(Get-CimInstance Win32_PnPSignedDriver -ErrorAction SilentlyContinue | Where-Object {
+        $activeInfNames = @(Get-CimInstance Win32_PnPSignedDriver -ErrorAction Stop | Where-Object {
             $_.InfName
         } | ForEach-Object { ([string]$_.InfName).ToLowerInvariant() } | Sort-Object -Unique)
+        if ($packages.Count -and !$activeInfNames.Count) { throw 'No active driver inventory available. HP driver removal skipped.' }
 
         $backupBase = Join-Path 'C:\ProgramData\Example\DriverBackups\HP-Management' (Get-Date -Format 'yyyyMMdd-HHmmss')
         $script:DellHpCleanup.BackupRoot = $backupBase
@@ -2602,18 +2920,11 @@ function Invoke-DellHpSoftwareCleanup {
             }
 
             Write-Log ("Removing orphaned HP management package {0} ({1}) from this Dell system." -f $package.PublishedName, $package.OriginalName) 'INFO'
-            & pnputil.exe /delete-driver $package.PublishedName /uninstall | ForEach-Object {
+            & pnputil.exe /delete-driver $package.PublishedName | ForEach-Object {
                 if (-not [string]::IsNullOrWhiteSpace([string]$_)) { Write-Log ([string]$_) 'INFO' }
             }
             $removeExitCode = $LASTEXITCODE
 
-            if ($removeExitCode -ne 0) {
-                Write-Log ("Normal removal returned exit code {0}; retrying with /force after vendor and device safety checks." -f $removeExitCode) 'WARN'
-                & pnputil.exe /delete-driver $package.PublishedName /uninstall /force | ForEach-Object {
-                    if (-not [string]::IsNullOrWhiteSpace([string]$_)) { Write-Log ([string]$_) 'INFO' }
-                }
-                $removeExitCode = $LASTEXITCODE
-            }
 
             if ($removeExitCode -ne 0) {
                 $cleanupErrors.Add(("Driver {0}: pnputil removal exit code {1}." -f $package.PublishedName, $removeExitCode)) | Out-Null
@@ -2914,7 +3225,7 @@ function Invoke-InstallerAndValidateExitCode {
     $process = Start-Process -FilePath $FilePath -ArgumentList $ArgumentList -Wait -PassThru -NoNewWindow
     Write-Log ("{0} installer exit code: {1}" -f $DisplayName, $process.ExitCode) 'INFO'
     if ($process.ExitCode -notin $SuccessExitCodes) { throw ("{0} installation failed with exit code {1}." -f $DisplayName, $process.ExitCode) }
-    if ($process.ExitCode -in @(3010,1641)) { Add-YamlAction ("{0} installed; restart required." -f $DisplayName) }
+    if ($process.ExitCode -in @(3010,1641)) { $script:RebootRequired=$true; Add-YamlAction ("{0} installed; restart required." -f $DisplayName) }
     else { Add-YamlAction ("{0} installed successfully." -f $DisplayName) }
 }
 
@@ -2998,11 +3309,9 @@ function Invoke-DellDriverUpdates {
     $dcuReport   = Join-Path $WorkingRoot 'Dell-DCU-Report'
     Ensure-Folder -Path $dcuReport
 
-    Write-Log 'Dell DCU Configure...' 'INFO'
-    Write-Progress -Activity 'Dell Driver Update Workflow' -Status 'Configuring Dell Command Update' -PercentComplete 10
-    $configureArgs = "/configure -silent -scheduleAuto -lockSettings=disable"
-    $dellConfigureProc = Invoke-DellDCUCommandWithRetry -DcuCli $dcuCli -Arguments $configureArgs -OperationName 'Configure' -MaxAttempts 2
-    $script:DellConfigureExitCode = [int]$dellConfigureProc.ExitCode
+    # This is an on-demand maintenance run. Do not turn on a separate Dell
+    # automatic schedule or unlock managed Dell settings.
+    Write-Log 'Leaving the centrally configured DCU schedule and lock settings unchanged.'
 
     Write-Log 'Dell DCU Scan...' 'INFO'
     Write-Progress -Activity 'Dell Driver Update Workflow' -Status 'Scanning for updates' -PercentComplete 35
@@ -3057,25 +3366,14 @@ function Invoke-DellDriverUpdates {
         Write-Log ("Dell DCU ApplyUpdates using update types: {0}" -f $dellUpdateTypes) 'INFO'
         Write-Progress -Activity 'Dell Driver Update Workflow' -Status 'Applying updates' -PercentComplete 85
         $applyArgs = "/applyUpdates -silent -updateType=$dellUpdateTypes -reboot=disable -outputLog=""$dcuApplyLog"""
-        $dellApplyProc = Invoke-DellDCUCommandWithRetry -DcuCli $dcuCli -Arguments $applyArgs -OperationName 'ApplyUpdates' -MaxAttempts 2
+        Assert-VendorWriteAllowed
+        $dellApplyProc = Invoke-DellDCUCommandWithRetry -DcuCli $dcuCli -Arguments $applyArgs -OperationName 'ApplyUpdates' -MaxAttempts 1 -AcceptableExitCodes @(0,1,500)
         $script:DellApplyExitCode = [int]$dellApplyProc.ExitCode
+        if ($script:DellApplyExitCode -eq 1) { $script:RebootRequired=$true; Add-YamlAction 'Dell requires a reboot. Script 05 does not initiate reboots.' }
 
     }
 
     Write-Log (("Dell DCU logs/report: {0} ; {1} ; {2}") -f $dcuScanLog, $dcuApplyLog, $dcuReport) 'OK'
-
-    Write-Log 'Running Dell BIOS settings script from the central share...' 'INFO'
-    $dellBiosScript='\\SERVER\DeploymentShare\Set-Dell-BIOS-Settings.ps1'
-    if (Test-Path -LiteralPath $dellBiosScript) {
-        & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $dellBiosScript
-        if ($LASTEXITCODE -eq 0) {
-            Write-Log 'Dell BIOS settings script completed successfully.' 'OK'
-        } else {
-            Write-Log ("Dell BIOS settings script exited with code {0}." -f $LASTEXITCODE) 'WARN'
-        }
-    } else {
-        Write-Log ("Dell BIOS settings script not found: {0}" -f $dellBiosScript) 'WARN'
-    }
 
     Write-Progress -Activity 'Dell Driver Update Workflow' -Completed
 }
@@ -3405,7 +3703,7 @@ function Initialize-HardwareTelemetry {
     }
     $currentBaseline = ConvertTo-ComparableBaseline -Hardware $script:HardwareInventory -Storage $script:StorageInventory -DeviceErrors $script:DeviceHealth
     $script:BaselineChanges = @(Compare-HardwareBaseline -Previous $script:PreviousBaseline -Current $currentBaseline)
-    try { $currentBaseline | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $script:BaselinePath -Encoding UTF8 -Force }
+    try { Write-JsonAtomically -Path $script:BaselinePath -Json ($currentBaseline | ConvertTo-Json -Depth 8) }
     catch { Write-Log ("Hardware baseline could not be saved: {0}" -f $_.Exception.Message) 'WARN' }
 
     Write-Log ("Hardware inventory: Computer={0}; Manufacturer={1}; Model={2}; SerialNumber={3}; BIOSVersion={4}." -f `
@@ -3467,41 +3765,50 @@ function Write-MaintenanceTelemetry {
         try { Ensure-Folder -Path $YamlLogFolder } catch { }
 
         $endTime = Get-Date
-        $script:DriverInventoryAfter = @(Get-InstalledDriverInventory)
-        $script:DriverChanges = @(Compare-InstalledDrivers -Before $script:DriverInventoryBefore -After $script:DriverInventoryAfter)
-
-        if ($script:DriverChanges.Count -eq 0) {
-            Write-Log 'Driver inventory comparison detected no added, removed, updated, or regressed driver versions during this run.' 'INFO'
+        if ($script:CollectedBefore) {
+            try { $script:DriverInventoryAfter = @(Get-InstalledDriverInventory) }
+            catch { $script:DriverInventoryAfter=@(); Write-Log 'Final driver collection failed.' WARN }
+            $script:ComparedAfter = ($script:DriverInventoryAfter.Count -gt 0)
+            if (!$script:ComparedAfter) { Write-Log 'Final driver inventory unavailable. Comparison suppressed.' WARN }
         }
-        else {
-            Write-Log ("Driver inventory comparison detected {0} change(s)." -f $script:DriverChanges.Count) 'INFO'
+        if ($script:ComparedAfter) {
+            try { $script:DriverChanges = @(Compare-InstalledDrivers -Before $script:DriverInventoryBefore -After $script:DriverInventoryAfter) }
+            catch { $script:ComparedAfter=$false; $script:DriverChanges=@(); Write-Log 'Driver comparison unavailable.' WARN }
 
-            foreach ($change in $script:DriverChanges) {
-                $versionBefore = if ([string]::IsNullOrWhiteSpace([string]$change.VersionBefore)) { 'not installed' } else { [string]$change.VersionBefore }
-                $versionAfter  = if ([string]::IsNullOrWhiteSpace([string]$change.VersionAfter))  { 'not installed' } else { [string]$change.VersionAfter }
-                $provider      = if ([string]::IsNullOrWhiteSpace([string]$change.Provider))      { 'unknown provider' } else { [string]$change.Provider }
-                $infName       = if ([string]::IsNullOrWhiteSpace([string]$change.InfName))       { 'unknown INF' } else { [string]$change.InfName }
-                $level         = if ($change.ChangeType -in @('DriverVersionRegressed','DriverRemoved')) { 'WARNING' } else { 'SUCCESS' }
+            if (!$script:ComparedAfter) { Write-Log 'No before/after comparison reported.' WARN }
+            elseif ($script:DriverChanges.Count -eq 0) {
+                Write-Log 'Driver inventory comparison detected no added, removed, updated, or regressed driver versions during this run.' 'INFO'
+            }
+            else {
+                Write-Log ("Driver inventory comparison detected {0} change(s)." -f $script:DriverChanges.Count) 'INFO'
 
-                Write-Log ("Driver change detected: {0} | Change: {1} | Version: {2} -> {3} | Provider: {4} | INF: {5} | DeviceID: {6}" -f `
-                    $change.DeviceName,
-                    $change.ChangeType,
-                    $versionBefore,
-                    $versionAfter,
-                    $provider,
-                    $infName,
-                    $change.DeviceID) $level
+                foreach ($change in $script:DriverChanges) {
+                    $versionBefore = if ([string]::IsNullOrWhiteSpace([string]$change.VersionBefore)) { 'not installed' } else { [string]$change.VersionBefore }
+                    $versionAfter  = if ([string]::IsNullOrWhiteSpace([string]$change.VersionAfter))  { 'not installed' } else { [string]$change.VersionAfter }
+                    $provider      = if ([string]::IsNullOrWhiteSpace([string]$change.Provider))      { 'unknown provider' } else { [string]$change.Provider }
+                    $infName       = if ([string]::IsNullOrWhiteSpace([string]$change.InfName))       { 'unknown INF' } else { [string]$change.InfName }
+                    $level         = if ($change.ChangeType -in @('DriverVersionRegressed','DriverRemoved')) { 'WARNING' } else { 'SUCCESS' }
+
+                    Write-Log ("Driver change detected: {0} | Change: {1} | Version: {2} -> {3} | Provider: {4} | INF: {5} | DeviceID: {6}" -f `
+                        $change.DeviceName,
+                        $change.ChangeType,
+                        $versionBefore,
+                        $versionAfter,
+                        $provider,
+                        $infName,
+                        $change.DeviceID) $level
+                }
             }
         }
 
         # Never call .ToArray() on generic List[T] objects in this telemetry path.
         # Windows PowerShell 5.1 can throw "Argument types do not match" while
         # coercing those lists inside nested PSCustomObjects.
-        $driverResults = Get-DeduplicatedDriverResults -Collection $script:DriverResults
-        $failedInstallDetails = Convert-CollectionToPlainArray -Collection $script:FailedInstallDetails
-        $runFailures = Convert-CollectionToPlainArray -Collection $script:RunFailures
-        $installedSummary = Convert-CollectionToPlainArray -Collection $script:InstalledList
-        $skippedSummary = Convert-CollectionToPlainArray -Collection $script:SkippedList
+        $driverResults = @(Get-DeduplicatedDriverResults -Collection $script:DriverResults)
+        $failedInstallDetails = @(Convert-CollectionToPlainArray -Collection $script:FailedInstallDetails)
+        $runFailures = @(Convert-CollectionToPlainArray -Collection $script:RunFailures)
+        $installedSummary = @(Convert-CollectionToPlainArray -Collection $script:InstalledList)
+        $skippedSummary = @(Convert-CollectionToPlainArray -Collection $script:SkippedList)
 
         $statusCounts = [ordered]@{}
         foreach ($name in @('Detected','Installed','Downloaded','Skipped','Failed','Blocked')) {
@@ -3558,8 +3865,18 @@ function Write-MaintenanceTelemetry {
         }
 
         $event = [pscustomobject][ordered]@{
-            EventType                  = 'maintenance.execution'
-            EventDataset               = 'Example.maintenance.script05'
+            EventType                  = if ($PowerOnOnly) { 'maintenance.bios_power_on' } else { 'maintenance.execution' }
+            RunMode                    = $script:RunMode
+            BiosAutoPowerOn            = $script:BiosAutoPowerOn
+            DeepFreezeState            = $script:FreezeState
+            DellBiosHelperVersion      = $script:DellBiosHelperVersion
+            DellBiosHelperExitCode     = $script:DellBiosHelperExitCode
+            DriverComparisonComplete   = $script:ComparedAfter
+            RebootRequired             = ($script:RebootRequired -or $script:DellHpCleanup.RebootRequired)
+            TextLogPublished           = $false
+            ReportingFailure           = $null
+            OperationStatus            = $FinalStatus
+            EventDataset               = 'compton.maintenance.script05'
             ComputerName               = $script:ComputerName
             SerialNumber               = if ($script:HardwareInventory) { [string]$script:HardwareInventory.SerialNumber } else { $null }
             Domain                     = $domain
@@ -3631,26 +3948,11 @@ function Write-MaintenanceTelemetry {
             TextLogPath                = $script:TextLogPath
         }
 
-        $jsonCompact = $event | ConvertTo-Json -Depth 12 -Compress
-        Write-MaintenanceTelemetryLine -Path $script:TelemetryNdjson -JsonLine $jsonCompact
-        $event | ConvertTo-Json -Depth 12 | Set-Content -LiteralPath $script:LatestTelemetry -Encoding UTF8 -Force
-
-        Write-Log ("Elastic telemetry appended to {0}" -f $script:TelemetryNdjson) 'OK'
-    }
-    catch {
-        # Telemetry is observational. A serialization/write failure must not make
-        # an otherwise successful maintenance run fail.
-        Write-Warning ("Unable to write script 05 Elastic telemetry: {0}" -f $_.Exception.Message)
-        try {
-            Write-Log ("Elastic telemetry write failed but is non-fatal: {0}" -f $_.Exception.Message) 'WARN'
-        }
-        catch { }
-    }
+        return $event
+    } catch { throw }
 }
 
-# -----------------------------
-# AV computer firmware power-on schedule
-# -----------------------------
+# Vendor settings and firmware schedule
 function Get-HpBcuSetting {
     param(
         [AllowEmptyString()]
@@ -3849,6 +4151,7 @@ function Invoke-HpNetworkBiosUpdatePolicy {
         }
         Set-Content -LiteralPath $settingsPath -Value $configLines -Encoding ASCII -ErrorAction Stop
 
+        Assert-VendorWriteAllowed
         $output = @(& $bcu "/Set:$settingsPath" "/cpwdfile:$password" '/WarningAsErr' 2>&1)
         $exitCode = $LASTEXITCODE
         if ($exitCode -ne 0) {
@@ -3927,6 +4230,7 @@ function Invoke-HpWakeOnLanBiosSettings {
             }
             $config = Join-Path $local 'wake-settings.txt'
             Set-Content -LiteralPath $config -Value $settings -Encoding Ascii
+            Assert-VendorWriteAllowed
             $output = @(& $bcu "/Set:$config" "/cpwdfile:$password" '/WarningAsErr' 2>&1)
             if ($LASTEXITCODE -ne 0) { throw "HP BIOS settings failed: $($output -join ' ')" }
             $snapshot = Join-Path $local 'after.txt'
@@ -3980,14 +4284,16 @@ function Invoke-VendorAdminPasswordCheck {
             # The shared settings script independently checks Admin before provisioning.
             Invoke-DellSharedBiosSettings
         } elseif ($report.Before -eq 'NotSet') {
-            $tool = Join-Path $HpBiosConfigShare 'BIOSConfigUtility64.exe'
+            $tool=Get-HpPowerUtility
             $passwordFile = Join-Path $HpBiosConfigShare 'password.bin'
             if (!(Test-Path -LiteralPath $passwordFile -PathType Leaf)) { throw 'HP password file unavailable.' }
+            Assert-VendorWriteAllowed
             $null = & $tool "/nspwdfile:$passwordFile" 2>&1
             if ($LASTEXITCODE -ne 0) { throw "HP password provisioning returned exit $LASTEXITCODE." }
         }
     } catch {
-        Add-RunFailure "BIOS administrator password provisioning did not complete ($Vendor)."
+        if ($Vendor -eq 'Dell') { Add-RunFailure "Dell shared BIOS settings incomplete. $($_.Exception.Message)" }
+        else { Add-RunFailure 'HP BIOS administrator password setup did not complete.' }
     }
     try { $report.State = Get-VendorAdminPasswordState $Vendor } catch { $report.State = 'Unknown' }
     $report.CheckedUtc = [datetime]::UtcNow.ToString('o')
@@ -4005,209 +4311,239 @@ function Invoke-VendorAdminPasswordCheck {
     Add-YamlAction $message
 }
 
+function Get-HpPowerField {
+    param([AllowEmptyString()][string[]]$Lines,[string[]]$Names)
+    $index=-1
+    for ($i=0;$i -lt $Lines.Count;$i++) {
+        if ($Lines[$i] -match '^\s' -or $Lines[$i].Trim() -notin $Names) { continue }
+        if ($index -ge 0) { throw "Duplicate HP power setting for $($Names[0])." }
+        $index=$i
+    }
+    if ($index -lt 0) { return }
+    $values=@()
+    for ($i=$index+1;$i -lt $Lines.Count;$i++) {
+        $line=$Lines[$i]
+        if ($line -match '^\s*(;|$)') { continue }
+        if ($line -notmatch '^\s') { break }
+        $values+=$line.Trim()
+    }
+    $chosen=@($values | Where-Object { $_.StartsWith('*') })
+    if ($values.Count -eq 1 -and !$chosen.Count) { $chosen=$values }
+    if ($chosen.Count -ne 1) { throw "Ambiguous HP BIOS selection for $($Names[0])." }
+    return [pscustomobject]@{Name=$Lines[$index].Trim(); Value=$chosen[0].TrimStart('*').Trim()
+        Options=@($values | ForEach-Object { $_.TrimStart('*').Trim() })}
+}
+
+function Read-HpPower {
+    param([AllowEmptyString()][string[]]$Lines)
+    $days=[ordered]@{}
+    $changes=[Collections.Generic.List[string]]::new()
+    $tab=[string][char]9
+    foreach ($day in 'Sunday','Monday','Tuesday','Wednesday','Thursday','Friday','Saturday') {
+        $item=Get-HpPowerField $Lines @($day,"BIOS Power-On $day")
+        if (!$item -or $item.Value -notmatch '^(?:Enabled?|Disabled?)$') { throw "Missing or unsupported HP BIOS day $day." }
+        $on=$item.Value -match '^Enabled?$'
+        $days[$day]=$on
+        $want=$day -in 'Sunday','Monday'
+        if ($on -eq $want) { continue }
+        $enabled=@($item.Options | Where-Object { $_ -match '^Enabled?$' })
+        $disabled=@($item.Options | Where-Object { $_ -match '^Disabled?$' })
+        if ($enabled.Count -ne 1 -or $disabled.Count -ne 1 -or $item.Options.Count -ne 2) {
+            throw "Cannot establish a writable enable/disable pair for $day."
+        }
+        # Use the exact spelling and option order advertised by this firmware.
+        $changes.Add($item.Name)
+        foreach ($option in $item.Options) {
+            $star=if (($option -match '^Enabled?$') -eq $want) { '*' } else { '' }
+            $changes.Add($tab+$star+$option)
+        }
+    }
+    $combined=Get-HpPowerField $Lines @('BIOS Power-On Time (hh:mm)','BIOS Power-On Time','Power-On Time (hh:mm)','Power-On Time')
+    $hour=Get-HpPowerField $Lines @('BIOS Power-On Hour','Power-On Hour')
+    $minute=Get-HpPowerField $Lines @('BIOS Power-On Minute','Power-On Minute')
+    if ($combined -and !$hour -and !$minute) {
+        if ($combined.Value -notmatch '^([01]?\d|2[0-3]):([0-5]\d)$') { throw 'Unsupported HP power-on time format.' }
+        $hh=[int]$Matches[1]
+        $mm=[int]$Matches[2]
+        if ($hh -or $mm) { $changes.Add($combined.Name); $changes.Add($tab+'00:00') }
+        $layout='Combined'
+    } elseif (!$combined -and $hour -and $minute) {
+        if ($hour.Value -notmatch '^\d{1,2}$' -or $minute.Value -notmatch '^\d{1,2}$') { throw 'Invalid HP power-on hour or minute.' }
+        $hh=[int]$hour.Value
+        $mm=[int]$minute.Value
+        if ($hh) { $changes.Add($hour.Name); $changes.Add($tab+'0') }
+        if ($mm) { $changes.Add($minute.Name); $changes.Add($tab+'0') }
+        $layout='SeparateInteger'
+    } else { throw 'Missing, conflicting or unsupported HP power-on clock layout. No schedule can be confirmed.' }
+    return [pscustomobject]@{
+        Reading=(New-PowerReading 'SelectDays' $hh $mm $days)
+        Layout=$layout; Changes=$changes.ToArray()
+    }
+}
+
+function Get-HpPowerUtility {
+    if ($script:PowerBcu) { return $script:PowerBcu }
+    $local=Join-Path $WorkingRoot 'BiosPowerOn'
+    Ensure-Folder $local
+    foreach ($file in 'BIOSConfigUtility64.exe','BCUsignature64.dll') {
+        $path=Join-Path $HpBiosConfigShare $file
+        if (Test-Path -LiteralPath $path -PathType Leaf -ErrorAction Stop) {
+            Copy-Item -LiteralPath $path -Destination $local -ErrorAction Stop
+        }
+    }
+    $bcu=Join-Path $local 'BIOSConfigUtility64.exe'
+    if (!(Test-Path -LiteralPath $bcu -PathType Leaf)) { throw 'HP BIOS Configuration Utility unavailable.' }
+    $script:PowerBcu=$bcu
+    return $bcu
+}
+
+function Get-HpPowerSnapshot {
+    $bcu=Get-HpPowerUtility
+    $path=Join-Path $WorkingRoot ('PowerRead-'+[guid]::NewGuid().ToString('N')+'.txt')
+    $null=& $bcu "/GetConfig:$path" 2>&1
+    $code=$LASTEXITCODE
+    if ($code -ne 0 -or !(Test-Path -LiteralPath $path -PathType Leaf)) { throw "Unable to read HP BIOS settings. BCU exit $code." }
+    $lines=@(Get-Content -LiteralPath $path -ErrorAction Stop)
+    if (!$lines.Count) { throw 'HP returned an empty BIOS export.' }
+    return Read-HpPower -Lines $lines
+}
+
+function Set-HpPowerOn {
+    $record=$script:BiosAutoPowerOn
+    $record.Backend='HP_BCU'
+    $current=Get-HpPowerSnapshot
+    Set-PowerObservation $record $current.Reading -Before
+    if ($current.Reading.Match -or $script:AuditSchedule) { return }
+    if (!$current.Changes.Count) { throw 'No unambiguous HP schedule change available.' }
+    $path=Join-Path $WorkingRoot 'PowerPolicy.txt'
+    $lines=@('BIOSConfig 1.0','')+@($current.Changes)
+    foreach ($line in $current.Changes) {
+        if ($line -notmatch '^\t(?:\*?(?:Enabled?|Disabled?)|00:00|0)$' -and
+            $line -notmatch '^(?:BIOS Power-On |Power-On )?(?:Sunday|Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Time(?: \(hh:mm\))?|Hour|Minute)$') {
+            throw 'The generated HP REPSET contains an invalid or unindented field.'
+        }
+    }
+    Set-Content -LiteralPath $path -Value $lines -Encoding ASCII -ErrorAction Stop
+    $actual=@(Get-Content -LiteralPath $path -Encoding ASCII -ErrorAction Stop)
+    if (($lines -join '|') -cne ($actual -join '|')) { throw 'HP schedule file integrity check failed.' }
+    $passwordState=Get-VendorAdminPasswordState HP
+    if ($passwordState -notin 'Set','NotSet') { throw 'HP setup password state unavailable. Schedule write blocked.' }
+    $bcu=Get-HpPowerUtility
+    $arguments=@("/SetConfig:$path",'/WarningAsErr')
+    if ($passwordState -eq 'Set') {
+        $passwordFile=Join-Path $HpBiosConfigShare 'password.bin'
+        if (!(Test-Path -LiteralPath $passwordFile -PathType Leaf)) { throw 'HP BIOS password file unavailable.' }
+        $arguments+="/cpwdfile:$passwordFile"
+    }
+    Assert-VendorWriteAllowed
+    $record.Attempted=$true
+    $null=& $bcu @arguments 2>&1
+    $code=$LASTEXITCODE
+    if ($code -ne 0) { throw "HP BIOS schedule write returned BCU exit $code." }
+}
+
+function Assert-VendorWriteAllowed {
+    if ($script:AuditSchedule) { throw 'Firmware changes are disabled in audit mode.' }
+    $live=Get-VendorFreezeState
+    if ($live -notin 'Thawed','NotInstalled' -or $live -ne $script:FreezeState) {
+        throw "Deep Freeze state is now $live. Further changes stopped."
+    }
+}
+
+function Get-DellPowerSnapshot {
+    $fields=Get-DellPowerFields
+    $rows=Get-DellCimAttributes $fields
+    return Read-DellPower $rows
+}
+
 function Invoke-DellSharedBiosSettings {
-    Write-Section 'Dell Shared BIOS Settings'
+    # One helper invocation per run. Never fall back to an earlier version that
+    # disables Monday. Require an echoed run ID instead of trusting a latest file.
+    Write-Section 'Dell shared BIOS settings'
+    if ($script:HelperCalled) { throw 'Refusing a second Dell helper invocation.' }
+    $script:HelperCalled=$true
+    if (!(Test-Path -LiteralPath $DellBiosSettingsScript -PathType Leaf)) { throw 'Dell BIOS helper unavailable on the configured share.' }
+    $meta=@(Get-Content -LiteralPath $DellBiosSettingsScript -TotalCount 25 -ErrorAction Stop)
+    if ($meta -notcontains '# PowerScheduleContract: SunMonMidnight-v1') {
+        throw 'Deploy the matching Dell helper first. Older helpers can disable Monday.'
+    }
+    $powershell=Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+    $params=@('-NoLogo','-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-File',$DellBiosSettingsScript,
+        '-ParentRunId',$script:RunId,'-LogRoot',$YamlLogFolder)
+    if ($PowerOnOnly) { $params+='-PowerOnOnly' }
+    if ($script:OmitSchedule) { $params+='-SkipPowerOn' }
+    Assert-VendorWriteAllowed
+    $output=@(& $powershell @params 2>&1)
+    $code=$LASTEXITCODE
+    $script:DellBiosHelperExitCode=$code
+    # Never forward raw child process output or command lines to the log.
+    $lines=@($output | Where-Object { [string]$_ -match '^CC05_RESULT ' })
+    if ($lines.Count -ne 1) { throw "Dell helper returned no unique result. Exit $code. Review the Dell BIOS log." }
+    $reply=([string]$lines[0]).Substring(12) | ConvertFrom-Json -ErrorAction Stop
+    if ($reply.ParentRunId -ne $script:RunId -or $reply.ComputerName -ine $script:ComputerName -or
+        $reply.Policy -ne 'SunMonMidnight-v1' -or $reply.PowerOnOnly -ne [bool]$PowerOnOnly) {
+        throw 'Dell BIOS response does not belong to this computer, requested mode and run.'
+    }
+    $script:DellBiosHelperVersion=$reply.ScriptVersion
+    if (!$script:OmitSchedule) {
+        $script:BiosAutoPowerOn.Attempted=($reply.Attempted -eq $true)
+        $script:BiosAutoPowerOn.BeforeDays=$reply.BeforeDays
+        $script:BiosAutoPowerOn.BeforeTime=$reply.BeforeTime
+        $script:BiosAutoPowerOn.BeforeMode=$reply.BeforeMode
+    }
+    $note="Dell BIOS helper $($reply.ScriptVersion) reported $($reply.Status). Exit $code. Changed=$($reply.SettingsChanged)."
+    Write-Log $note
+    Add-YamlAction $note
+    if ($code -ne 0 -or $reply.Status -ne 'Verified') { throw "$note Review the Dell BIOS report for details." }
+}
+
+function Confirm-Schedule {
+    $record=$script:BiosAutoPowerOn
+    if ($script:OmitSchedule -or !$script:ScheduleStarted) { return }
+    Clear-PowerObservation $record
     try {
-        if (-not (Test-Path -LiteralPath $DellBiosSettingsScript -PathType Leaf)) {
-            throw "Dell BIOS settings script missing: $DellBiosSettingsScript"
+        $reading=if ($script:DetectedVendor -eq 'Dell') { Get-DellPowerSnapshot } else { (Get-HpPowerSnapshot).Reading }
+        if ($script:AuditSchedule) { Set-PowerObservation $record $reading -Before }
+        Set-PowerObservation $record $reading
+        if (!$reading.Match) {
+            if (!$script:AuditSchedule) { $record.Status='Failed' }
+            $record.Message='Expected only Sunday and Monday at 00:00 with scheduled start enabled.'
         }
-        $powershell = Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe'
-        if ([Environment]::Is64BitOperatingSystem -and -not [Environment]::Is64BitProcess) {
-            $powershell = Join-Path $env:WINDIR 'Sysnative\WindowsPowerShell\v1.0\powershell.exe'
-        }
-        $output = @(& $powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $DellBiosSettingsScript 2>&1)
-        $exitCode = $LASTEXITCODE
-        foreach ($line in $output) { Write-Log ([string]$line) 'INFO' }
-        if ($exitCode -ne 0) { throw "Dell BIOS settings script exited with code $exitCode." }
-        Add-YamlAction 'Dell shared BIOS settings script completed successfully.'
+    } catch {
+        $record.Message="No reliable final BIOS readback. $($_.Exception.Message)"
     }
-    catch {
-        Add-RunFailure "Dell shared BIOS settings: $($_.Exception.Message)"
-    }
+    $message="BIOS power-on $($record.Status). Target Sunday,Monday only at 00:00. Observed mode=$($record.ObservedMode), days=$($record.ObservedDays), time=$($record.ObservedTime). $($record.Message)"
+    Add-YamlAction $message
+    if ($record.Compliant -eq $true) { Write-Log $message OK }
+    else { Add-RunFailure $message }
 }
 
-function Set-HpAvAutoPowerOn {
-    $tool = Join-Path $HpBiosConfigShare 'BIOSConfigUtility64.exe'
-    $password = Join-Path $HpBiosConfigShare 'password.bin'
-    if (-not (Test-Path -LiteralPath $tool -PathType Leaf)) { throw "HP BIOS Configuration Utility missing: $tool" }
-    if (-not (Test-Path -LiteralPath $password -PathType Leaf)) { throw "HP BIOS password file missing: $password" }
-
-    # BCU expects its companion DLLs beside the executable. Copy only the
-    # utility files; keep password.bin on the restricted share.
-    $local = Join-Path $WorkingRoot 'AvBiosConfig'
-    Ensure-Folder -Path $local
-    foreach ($file in @(Get-ChildItem -LiteralPath $HpBiosConfigShare -File -ErrorAction Stop |
-        Where-Object { $_.Name -match '^(BIOSConfigUtility64\.exe|BCUsignature64\.dll)$' })) {
-        Copy-Item -LiteralPath $file.FullName -Destination $local -Force -ErrorAction Stop
+function Invoke-PowerPolicy {
+    $record=$script:BiosAutoPowerOn
+    $record.Vendor=$script:DetectedVendor
+    $record.Backend=if ($record.Vendor -eq 'HP') { 'HP_BCU' } else { 'DirectCIM' }
+    $script:ScheduleStarted=$true
+    if ($script:OmitSchedule) {
+        $record.Status='Skipped'
+        $record.Message='Explicit legacy AV skip switch.'
+        Write-Log $record.Message WARN
     }
-    $bcu = Join-Path $local 'BIOSConfigUtility64.exe'
-    if (-not (Test-Path -LiteralPath $bcu)) { throw 'HP BIOS utility copy failed.' }
-    $before = Join-Path $local 'bios-before.txt'
-    $after = Join-Path $local 'bios-after.txt'
-    $settings = Join-Path $local 'av-power-on.txt'
-    Remove-Item -LiteralPath $before, $after -Force -ErrorAction SilentlyContinue
-    $output = @(& $bcu "/Get:$before" 2>&1)
-    if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $before)) {
-        throw "HP BIOS read failed (exit $LASTEXITCODE): $($output -join ' ')"
-    }
-    $lines = @(Get-Content -LiteralPath $before -ErrorAction Stop)
-    $desiredDays = [ordered]@{
-        'Sunday' = 'Enable'; 'Monday' = 'Enable'; 'Tuesday' = 'Enable';
-        'Wednesday' = 'Enable'; 'Thursday' = 'Enable'; 'Friday' = 'Enable';
-        'Saturday' = 'Disable'
-    }
-    foreach ($name in $desiredDays.Keys) {
-        if ($null -eq (Get-HpBcuSetting -Lines $lines -Name $name)) {
-            throw "HP BIOS does not expose required setting '$name'; no schedule was changed."
+    if ($script:AuditSchedule) { return }
+    if ($record.Vendor -eq 'Dell') {
+        try {
+            if ($PowerOnOnly) { Invoke-DellSharedBiosSettings }
+            else { Invoke-VendorAdminPasswordCheck Dell }
+        } catch { Add-RunFailure "Dell firmware setup incomplete. $($_.Exception.Message)" }
+    } else {
+        if (!$PowerOnOnly) { Invoke-VendorAdminPasswordCheck HP }
+        if (!$script:OmitSchedule) {
+            try { Set-HpPowerOn }
+            catch {
+                $record.Message=$_.Exception.Message
+                Add-RunFailure "HP firmware schedule could not be applied. $($record.Message)"
+            }
         }
     }
-
-    $combinedTimeName = 'BIOS Power-On Time (hh:mm)'
-    $hourTimeName = 'BIOS Power-On Hour'
-    $minuteTimeName = 'BIOS Power-On Minute'
-    $combinedTimeValue = Get-HpBcuSetting -Lines $lines -Name $combinedTimeName
-    $hourTimeValue = Get-HpBcuSetting -Lines $lines -Name $hourTimeName
-    $minuteTimeValue = Get-HpBcuSetting -Lines $lines -Name $minuteTimeName
-
-    $timeLayout = if ($null -ne $combinedTimeValue) {
-        'Combined'
-    }
-    elseif ($null -ne $hourTimeValue -and $null -ne $minuteTimeValue) {
-        'SeparateInteger'
-    }
-    else {
-        throw "HP BIOS does not expose a supported scheduled power-on time layout; no schedule was changed. Expected '$combinedTimeName' or both '$hourTimeName' and '$minuteTimeName'."
-    }
-
-    $hourInteger = 0
-    $minuteInteger = 0
-    if ($timeLayout -eq 'SeparateInteger') {
-        if (-not [int]::TryParse([string]$hourTimeValue, [ref]$hourInteger) -or
-            -not [int]::TryParse([string]$minuteTimeValue, [ref]$minuteInteger)) {
-            throw "HP BIOS returned invalid scheduled power-on integer values. Hour='$hourTimeValue'; Minute='$minuteTimeValue'."
-        }
-    }
-
-    $needsChange = $false
-    foreach ($name in $desiredDays.Keys) {
-        if ((Get-HpBcuSetting -Lines $lines -Name $name) -ne $desiredDays[$name]) { $needsChange = $true }
-    }
-    if ($timeLayout -eq 'Combined') {
-        if ($combinedTimeValue -ne '00:00') { $needsChange = $true }
-    }
-    elseif ($hourInteger -ne 0 -or $minuteInteger -ne 0) {
-        $needsChange = $true
-    }
-    if (-not $needsChange) { return 'AlreadyCompliant' }
-
-    $configLines = New-Object System.Collections.Generic.List[string]
-    $configLines.Add('BIOSConfig 1.0') | Out-Null
-    $configLines.Add('') | Out-Null
-    foreach ($name in $desiredDays.Keys) {
-        $configLines.Add($name) | Out-Null
-        $configLines.Add($(if ($desiredDays[$name] -eq 'Enable') { "`t*Enable" } else { "`t*Disable" })) | Out-Null
-        $configLines.Add($(if ($desiredDays[$name] -eq 'Enable') { "`tDisable" } else { "`tEnable" })) | Out-Null
-    }
-    if ($timeLayout -eq 'Combined') {
-        $configLines.Add($combinedTimeName) | Out-Null
-        $configLines.Add("`t00:00") | Out-Null
-    }
-    else {
-        $configLines.Add($hourTimeName) | Out-Null
-        $configLines.Add("`t0") | Out-Null
-        $configLines.Add($minuteTimeName) | Out-Null
-        $configLines.Add("`t0") | Out-Null
-    }
-    Set-Content -LiteralPath $settings -Value $configLines -Encoding ASCII -ErrorAction Stop
-
-    # Refuse to call BCU if any generated value lost its required indentation.
-    # Without this guard BCU treats values such as *Enable, Disable, and 0 as
-    # independent setting names and returns code 13 with per-setting code 21.
-    $generatedLines = @(Get-Content -LiteralPath $settings -ErrorAction Stop)
-    foreach ($valueLine in @($generatedLines | Where-Object {
-        $_ -match '^\*?(?:Enable|Disable|00:00|0)$'
-    })) {
-        throw "Generated HP BCU configuration contains an unindented value '$valueLine'; no BIOS change was attempted."
-    }
-
-    $output = @(& $bcu "/Set:$settings" "/cpwdfile:$password" '/WarningAsErr' 2>&1)
-    if ($LASTEXITCODE -ne 0) { throw "HP BIOS setting failed (exit $LASTEXITCODE): $($output -join ' ')" }
-    $output = @(& $bcu "/Get:$after" 2>&1)
-    if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $after)) { throw 'HP BIOS write completed but readback failed.' }
-    $verified = @(Get-Content -LiteralPath $after -ErrorAction Stop)
-    foreach ($name in $desiredDays.Keys) {
-        if ((Get-HpBcuSetting -Lines $verified -Name $name) -ne $desiredDays[$name]) {
-            throw "HP BIOS readback mismatch for '$name'."
-        }
-    }
-    if ($timeLayout -eq 'Combined') {
-        $verifiedCombined = Get-HpBcuSetting -Lines $verified -Name $combinedTimeName
-        if ($verifiedCombined -ne '00:00') {
-            throw "HP BIOS readback mismatch for '$combinedTimeName'. Expected 00:00; found '$verifiedCombined'."
-        }
-    }
-    else {
-        $verifiedHourText = Get-HpBcuSetting -Lines $verified -Name $hourTimeName
-        $verifiedMinuteText = Get-HpBcuSetting -Lines $verified -Name $minuteTimeName
-        $verifiedHour = -1
-        $verifiedMinute = -1
-        if (-not [int]::TryParse([string]$verifiedHourText, [ref]$verifiedHour) -or
-            -not [int]::TryParse([string]$verifiedMinuteText, [ref]$verifiedMinute) -or
-            $verifiedHour -ne 0 -or $verifiedMinute -ne 0) {
-            throw "HP BIOS readback mismatch for separate scheduled power-on time. Expected 0:0; found '${verifiedHourText}:$verifiedMinuteText'."
-        }
-    }
-    return 'Configured'
-}
-
-function Set-DellAvAutoPowerOn {
-    if (-not (Test-Path -LiteralPath $DellCommandConfigureShare -PathType Container)) {
-        throw "Dell Command Configure share not accessible: $DellCommandConfigureShare"
-    }
-    $sourcePath = Join-Path $DellCommandConfigureShare 'X86_64\cctk.exe'
-    if (-not (Test-Path -LiteralPath $sourcePath -PathType Leaf)) {
-        throw "64-bit Dell Command Configure executable not found: $sourcePath"
-    }
-    $source = Get-Item -LiteralPath $sourcePath -ErrorAction Stop
-
-    # cctk requires adjacent binaries; stage its extracted directory locally.
-    $local = Join-Path $WorkingRoot 'AvDellConfigure'
-    Ensure-Folder -Path $local
-    Copy-Item -Path (Join-Path $source.DirectoryName '*') -Destination $local -Recurse -Force -ErrorAction Stop
-    $cctk = Join-Path $local 'cctk.exe'
-    if (-not (Test-Path -LiteralPath $cctk -PathType Leaf)) { throw 'Dell Configure local staging failed.' }
-
-    $before = @{}
-    foreach ($option in @('AutoOn', 'AutoOnHr', 'AutoOnMn')) {
-        $query = @(& $cctk "--$option" 2>&1)
-        if ($LASTEXITCODE -ne 0) { throw "Dell BIOS $option query failed (exit $LASTEXITCODE): $($query -join ' ')" }
-        $before[$option] = $query -join "`n"
-    }
-    if ($before.AutoOn -match '(?im)^\s*AutoOn\s*=\s*SelectDays\s*:\s*([^\r\n]+)') {
-        $days = @($Matches[1] -split '\s*,\s*' | ForEach-Object { $_.Trim().ToLowerInvariant() } | Sort-Object -Unique)
-        if (($days -join ',') -eq 'fri,mon,sun,thu,tue,wed' -and
-            $before.AutoOnHr -match '(?im)^\s*AutoOnHr\s*=\s*0\s*$' -and
-            $before.AutoOnMn -match '(?im)^\s*AutoOnMn\s*=\s*0\s*$') { return 'AlreadyCompliant' }
-    }
-
-    # Dell documents SelectDays:Day,Day and one shared hour/minute.
-    $desired = '--AutoOn=SelectDays:Sun,Mon,Tue,Wed,Thu,Fri'
-    $output = @(& $cctk $desired '--AutoOnHr=0' '--AutoOnMn=0' 2>&1)
-    if ($LASTEXITCODE -ne 0) { throw "Dell BIOS AutoOn configuration failed (exit $LASTEXITCODE): $($output -join ' ')" }
-    $after = @{}
-    foreach ($option in @('AutoOn', 'AutoOnHr', 'AutoOnMn')) {
-        $readback = @(& $cctk "--$option" 2>&1)
-        if ($LASTEXITCODE -ne 0) { throw "Dell BIOS $option readback failed (exit $LASTEXITCODE): $($readback -join ' ')" }
-        $after[$option] = $readback -join "`n"
-    }
-    if ($after.AutoOn -notmatch '(?im)^\s*AutoOn\s*=\s*SelectDays\s*:\s*([^\r\n]+)') { throw 'Dell BIOS readback did not report SelectDays.' }
-    $days = @($Matches[1] -split '\s*,\s*' | ForEach-Object { $_.Trim().ToLowerInvariant() } | Sort-Object -Unique)
-    if (($days -join ',') -ne 'fri,mon,sun,thu,tue,wed' -or
-        $after.AutoOnHr -notmatch '(?im)^\s*AutoOnHr\s*=\s*0\s*$' -or
-        $after.AutoOnMn -notmatch '(?im)^\s*AutoOnMn\s*=\s*0\s*$') {
-        throw 'Dell BIOS readback did not match the Sunday/weekday midnight schedule.'
-    }
-    return 'Configured'
 }
 
 function Get-DellCommandConfigureLocalPath {
@@ -4274,6 +4610,10 @@ function Invoke-DellWakeOnLanPolicy {
             Write-Log ("Dell BIOS {0} already permits wired Wake-on-LAN: {1}." -f $selectedOption, $beforeValue) 'OK'
         }
         else {
+            if ($script:HelperCalled -and ($null -eq $script:DellBiosHelperVersion -or $script:DellBiosHelperExitCode -ne 0)) {
+                throw 'Earlier Dell BIOS operation incomplete. No additional BIOS write attempted through Command Configure.'
+            }
+            Assert-VendorWriteAllowed
             $setOutput = @(& $cctk ("--{0}=LanOnly" -f $selectedOption) 2>&1)
             $setExitCode = $LASTEXITCODE
             if ($setExitCode -ne 0) {
@@ -4359,130 +4699,163 @@ function Invoke-DellWakeOnLanPolicy {
         Add-RunFailure ("Dell Wake-on-LAN policy: {0}" -f $_.Exception.Message)
     }
 }
-
-function Invoke-AvAutoPowerOn {
-    if ($script:ComputerName -notmatch '(?i)(^|[-_])AV($|[-_])' -or $SkipAvAutoPowerOn) {
-        $script:AvAutoPowerOn.Status = 'Skipped'
-        return
-    }
-    Write-Section 'AV BIOS Auto Power-On'
-    $script:AvAutoPowerOn.Vendor = $script:DetectedVendor
-    try {
-        switch ($script:DetectedVendor) {
-            'HP'   { $script:AvAutoPowerOn.Status = Set-HpAvAutoPowerOn }
-            'Dell' { $script:AvAutoPowerOn.Status = Set-DellAvAutoPowerOn }
-            default { throw "Auto power-on not implemented for vendor $($script:DetectedVendor)." }
+function Invoke-VendorMaintenance {
+    Write-Section 'Vendor detection and scheduled power-on'
+    $script:DetectedVendor=Get-DriverVendor
+    $script:BiosAutoPowerOn=New-PowerOnRecord $script:DetectedVendor
+    $script:OmitSchedule=($SkipAvAutoPowerOn -and $script:ComputerName -match '(?i)(^|[-_])AV($|[-_])')
+    if ($script:ComputerName -match '(?i)(^|[-_])AV($|[-_])') { $script:AvAutoPowerOn=$script:BiosAutoPowerOn }
+    $script:FreezeState=Get-VendorFreezeState
+    Write-Log "Script 05 v$script:ScriptVersion. Vendor=$script:DetectedVendor. Deep Freeze=$script:FreezeState. Mode=$script:RunMode."
+    if (!$script:AuditSchedule -and $script:FreezeState -notin 'Thawed','NotInstalled') {
+        if ($script:FreezeState -eq 'Frozen') {
+            $script:BiosAutoPowerOn.Status='DeferredFrozen'
+            $script:BiosAutoPowerOn.Message='Frozen computer. No maintenance changes attempted.'
+            Write-Log $script:BiosAutoPowerOn.Message WARN
+            return
         }
-        Write-Log "AV BIOS schedule $($script:AvAutoPowerOn.Status): Sunday and Monday-Friday at 00:00; Saturday off." 'OK'
-        Add-YamlAction "AV BIOS auto power-on $($script:AvAutoPowerOn.Status): Sunday and Monday-Friday 00:00; Saturday off."
+        $script:BiosAutoPowerOn.Status='BlockedUnknownFreezeState'
+        throw "Deep Freeze state could not be verified. No changes attempted. $script:FreezeNote"
     }
-    catch {
-        $script:AvAutoPowerOn.Status = 'Failed'
-        $script:AvAutoPowerOn.Message = $_.Exception.Message
-        Add-RunFailure "AV BIOS auto power-on: $($_.Exception.Message)"
+    # Schedule enforcement is independent of inventory, driver scans and other BIOS policies.
+    if ($script:DetectedVendor -eq 'HP' -or !$script:AuditSchedule) {
+        $script:WorkingRoot=New-PrivateRunDirectory $script:WorkBase
     }
-}
+    if (!$script:AuditSchedule) { Assert-VendorWriteAllowed }
+    Invoke-PowerPolicy
+    if ($script:AuditSchedule -or $PowerOnOnly) { return }
 
-# -----------------------------
-# Main
-# -----------------------------
-$finalStatus = 'success'
-
-try {
-    Write-Section 'Initialization'
-
-    Ensure-Folder -Path $YamlLogFolder
-    Ensure-Folder -Path $WorkingRoot
-    Ensure-WorkingFolderPermissions -Path $WorkingRoot
-
-    Move-PreviousScriptLogs
-
-    Ensure-Folder -Path $script:TextLogStagingRoot
-    if (Test-Path -LiteralPath $script:WorkingTextLogPath -PathType Leaf) {
-        Remove-Item -LiteralPath $script:WorkingTextLogPath -Force -ErrorAction SilentlyContinue
-    }
-
-    $yamlName = "{0}-{1}-{2}.yml" -f $script:ComputerName, '05_Weekend_Vendor_Drivers_Update', $script:RunTimestamp
-    $yamlPath = Join-Path $YamlLogFolder $yamlName
-
-    Write-Log ("Old script 05 logs are archived under: {0}" -f $script:OldLogsFolder) 'INFO'
-    Write-Log ("YAML log will be written to: {0}" -f $yamlPath) 'INFO'
-    Write-Log ("Active text log is staged at: {0}" -f $script:WorkingTextLogPath) 'INFO'
-    Write-Log ("Completed text log will be published to: {0}" -f $script:TextLogPath) 'INFO'
-    Initialize-YamlLog -ComputerName $script:ComputerName -YamlPath $yamlPath
-    Initialize-HardwareTelemetry
-
-    Write-Log 'Initializing vendor driver update script...' 'INFO'
+    try {
+        Initialize-HardwareTelemetry
+        $script:CollectedBefore=($script:DriverInventoryBefore.Count -gt 0)
+        if (!$script:CollectedBefore) { Add-RunFailure 'No initial driver inventory. Change comparison disabled.' }
+    } catch { Add-RunFailure "Hardware inventory incomplete. $($_.Exception.Message)" }
     if ($script:InstallAllUpdates) {
-        Write-Log 'ALL-UPDATES OVERRIDE ENABLED: BIOS, firmware, storage, chipset, controller, and other normally excluded updates are permitted.' 'WARN'
-        Add-YamlAction 'ALL-UPDATES OVERRIDE ENABLED.'
+        Write-Log 'All updates explicitly permitted, including BIOS and firmware.' WARN
+    } elseif ($script:InstallBiosFirmware) {
+        Write-Log 'BIOS and firmware installation explicitly permitted.' WARN
+    } else {
+        Write-Log 'Standard driver policy. Firmware and BIOS upgrades excluded. Scheduled power-on remains enabled.'
     }
-    elseif ($script:InstallBiosFirmware) {
-        Write-Log 'BIOS/FIRMWARE OVERRIDE ENABLED: BIOS and firmware updates are permitted; other high-risk driver exclusions remain active.' 'WARN'
-        Add-YamlAction 'BIOS/FIRMWARE OVERRIDE ENABLED.'
-    }
-    else {
-        Write-Log 'Safe scheduled-update policy enabled. BIOS, firmware, and boot-critical driver families remain excluded.' 'INFO'
-        Add-YamlAction 'Safe scheduled-update policy enabled.'
-    }
-
-
-    Write-Section 'Vendor Detection'
-    $script:DetectedVendor = Get-DriverVendor
-    Write-Log ("Detected vendor workflow: {0}" -f $script:DetectedVendor) 'INFO'
-    Write-Log ("Working root: {0}" -f $WorkingRoot) 'INFO'
-
+    Assert-VendorWriteAllowed
     if ($script:DetectedVendor -eq 'HP') {
-        Invoke-VendorAdminPasswordCheck HP
         Invoke-HpDellCommandUpdateCleanup
         Invoke-HpNetworkBiosUpdatePolicy
         Invoke-HpWakeOnLanBiosSettings
-    }
-    elseif ($script:DetectedVendor -eq 'Dell') {
-        Invoke-VendorAdminPasswordCheck Dell
-    }
-
-    Invoke-AvAutoPowerOn
-
-    if ($script:DetectedVendor -eq 'HP') {
+        Assert-VendorWriteAllowed
         Invoke-HPPowerShellModuleMaintenance
         Invoke-HPDriverUpdates
-    }
-    elseif ($script:DetectedVendor -eq 'Dell') {
+    } elseif ($script:DetectedVendor -eq 'Dell') {
         Invoke-DellHpSoftwareCleanup
         Invoke-DellWakeOnLanPolicy
+        Assert-VendorWriteAllowed
         Invoke-DellDriverUpdates
     }
-    $script:DriverComparison = Get-DriverComparisonEvidence
-
-}
-catch {
-    $finalStatus = 'failed'
-    Add-RunFailure ("Script failed: {0}" -f $_.Exception.Message)
-}
-finally {
-    Write-Section 'Cleanup'
-    Remove-WorkingFolderRobust -Path $WorkingRoot
-
-    if ($script:RunFailures.Count -gt 0 -and $finalStatus -ne 'failed') {
-        $finalStatus = 'completed_with_warnings'
-    }
-
-    if ($script:RunFailures.Count -gt 0) {
-        Write-Log (("{0} driver update completed with one or more failures.") -f $script:DetectedVendor) 'WARN'
-    }
-    else {
-        Write-Log (("{0} driver update script completed successfully.") -f $script:DetectedVendor) 'OK'
-    }
-
-    Save-YamlLog -Status $finalStatus
-    Write-MaintenanceTelemetry -FinalStatus $finalStatus
-
-    # This must be the final logging action. No Write-Log calls should occur
-    # after publication because Elastic may open the completed file immediately.
-    Publish-CompletedTextLog
+    Assert-VendorWriteAllowed
+    $script:DriverComparison=Get-DriverComparisonEvidence
 }
 
-if ($finalStatus -eq 'failed') { exit 1 }
-elseif ($script:RunFailures.Count -gt 0) { exit 2 }
-else { exit 0 }
+function Complete-VendorRun {
+    param([string]$Status)
+    if ($Status -ne 'failed') {
+        if ($script:BiosAutoPowerOn.Status -eq 'DeferredFrozen') { $Status='deferred_frozen' }
+        elseif ($script:RunFailures.Count) { $Status='completed_with_warnings' }
+    }
+    $code=if ($Status -eq 'failed') { 1 } elseif ($script:RunFailures.Count) { 2 } else { 0 }
+    if ($script:AuditSchedule) {
+        if (!$script:ScheduleStarted -or $null -eq $script:BiosAutoPowerOn.Compliant) { $code=1 }
+        $script:BiosAutoPowerOn | Format-List Vendor,Status,Compliant,ObservedMode,ObservedDays,ObservedTime,SundayEnabled,MondayEnabled,CheckedUtc,Message | Out-Host
+        Write-Host "Power-on audit finished. No BIOS changes or updates requested. ExitCode=$code."
+        return $code
+    }
+    Write-Log "Script 05 operation result $Status. ExitCode=$code. Power-on=$($script:BiosAutoPowerOn.Status)."
+    try { Save-YamlLog -Status $Status }
+    catch { $script:ReportingFailure="YAML publication failed. $($_.Exception.Message)"; Write-Log $script:ReportingFailure WARN }
+    $event=$null
+    try { $event=Write-MaintenanceTelemetry -FinalStatus $Status }
+    catch { $script:ReportingFailure="Cannot build telemetry. $($_.Exception.Message)"; Write-Log $script:ReportingFailure WARN }
+    try { Publish-CompletedTextLog }
+    catch { $script:ReportingFailure="Text log publication failed. $($_.Exception.Message)"; Write-Warning $script:ReportingFailure }
+    if ($null -ne $event) {
+        $event.TextLogPublished=$script:TextPublished
+        if ($script:ReportingFailure) {
+            $event.Status='reporting_failed'
+            $event.ExitCode=4
+            $event.ReportingFailure=$script:ReportingFailure
+        }
+        $saved=$false
+        try {
+            Write-JsonAtomically -Path $script:LatestTelemetry -Json ($event | ConvertTo-Json -Depth 12)
+            $saved=$true
+        } catch {
+            $script:ReportingFailure="Local result publication failed. $($_.Exception.Message)"
+            $event.Status='reporting_failed'; $event.ExitCode=4; $event.ReportingFailure=$script:ReportingFailure
+            Write-Warning $script:ReportingFailure
+        }
+        try {
+            Write-VendorTelemetryLine -Path $script:TelemetryNdjson -JsonLine ($event | ConvertTo-Json -Depth 12 -Compress)
+        } catch {
+            $script:ReportingFailure="Telemetry append failed. $($_.Exception.Message)"
+            $event.Status='reporting_failed'; $event.ExitCode=4; $event.ReportingFailure=$script:ReportingFailure
+            Write-Warning $script:ReportingFailure
+            if ($saved) {
+                try { Write-JsonAtomically -Path $script:LatestTelemetry -Json ($event | ConvertTo-Json -Depth 12) }
+                catch { Write-Warning 'Failed to mark latest report as incomplete.' }
+            }
+        }
+    } else { $script:ReportingFailure='No telemetry object was produced.' }
+    if ($script:ReportingFailure) { return 4 }
+    return $code
+}
+
+# Main. The optional audit does not import the framework or publish maintenance
+# logs. HP BCU requires a temporary local export, removed with the run directory.
+$mutex=$null
+$held=$false
+$ready=$false
+$code=1
+$status='success'
+$oldTemp=$env:TEMP
+$oldTmp=$env:TMP
+try {
+    if (![Environment]::Is64BitProcess -and [Environment]::Is64BitOperatingSystem) { throw 'Use native 64-bit Windows PowerShell.' }
+    if (!$script:ComputerName -or $script:ComputerName -ine [Environment]::MachineName) { throw 'Computer identity could not be verified.' }
+    if (($PowerOnOnly -or $script:AuditSchedule) -and ($All -or $IncludeBIOS -or $IncludeSoftware -or $SkipAvAutoPowerOn)) {
+        throw 'Use the power-on modes without driver or skip options.'
+    }
+    $mutex=[Threading.Mutex]::new($false,'Global\Compton_VendorDrivers_05')
+    try { $held=$mutex.WaitOne(0) } catch [Threading.AbandonedMutexException] { $held=$true }
+    if (!$held) { throw 'Another Script 05 run is active.' }
+    if (!$script:AuditSchedule) {
+        Import-Module -Name 'C:\Scripts\Maintenance.Framework.psm1' -Force -DisableNameChecking -ErrorAction Stop
+        $null=Initialize-MaintenanceEnvironment -ScriptRoot 'C:\Scripts' -LogRoot $YamlLogFolder
+        Ensure-Folder $YamlLogFolder
+        if (!$PowerOnOnly) { Move-PreviousScriptLogs }
+        Ensure-Folder $script:TextLogStagingRoot
+        $label=if ($PowerOnOnly) { '05_PowerOnOnly' } else { '05_Weekend_Vendor_Drivers_Update' }
+        $yamlPath=Join-Path $YamlLogFolder ("{0}-{1}-{2}.yml" -f $script:ComputerName,$label,$script:RunTimestamp)
+        Initialize-YamlLog -ComputerName $script:ComputerName -YamlPath $yamlPath
+    }
+    $ready=$true
+    Invoke-VendorMaintenance
+} catch {
+    $status='failed'
+    Add-RunFailure "Script 05 stopped. $($_.Exception.Message)"
+} finally {
+    $env:TEMP=$oldTemp
+    $env:TMP=$oldTmp
+    try {
+        if ($ready) {
+            # This final query is read-only, even on the error path. No later step writes BIOS settings.
+            try { Confirm-Schedule }
+            catch { $status='failed'; Add-RunFailure "Schedule verification failed. $($_.Exception.Message)" }
+            Remove-PrivateRunDirectory
+            $code=Complete-VendorRun $status
+        }
+    } catch { $code=4; Write-Warning "Unable to finalize Script 05. $($_.Exception.Message)" }
+    finally {
+        if ($held) { $mutex.ReleaseMutex() }
+        if ($mutex) { $mutex.Dispose() }
+    }
+}
+exit $code

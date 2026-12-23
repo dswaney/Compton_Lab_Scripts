@@ -1,14 +1,16 @@
 ﻿# TechConsoleForcePatch: 1.0.0
-# ScriptVersion: 1.3.6
+# ScriptVersion: 1.3.7
 # Deep Freeze: check live status, and protection drivers.
 #requires -Version 5.1
 <#
 .SYNOPSIS
-    Checks Faronics Deep Freeze state and writes one Elastic-friendly JSON event file per run.
+    Reads Deep Freeze state and reports observations and publication failures separately.
 .NOTES
     Script: 16_Check_Deep_Freeze_Status.ps1
-    Version: 1.3.6
-    Updated: 2026-09-09
+    Version: 1.3.7
+    Updated: 2026-12-21
+    Changes: 1.3.7 keeps the measured state when a reporting channel fails.
+             Verifies computer identity for history and retains incomplete KB evidence.
     Changes: 1.3.0 tracks the first observation of the current state and publishes
              ThawedSinceUtc, ThawedForDays, ThawedForHours, PreviousState, and
              StateChanged fields for an Elastic/Kibana latest-state dashboard.
@@ -27,10 +29,10 @@ Set-StrictMode -Version 2.0
 $ErrorActionPreference = 'Stop'
 
 $ScriptName = '16_Check_Deep_Freeze_Status.ps1'
-$ScriptVersion = '1.3.6'
+$ScriptVersion = '1.3.7'
 $LogDirectory = 'C:\Logs'
 $DeepFreezeLogDirectory = Join-Path $LogDirectory 'DeepFreeze'
-$DeepFreezeStateDirectory = Join-Path $env:ProgramData 'Example\DeepFreeze'
+$DeepFreezeStateDirectory = Join-Path $env:ProgramData 'Compton\DeepFreeze'
 $DeepFreezeStatePath = Join-Path $DeepFreezeStateDirectory '16_Check_Deep_Freeze_Status.state.json'
 $ComputerName = $env:COMPUTERNAME
 $RunId = [guid]::NewGuid().ToString()
@@ -66,7 +68,7 @@ function Get-CCFilesystem410 {
     $s.Reason="C: $health / $op"
     if ($op -match 'Spot\s*Fix|Full\s*Repair|Repair\s*Needed' -or $health -eq 'Unhealthy') { $s.State='Attention' }
     elseif ($s.Dirty -eq $true -or $health -eq 'Warning' -or $op -match 'Scan\s*Needed' -or $s.Boot -like 'Explicit*') { $s.State='Review' }
-    elseif ($s.Dirty -eq $false -and $health -eq 'Healthy' -and $op -eq 'OK') { $s.State='Clear' }
+    elseif ($s.Dirty -eq $false -and $health -eq 'Healthy' -and $op -eq 'OK' -and $s.Boot -ne 'Unknown') { $s.State='Clear' }
     if ($s.Dirty -eq $true) { $s.Reason+=' / dirty' }
     elseif ($null -eq $s.Dirty) { $s.Reason+=' / dirty bit unavailable' }
     if ($History) {
@@ -106,16 +108,44 @@ function New-StringArrayForJson {
     return ,([object[]]$items)
 }
 
-function Write-JsonAtomically {
-    [CmdletBinding()]
-    param(
-        [Parameter(Mandatory)][string]$Path,
-        [Parameter(Mandatory)][string]$Json
-    )
+function ConvertTo-ObservationUtc {
+    param($Value)
+    if ($Value -is [datetimeoffset]) { return $Value.UtcDateTime }
+    if ($Value -is [datetime]) { return $Value.ToUniversalTime() }
+    if ([string]::IsNullOrWhiteSpace([string]$Value)) { throw 'Missing timestamp.' }
+    return [datetimeoffset]::Parse([string]$Value,[Globalization.CultureInfo]::InvariantCulture,[Globalization.DateTimeStyles]::AssumeLocal).UtcDateTime
+}
 
-    $temporary = '{0}.{1}.tmp' -f $Path, ([guid]::NewGuid().Guid)
-    [IO.File]::WriteAllText($temporary, $Json, (New-Object Text.UTF8Encoding($false)))
-    Move-Item -LiteralPath $temporary -Destination $Path -Force
+function Write-JsonAtomically {
+    param([Parameter(Mandatory)][string]$Path,[Parameter(Mandatory)][string]$Json)
+    # Prepare a complete file on the same volume. Do not delete a good snapshot before replacement.
+    $file = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path)
+    $tmp = $file + '.' + [guid]::NewGuid().ToString('N') + '.tmp'
+    try {
+        $bytes = [Text.Encoding]::UTF8.GetBytes($Json)
+        $stream = [IO.File]::Open($tmp,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None)
+        try { $stream.Write($bytes,0,$bytes.Length); $stream.Flush($true) }
+        finally { $stream.Dispose() }
+        if ([IO.File]::ReadAllText($tmp) -cne $Json) { throw "Snapshot read-back failed for $Path." }
+        if ([IO.File]::Exists($file)) {
+            [IO.File]::Replace($tmp,$file,[System.Management.Automation.Language.NullString]::Value)
+        } else { [IO.File]::Move($tmp,$file) }
+    } finally { if ([IO.File]::Exists($tmp)) { [IO.File]::Delete($tmp) } }
+}
+
+function Write-CheckedTelemetryLine {
+    param([Parameter(Mandatory)][string]$Path,[Parameter(Mandatory)][string]$JsonLine)
+    # A void-returning framework is valid. Explicit rejection must stop the associated checkpoint.
+    $responses = @(Write-MaintenanceTelemetryLine -Path $Path -JsonLine $JsonLine -ErrorAction Stop)
+    foreach ($response in $responses) {
+        if ($null -eq $response) { continue }
+        if ($response -is [bool] -and -not $response) { throw 'The maintenance framework rejected the telemetry append.' }
+        if ($response -is [Collections.IDictionary]) {
+            if ($response.Contains('Success') -and $false -eq $response['Success']) { throw 'Telemetry append failed.' }
+        } elseif ($response.PSObject.Properties['Success'] -and $false -eq $response.Success) {
+            throw 'Telemetry append failed.'
+        }
+    }
 }
 
 function Update-DeepFreezeStateTracking {
@@ -134,18 +164,18 @@ function Update-DeepFreezeStateTracking {
 
     if (Test-Path -LiteralPath $DeepFreezeStatePath -PathType Leaf) {
         try {
-            $prior = Get-Content -LiteralPath $DeepFreezeStatePath -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
+            $prior = Get-Content -LiteralPath $DeepFreezeStatePath -Raw -Encoding UTF8 -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
+            if ($prior.ComputerName -ne $ComputerName -or $prior.SchemaVersion -ne '1.0' -or
+                $prior.State -notin 'Frozen','Thawed','Unknown','NotInstalled') {throw 'Previous state does not match this computer or schema.'}
+            $previousStateSince = ConvertTo-ObservationUtc $prior.StateSinceUtc
+            $observed = ConvertTo-ObservationUtc $prior.LastObservedUtc
+            if ($previousStateSince -gt $observed -or $observed -gt $ObservedAt.ToUniversalTime()) {throw 'Previous state timestamps are inconsistent.'}
             $previousState = [string]$prior.State
-
-            $parsedStateSince = [datetimeoffset]::MinValue
-            if (-not [string]::IsNullOrWhiteSpace([string]$prior.StateSinceUtc) -and
-                [datetimeoffset]::TryParse([string]$prior.StateSinceUtc, [ref]$parsedStateSince)) {
-                $previousStateSince = $parsedStateSince.UtcDateTime
-            }
         }
         catch {
             # A damaged tracking file starts a new observation period. The status
             # audit itself must continue and publish the current DFC result.
+            Write-Warning 'Ignoring unreadable, foreign or inconsistent Deep Freeze history.'
             $previousState = $null
             $previousStateSince = $null
         }
@@ -209,15 +239,16 @@ function Remove-ExpiredDeepFreezeLogs {
 
 
 function Get-UpdateBootEvidence {
+    $data=[ordered]@{BootUtc=$null;State='NoRecentRun';AfterRun=$null;RunId=$null;MatchedKBs=@();UnconfirmedKBs=@();PendingNow=$null}
     try {
-        $os=Get-CimInstance Win32_OperatingSystem -ErrorAction Stop
-        $boot=$os.LastBootUpTime.ToUniversalTime()
-        $data=[ordered]@{BootUtc=$boot.ToString('o');State='NoRecentRun';AfterRun=$null;RunId=$null;MatchedKBs=@();UnconfirmedKBs=@();PendingNow=$null}
+        $os=Get-CimInstance Win32_OperatingSystem -OperationTimeoutSec 15 -ErrorAction Stop
+        $boot=ConvertTo-ObservationUtc $os.LastBootUpTime
+        $data.BootUtc=$boot.ToString('o')
         try { $data.PendingNow=[bool](New-Object -ComObject Microsoft.Update.SystemInfo).RebootRequired } catch {}
-        $file='C:\Logs\06_Weekend_Windows_Updates.latest.json'
-        if(!(Test-Path -LiteralPath $file)){return $data}
-        $r=Get-Content -Raw -LiteralPath $file | ConvertFrom-Json
-        $t=[datetimeoffset]::Parse($r.EndTime).UtcDateTime
+        $file=Join-Path $LogDirectory '06_Weekend_Windows_Updates.latest.json'
+        if(!(Test-Path -LiteralPath $file -PathType Leaf -ErrorAction Stop)){return $data}
+        $r=Get-Content -Raw -Encoding UTF8 -LiteralPath $file -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
+        $t=ConvertTo-ObservationUtc $r.EndTime
         if($r.ComputerName -ne $env:COMPUTERNAME -or $t -lt [datetime]::UtcNow.AddDays(-7) -or $t -gt [datetime]::UtcNow){return $data}
         $data.RunId=[string]$r.RunId
         $data.AfterRun=($boot -gt $t)
@@ -226,9 +257,10 @@ function Get-UpdateBootEvidence {
         $data.State='NoLaterBoot'
         if($data.AfterRun){
             $data.State='LaterBoot'
-            $want=@([regex]::Matches(($r.InstalledKBs -join ' '),'(?i)\b(?:KB)?(\d{6,8})\b') | ForEach-Object { 'KB'+$_.Groups[1].Value } | Sort-Object -Unique)
+            $want=@([regex]::Matches(($r.InstalledKBs -join ' '),'(?i)\b(?:KB)?(\d{6,9})\b') | ForEach-Object { 'KB'+$_.Groups[1].Value } | Sort-Object -Unique)
             if($want.Count){
                 $data.State='HotfixQueryUnavailable'
+                $data.UnconfirmedKBs=$want
                 $have=@(Get-HotFix -ErrorAction Stop | Select-Object -ExpandProperty HotFixID)
                 $data.MatchedKBs=@($want | Where-Object { $_ -in $have })
                 $data.UnconfirmedKBs=@($want | Where-Object { $_ -notin $have })
@@ -236,7 +268,11 @@ function Get-UpdateBootEvidence {
             }
         }
         return $data
-    } catch { return [ordered]@{State='Unavailable';Reason=$_.Exception.Message} }
+    } catch {
+        if ($data.State -ne 'HotfixQueryUnavailable') { $data.State='Unavailable' }
+        $data['Reason']=$_.Exception.Message
+        return $data
+    }
 }
 
 function Write-DeepFreezeLog {
@@ -253,21 +289,18 @@ function Write-DeepFreezeLog {
         [string]$FailureStage = $null
     )
 
-    if (-not (Test-Path -LiteralPath $DeepFreezeLogDirectory -PathType Container)) {
-        New-Item -Path $DeepFreezeLogDirectory -ItemType Directory -Force | Out-Null
+    $issues=New-Object 'System.Collections.Generic.List[string]'
+    $eventTime=Get-Date
+    $isFrozen=if ($State -eq 'Frozen') {$true} elseif ($State -eq 'Thawed') {$false} else {$null}
+    $alertRequired=$State -in 'Thawed','Unknown'
+    try { $stateTracking=Update-DeepFreezeStateTracking -State $State -ObservedAt $eventTime }
+    catch {
+        $issues.Add("State history unavailable. $($_.Exception.Message)")
+        $stateTracking=[pscustomobject]@{PreviousState=$null;StateChanged=$null;StateSinceUtc=$null;ThawedSinceUtc=$null;ThawedForDays=$null;ThawedForHours=$null}
     }
 
-    if (-not (Test-Path -LiteralPath $LogDirectory -PathType Container)) {
-        New-Item -Path $LogDirectory -ItemType Directory -Force | Out-Null
-    }
-
-    $eventTime = Get-Date
-    $isFrozen = if ($State -eq 'Frozen') { $true } elseif ($State -eq 'Thawed') { $false } else { $null }
-    $alertRequired = ($State -eq 'Thawed' -or $State -eq 'Unknown')
-    $stateTracking = Update-DeepFreezeStateTracking -State $State -ObservedAt $eventTime
-
-    if ($State -eq 'Thawed') {
-        $Message = '{0} First observed thawed at {1}; {2} complete day(s) and {3} hour(s) thawed as of this check.' -f `
+    if ($State -eq 'Thawed' -and $stateTracking.ThawedSinceUtc) {
+        $Message = '{0} First observed thawed at {1}; Observed duration {2} complete day(s) ({3} total hours).' -f `
             $Message,$stateTracking.ThawedSinceUtc,$stateTracking.ThawedForDays,$stateTracking.ThawedForHours
     }
 
@@ -301,7 +334,12 @@ function Write-DeepFreezeLog {
     $eventFilePath = Join-Path $DeepFreezeLogDirectory $eventFileName
 
     $json = $record | ConvertTo-Json -Compress
-    Set-Content -LiteralPath $eventFilePath -Value $json -Encoding UTF8 -Force -ErrorAction Stop
+    try {
+        if (!(Test-Path -LiteralPath $DeepFreezeLogDirectory -PathType Container)) {
+            New-Item -Path $DeepFreezeLogDirectory -ItemType Directory -Force -ErrorAction Stop | Out-Null
+        }
+        Write-JsonAtomically -Path $eventFilePath -Json $json
+    } catch { $issues.Add("Per-run event unavailable. $($_.Exception.Message)"); $eventFilePath=$null }
 
     # Write one schema-stable event into the common maintenance telemetry stream.
     $status = if ($ScriptExitCode -ne 0) {
@@ -367,15 +405,38 @@ function Write-DeepFreezeLog {
         EventFilePath = $eventFilePath
     }
 
-    $compact = $maintenanceEvent | ConvertTo-Json -Depth 10 -Compress
-    $pretty  = $maintenanceEvent | ConvertTo-Json -Depth 10
-
-    Write-MaintenanceTelemetryLine -Path $TelemetryPath -JsonLine $compact
-    Write-JsonAtomically -Path $LatestTelemetryPath -Json $pretty
-
+    # A publication error must never write a second, artificial Unknown observation.
+    $maintenanceEvent['ObservationStatus']=$status
+    $maintenanceEvent['ObservationExitCode']=$ScriptExitCode
+    $published=$false
+    if ($script:FrameworkFailure) { $issues.Add($script:FrameworkFailure) }
+    if ($issues.Count) {
+        $maintenanceEvent.Status='Failed'
+        $maintenanceEvent.ExitCode=1
+        if (!$ScriptExitCode) {$maintenanceEvent.FailureStage='Reporting';$maintenanceEvent.FailureMessage=$issues -join ' / '}
+        $maintenanceEvent['ReportingErrors']=$issues.ToArray()
+    }
+    if (!$script:FrameworkFailure) {
+        try {
+            Write-CheckedTelemetryLine -Path $TelemetryPath -JsonLine ($maintenanceEvent | ConvertTo-Json -Depth 10 -Compress)
+            $published=$true
+        } catch { $issues.Add("NDJSON append failed. $($_.Exception.Message)") }
+    }
+    $maintenanceEvent['TelemetryAppended']=$published
+    if ($issues.Count) {
+        $maintenanceEvent.Status='Failed'
+        $maintenanceEvent.ExitCode=1
+        if (!$ScriptExitCode) {$maintenanceEvent.FailureStage='Reporting';$maintenanceEvent.FailureMessage=$issues -join ' / '}
+    }
+    $maintenanceEvent['ReportingErrors']=$issues.ToArray()
+    try { Write-JsonAtomically -Path $LatestTelemetryPath -Json ($maintenanceEvent | ConvertTo-Json -Depth 10) }
+    catch { $issues.Add("Latest JSON unavailable. $($_.Exception.Message)") }
     Write-Host ('{0} [{1}] [{2}] [{3}] {4}' -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'),$ComputerName,$Level,$State,$Message)
-    Write-Host ('Elastic event file: {0}' -f $eventFilePath)
-    Write-Host ('Maintenance telemetry: {0}' -f $TelemetryPath)
+    if ($eventFilePath) {Write-Host "Deep Freeze event file $eventFilePath"}
+    if ($published) {Write-Host "Appended local maintenance telemetry to $TelemetryPath"}
+    foreach ($issue in $issues) {Write-Warning $issue}
+    if ($issues.Count) {return 1}
+    return $ScriptExitCode
 }
 
 function Get-CCFreeze41 {
@@ -395,7 +456,10 @@ function Get-CCFreeze41 {
                 $p=Start-Process -FilePath $file -ArgumentList 'get /ISFROZEN' -PassThru -WindowStyle Hidden -ErrorAction Stop
                 try {
                     $null=$p.Handle
-                    if (!$p.WaitForExit(8000)) {throw 'DFC timed out'}
+                    if (!$p.WaitForExit(8000)) {
+                        try { if (!$p.HasExited) { $p.Kill(); [void]$p.WaitForExit(2000) } } catch { Write-Warning 'Timed-out DFC status query could not be stopped.' }
+                        throw 'DFC timed out'
+                    }
                     $p.Refresh()
                     $code=$p.ExitCode
                     $script:Exit421=$code
@@ -433,71 +497,39 @@ function Get-CCFreeze41 {
         return 'NotInstalled'
     } catch {$script:FreezeNote=$_.Exception.Message;return 'Unknown'}
 }
-$dfcPath=$null
+$script:FrameworkFailure=$null
+$script:CurrentStage='DetectDeepFreeze'
+$detected=Get-CCFreeze41
+$dfcPath=$script:Dfc421
 try {
-    $script:CurrentStage='DetectDeepFreeze'
-    $detected=Get-CCFreeze41
-    $dfcPath=$script:Dfc421
-    $script:CurrentStage = 'LoadMaintenanceFramework'
-    $MaintenanceFrameworkPath = 'C:\Scripts\Maintenance.Framework.psm1'
-    Import-Module -Name $MaintenanceFrameworkPath -Force -ErrorAction Stop
+    Import-Module -Name 'C:\Scripts\Maintenance.Framework.psm1' -Force -DisableNameChecking -ErrorAction Stop
+    if ([version](Get-MaintenanceFrameworkVersion) -lt [version]'2.4.0') {throw 'Script 16 requires Maintenance.Framework 2.4.0 or newer.'}
+} catch { $script:FrameworkFailure="Framework unavailable. $($_.Exception.Message)" }
 
-    $requiredFrameworkVersion = [version]'2.4.0'
-    $currentFrameworkVersion = [version](Get-MaintenanceFrameworkVersion)
-    if ($currentFrameworkVersion -lt $requiredFrameworkVersion) {
-        throw "Script 16 requires Maintenance.Framework.psm1 version $requiredFrameworkVersion or newer. Installed version: $currentFrameworkVersion"
-    }
-
-    if ($detected -in 'NotInstalled') {
-        Write-DeepFreezeLog -Level INFO -State 'NotInstalled' -Installed $false -OverallResult 'NotInstalled' -ScriptExitCode 0 -Message "$detected. $script:FreezeNote"
-        exit 0
-    }
-    if ($detected -eq 'Unknown') {
-        Write-DeepFreezeLog -Level ERROR -State 'Unknown' -Installed $true -OverallResult 'QueryFailed' -ScriptExitCode 1 -Message $script:FreezeNote
-        exit 1
-    }
-    Remove-ExpiredDeepFreezeLogs
-    $dfcExitCode=$script:Exit421
-    $dfcOutput=@($script:FreezeNote)
-    switch ($dfcExitCode) {
-        0 {
-            Write-DeepFreezeLog -Level WARN -State 'Thawed' -DfcExitCode 0 -DfcPath $dfcPath -DfcOutput $dfcOutput `
-                -OverallResult 'Thawed' -ScriptExitCode 0 `
-                -Message 'ALERT: Deep Freeze is installed but this workstation is THAWED (unfrozen).'
-            exit 0
+try {
+    $row=@{State=$detected;DfcPath=$dfcPath;DfcExitCode=$script:Exit421;DfcOutput=@($script:FreezeNote);ScriptExitCode=0}
+    switch ($detected) {
+        'NotInstalled' {
+            $row.Level='INFO';$row.Installed=$false;$row.OverallResult='NotInstalled'
+            $row.Message="NotInstalled. $script:FreezeNote"
         }
-        1 {
-            Write-DeepFreezeLog -Level INFO -State 'Frozen' -DfcExitCode 1 -DfcPath $dfcPath -DfcOutput $dfcOutput `
-                -OverallResult 'Frozen' -ScriptExitCode 0 `
-                -Message 'Deep Freeze is installed and the workstation is Frozen.'
-            exit 0
+        'Frozen' {
+            $row.Level='INFO';$row.OverallResult='Frozen'
+            $row.Message='Deep Freeze is installed and the workstation is Frozen.'
+        }
+        'Thawed' {
+            $row.Level='WARN';$row.OverallResult='Thawed'
+            $row.Message='ALERT: Deep Freeze is installed but this workstation is THAWED (unfrozen).'
         }
         default {
-            $outputText = ($dfcOutput -join ' | ').Trim()
-            if ([string]::IsNullOrWhiteSpace($outputText)) { $outputText = 'No DFC output returned.' }
-            $scriptExitCode = if ($dfcExitCode -eq 0) { 1 } else { [int]$dfcExitCode }
-            Write-DeepFreezeLog -Level ERROR -State 'Unknown' -DfcExitCode $dfcExitCode -DfcPath $dfcPath -DfcOutput $dfcOutput `
-                -OverallResult 'QueryFailed' -ScriptExitCode $scriptExitCode -FailureStage $script:CurrentStage `
-                -Message "Deep Freeze status query failed. DFC exit code=$dfcExitCode. Output=$outputText"
-            exit $scriptExitCode
+            $row.State='Unknown';$row.Level='ERROR';$row.OverallResult='QueryFailed'
+            $row.ScriptExitCode=1;$row.FailureStage='DetectDeepFreeze';$row.Message=$script:FreezeNote
         }
     }
-}
-catch {
-    $failureMessage = "Unhandled Deep Freeze status check error: $($_.Exception.Message)"
-    try {
-        if (Get-Command Write-MaintenanceTelemetryLine -ErrorAction SilentlyContinue) {
-            Write-DeepFreezeLog -Level ERROR -State 'Unknown' -Installed (-not [string]::IsNullOrWhiteSpace($dfcPath)) `
-                -DfcPath $dfcPath -DfcOutput @() `
-                -OverallResult 'UnhandledError' -ScriptExitCode 1 -FailureStage $script:CurrentStage `
-                -Message $failureMessage
-        }
-        else {
-            Write-Host ('{0} [{1}] [ERROR] [Unknown] {2}' -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'),$ComputerName,$failureMessage)
-        }
-    }
-    catch {
-        Write-Host ('{0} [{1}] [ERROR] [Unknown] {2}' -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'),$ComputerName,$failureMessage)
-    }
+    $code=Write-DeepFreezeLog @row
+    Remove-ExpiredDeepFreezeLogs
+    exit $code
+} catch {
+    Write-Warning "Deep Freeze observation $detected. Report could not be completed. $($_.Exception.Message)"
     exit 1
 }

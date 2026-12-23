@@ -1,46 +1,69 @@
-﻿<# 
-Check-ADPasswordExpiry.ps1
-Prompts for an AD username and shows password expiry status/date.
-#>
+﻿#requires -Version 5.1
+# ScriptName: Check-ADPasswordExpiry.ps1
+# ScriptVersion: 1.0.0
+# LastUpdated: 2026-12-21
+# Read-only RSAT lookup. With no argument, prompt for the account.
+[CmdletBinding()]
+param([string]$UserName)
 
-try {
-    Import-Module ActiveDirectory -ErrorAction Stop
-} catch {
-    Write-Host "ERROR: ActiveDirectory module not found. Install RSAT (AD PowerShell) and try again." -ForegroundColor Red
+try { Import-Module ActiveDirectory -ErrorAction Stop }
+catch {
+    Write-Host "Cannot load the ActiveDirectory module. Check RSAT and permissions. $($_.Exception.Message)" -ForegroundColor Red
     exit 1
 }
-
-$userInput = Read-Host "Enter AD username (samAccountName like jdoe OR UPN like jdoe@domain.com)"
-if ([string]::IsNullOrWhiteSpace($userInput)) {
-    Write-Host "No username entered. Exiting." -ForegroundColor Yellow
+if (-not $PSBoundParameters.ContainsKey('UserName')) {
+    $UserName = Read-Host 'Enter the AD account name or user principal name'
+}
+if ([string]::IsNullOrWhiteSpace($UserName)) {
+    Write-Host 'Enter one account name.' -ForegroundColor Yellow
     exit 1
 }
-
+$lookup = $UserName.Trim()
+$options = @{
+    ResultSetSize = 2
+    Properties = @('Enabled','PasswordExpired','PasswordNeverExpires','PasswordLastSet','LockedOut','msDS-UserPasswordExpiryTimeComputed')
+    ErrorAction = 'Stop'
+}
 try {
-    $u = Get-ADUser -Identity $userInput -Properties `
-        Enabled, PasswordExpired, PasswordNeverExpires, PasswordLastSet, LockedOut, `
-        msDS-UserPasswordExpiryTimeComputed -ErrorAction Stop
-} catch {
-    try {
-        $u = Get-ADUser -Filter "UserPrincipalName -eq '$userInput'" -Properties `
-            Enabled, PasswordExpired, PasswordNeverExpires, PasswordLastSet, LockedOut, `
-            msDS-UserPasswordExpiryTimeComputed -ErrorAction Stop
-    } catch {
-        Write-Host "ERROR: Could not find user '$userInput' in AD." -ForegroundColor Red
-        exit 1
+    # Let the AD filter engine bind the value. Never interpolate user input into expressions.
+    if ($lookup.Contains('@')) {
+        $users = @(Get-ADUser -Filter { UserPrincipalName -eq $lookup } @options)
+    } else {
+        $users = @(Get-ADUser -Filter { SamAccountName -eq $lookup } @options)
     }
+} catch {
+    Write-Host "Active Directory query failed. $($_.Exception.Message)" -ForegroundColor Red
+    exit 1
 }
-
-# Compute expiry date (safe)
+if ($users.Count -ne 1) {
+    if ($users.Count -eq 0) { Write-Host 'No matching account in the queried domain.' -ForegroundColor Yellow }
+    else { Write-Host 'Multiple accounts matched. Check the account name and domain.' -ForegroundColor Red }
+    exit 1
+}
+$u = $users[0]
+$raw = $u.'msDS-UserPasswordExpiryTimeComputed'
+[long]$ticks = 0
+$known = [long]::TryParse([string]$raw,[ref]$ticks)
 $expiry = $null
-$rawExpiry = $u.'msDS-UserPasswordExpiryTimeComputed'
-
-try { $rawExpiry = [Int64]$rawExpiry } catch { $rawExpiry = $null }
-
-if (-not $u.PasswordNeverExpires -and $rawExpiry -and $rawExpiry -gt 0) {
-    try { $expiry = [DateTime]::FromFileTime($rawExpiry) } catch { $expiry = $null }
+if ($known -and $ticks -gt 0 -and $ticks -lt [long]::MaxValue) {
+    try { $expiry = [datetime]::FromFileTime($ticks) } catch { $expiry = $null }
 }
-
+$color = 'Yellow'
+if ($u.PasswordExpired -eq $true) {
+    $summary = 'Expired or a password change is required.'; $color = 'Red'
+} elseif ($u.PasswordNeverExpires -eq $true) {
+    $summary = 'Password never expires is set on this account.'
+} elseif ($known -and $ticks -eq 0) {
+    $summary = 'No last-set time. Check whether a password change is required at next sign-in.'
+} elseif ($known -and $ticks -eq [long]::MaxValue) {
+    $summary = 'AD returned no finite expiration date under the effective policy.'
+} elseif ($null -eq $expiry) {
+    $summary = 'Expiration unknown. Check permissions and the computed AD attribute.'
+} elseif ($expiry -le (Get-Date)) {
+    $summary = 'The computed expiration date has passed.'; $color = 'Red'
+} else {
+    $summary = "Password expires $expiry (local time)."; $color = 'Green'
+}
 Write-Host ""
 Write-Host "Results:" -ForegroundColor Cyan
 [pscustomobject]@{
@@ -52,13 +75,4 @@ Write-Host "Results:" -ForegroundColor Cyan
     PasswordLastSet      = $u.PasswordLastSet
     PasswordExpiryDate   = $expiry
 } | Format-List
-
-if ($u.PasswordNeverExpires) {
-    Write-Host "Summary: Password is set to NEVER expire." -ForegroundColor Yellow
-} elseif ($u.PasswordExpired) {
-    Write-Host "Summary: Password IS EXPIRED." -ForegroundColor Red
-} elseif ($expiry) {
-    Write-Host ("Summary: Password is NOT expired. Expires: {0}" -f $expiry) -ForegroundColor Green
-} else {
-    Write-Host "Summary: Password is NOT marked expired. Expiry date could not be computed." -ForegroundColor Green
-}
+Write-Host $summary -ForegroundColor $color

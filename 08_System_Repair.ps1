@@ -1,10 +1,21 @@
 ﻿# TechConsoleForcePatch: 1.0.0
 # =====================================================================
 # ScriptName: 08_System_Repair.ps1
-# ScriptVersion: 4.14.7
+# ScriptVersion: 4.14.11
 # Deep Freeze: check live status, and protection drivers.
-# LastUpdated: 2026-12-16
-# Changes: v4.14.7 gates cleanmgr on live Sunday readings and records follow-up capacity.
+# LastUpdated: 2026-12-22
+# ComponentRepairMode: OnlineOnly
+# WeeklyDiskMode: SundaySpotFix
+# Changes: v4.14.11 adds guarded Adobe cleanup policy and installer health.
+# Previous: v4.14.10 rechecks the Sunday window for each scheduled volume operation.
+#          Record initial detection and verified outcome. Persistent problems need review.
+# Previous: v4.14.9 ends Windows component repair after online verification.
+#          Persistent corruption is reported for technician review.
+# Previous: v4.14.8 separates retired-cache cleanup from live Windows Update reset.
+#          Preserves initial service states, verifies repair evidence, guards
+#          automatic reboots and reports failed local telemetry writes (exit 4).
+#          Windows.old removal now requires -AllowWindowsOldCleanup.
+# Previous: v4.14.7 gates cleanmgr on live Sunday readings and records follow-up capacity.
 # Previous: v4.14.6 adds guarded PNRP key-access permission detection/repair,
 #          ACL backup/rollback, Deep Freeze gating and structured telemetry.
 #          Repair requires -AutoRepairOnDetection; disabled services are untouched.
@@ -27,20 +38,6 @@
 #          Frozen/unknown states defer disk operations and script-owned reboot.
 #          The thawed-window switch is an administrator confirmation, not control
 #          of the external Deep Freeze schedule. Existing boot repair is not cleared.
-# Previous: v4.9.2 reads approval-key.txt from the central Installers share.
-#          File permissions are managed separately by the administrator.
-# Previous: v4.9.0 requires a matching, unexpired n8n approval in addition to
-#          AllowComponentStoreEscalation; lookup failures defer escalation.
-# Previous: v4.7.0 adds guarded component-store escalation. After the normal
-#          online DISM/SFC workflow, Script 08 verifies the component store and
-#          system files again. If corruption remains and the explicit opt-in is
-#          enabled, it stages and launches Repair-Windows-ComponentStore.ps1.
-#          v4.9.2 publishes mapping-safe approval-request and repair-result
-#          events for the WindowsInPlaceRepair remediation workflow.
-#          That helper automatically selects the matching install.wim index,
-#          tries source-WIM repair, and can perform an in-place Windows repair
-#          that preserves applications, files, profiles, domain membership,
-#          and settings. Deep Freeze must report Thawed before escalation.
 # Previous: v4.6.4 records reparse-point/security cleanup exclusions as intentional
 #          safety skips instead of TempCleanup warnings and keeps a healthy RPC
 #          root-cause assessment out of the warning/notes collection.
@@ -57,7 +54,7 @@
 #          v4.6.0 uses the shared Maintenance.Copilot module for opt-in Copilot
 #          removal and removes an accidentally appended older copy of this script.
 #          v4.5.5 moves Script 08 staging out of C:\Temp so TempCleanup cannot delete the active runtime log.
-#          Uses C:\ProgramData\Example\Maintenance-Logs\Staging for the active log, then publishes the completed immutable log to C:\Logs.
+#          Uses C:\ProgramData\Compton\Maintenance-Logs\Staging for the active log, then publishes the completed immutable log to C:\Logs.
 #          v4.5.4 converts the active text log to Maintenance.Framework staged logging so Elastic only sees the completed immutable log.
 #          Archives legacy/current Script 08 text logs before each run and publishes the completed timestamped log at finalization.
 #          v4.5.3 adds mapping-safe Elastic repair summaries, distinguishes pre-existing vs newly-created reboot requirements,
@@ -105,38 +102,34 @@ param(
     [switch]$AllowHpDriverRepairFromCbs = $false,
     [string]$HpImageAssistantSourcePath = '\\SERVER\DeploymentShare\HPImageAssistant',
     [string]$HpImageAssistantLocalPath = 'C:\ProgramData\SystemRepair\HPImageAssistant',
-    [switch]$AllowComponentStoreEscalation = $false,
-    [string]$ApprovalStatusUrl = 'http://approval.example.invalid:5678/webhook/script08/approval-status',
-    [string]$ApprovalApiKeyPath = '\\SERVER\DeploymentShare\Installers\approval-key.txt',
-    [ValidateRange(1,120)][int]$ApprovalLookupTimeoutSeconds = 15,
-    [string]$ComponentStoreRepairScriptPath = '\\SERVER\DeploymentShare\Repair-Windows-ComponentStore.ps1',
-    [string]$ComponentStoreRepairLocalPath = 'C:\ProgramData\Example\SystemRepair\Repair-Windows-ComponentStore.ps1',
-    [string]$ComponentStoreImagePath = '\\SERVER\DeploymentShare\Installers\25H2\sources\install.wim',
-    [string]$ComponentStoreSetupMediaPath = '\\SERVER\DeploymentShare\Installers\25H2',
-    [string]$ComponentStoreAdkPath = '\\SERVER\DeploymentShare\Installers\ADK\Deployment Tools',
     [switch]$AllowCopilotRemoval = $false,
     [switch]$AggressiveCleanup = $false,
     [switch]$ClearEventLogs = $false,
     [switch]$AutoRebootIfNeeded = $false,
-    [int]$AutoRebootDelaySeconds = 60,
+    [ValidateRange(0,315360000)][int]$AutoRebootDelaySeconds = 60,
     [int]$MaxParallelSoftwareDistributionDeletes = 2,
     [int]$SoftwareDistributionCleanupTimeLimitMinutes = 40,
     [int]$SoftwareDistributionFolderJobTimeoutMinutes = 15,
     [string]$SoftwareDistributionCleanupStatePath = 'C:\ProgramData\SystemRepair\SoftwareDistributionCleanupState.json',
-    [string]$LogDirectory = 'C:\Logs'
-,
-    [switch]$Force
+    [string]$LogDirectory = 'C:\Logs',
+    [switch]$Force,
+    # Preserve the previous operating system unless removal is explicitly requested.
+    [switch]$AllowWindowsOldCleanup,
+    # Leave empty to report a missing agent without launching any installer.
+    [string]$Action1InstallerPath = "",
+    # Supplied by the locked Sunday launcher. No change to manual repair defaults.
+    [ValidatePattern('^\d{4}-\d{2}-\d{2}$')][string]$SundayRepairDate
 )
 
 $ErrorActionPreference = 'Stop'
 
 $script:ScriptName = '08_System_Repair.ps1'
-$script:ScriptVersion = '4.14.7'
+$script:ScriptVersion = '4.14.11'
 $script:RunId = [guid]::NewGuid().Guid
 $script:TelemetryNdjsonPath = Join-Path $LogDirectory 'Maintenance-Telemetry.ndjson'
 $script:LatestTelemetryPath = Join-Path $LogDirectory '08_System_Repair.latest.json'
 $script:LegacyTextLogPath = Join-Path $LogDirectory '08_System_Repair.log'
-$script:DedicatedStagingRoot = 'C:\ProgramData\Example\Maintenance-Logs\Staging'
+$script:DedicatedStagingRoot = 'C:\ProgramData\Compton\Maintenance-Logs\Staging'
 $script:LogSession = $null
 $script:TextLogPath = $null
 $script:PublishedTextLogPath = $null
@@ -146,6 +139,8 @@ $script:FinalExitCode = 0
 $script:FinalStatus = 'Running'
 $script:FailureMessage = $null
 $script:ObservationDiagnostics = [ordered]@{}
+$script:InstallerPolicyResult="NotRun"
+$script:InstallerCacheObservation=$null
 $script:PendingRebootBefore = $null
 $script:PendingRebootAfter = $null
 $script:DiskSpaceBefore = $null
@@ -166,15 +161,18 @@ $script:Summary = [ordered]@{
     StepsFailed                  = 0
     Warnings                     = 0
     RebootRequired               = $false
-    PendingRebootDetected        = $false
+    PendingRebootDetected        = $null
     PendingRebootReasonsBefore   = New-Object System.Collections.Generic.List[string]
     PendingRebootReasonsAfter    = New-Object System.Collections.Generic.List[string]
-    DiskCorruptionSuspected      = $false
+    DiskCorruptionSuspected      = $null
     DiskScanStatus               = 'NotRun'
+    InitialDiskScanStatus        = 'NotRun'
+    SpotFixAttempted             = $false
+    DiskRepairReviewRequired     = $false
     DiskMaintenanceDeferred      = $false
     DeepFreezeDiskState          = 'NotChecked' 
-    DismCorruptionDetected       = $false
-    SfcIntegrityViolations       = $false
+    DismCorruptionDetected       = $null
+    SfcIntegrityViolations       = $null
     SfcRepairAttempted           = $false
     SfcRepairSucceeded           = $false
     CbsCorruptFileCount          = 0
@@ -185,15 +183,7 @@ $script:Summary = [ordered]@{
     HpDriverRepairAttempted      = $false
     HpDriverRepairSucceeded      = $false
     HpImageAssistantPath         = $null
-    ComponentStoreEscalationAttempted = $false
-    ComponentStoreEscalationExitCode = $null
-    InPlaceRepairAuthorized      = $false
-    InPlaceRepairRequired        = $false
-    InPlaceRepairFingerprint     = $null
-    InPlaceRepairApprovalStatus  = 'NotRequired'
-    InPlaceRepairOutcome         = 'NotRun'
-    InPlaceRepairResultPublished = $false
-    WmiRepositoryInconsistent    = $false
+    WmiRepositoryInconsistent    = $null
     StorageHealthWarnings        = 0
     StorageFailurePredicted      = $false
     StorageWearOver50Detected     = $false
@@ -211,15 +201,14 @@ $script:Summary = [ordered]@{
 }
 
 $script:DetailedResults = New-Object System.Collections.Generic.List[object]
-$script:RemediationTelemetryEvents = New-Object System.Collections.Generic.List[object]
 
-# Load the shared framework from the same directory as this script.
-$MaintenanceFrameworkPath = 'C:\Scripts\Maintenance.Framework.psm1'
-Import-Module -Name $MaintenanceFrameworkPath -Force -DisableNameChecking -ErrorAction Stop
-$CopilotModulePath = 'C:\Scripts\Maintenance.Copilot.psm1'
-Import-Module -Name $CopilotModulePath -Force -DisableNameChecking -ErrorAction Stop
-$MaintenanceConfig = Initialize-MaintenanceEnvironment -ScriptRoot 'C:\Scripts' -LogRoot 'C:\Logs'
-
+$script:SfcState = 'Unknown'
+$script:WmiState = 'Unknown'
+$script:StorageChecked = $false
+$script:TelemetryFailures = New-Object System.Collections.Generic.List[string]
+$script:FinalRebootCheckComplete = $false
+$script:OnlineRepairPending = $false
+$script:RestoreVerified = $false
 # Phase 4.10. Observation only. Never schedule a repair from this function.
 $script:Steps412=New-Object System.Collections.ArrayList
 $script:Policy412='No deferral recorded'
@@ -307,6 +296,8 @@ function ConvertTo-YamlScalar {
 
     $text = [string]$Value
     $text = $text -replace "'", "''"
+    # A single-line scalar keeps multiline native error messages valid in the YAML.
+    $text = $text -replace '[\r\n]+',' '
     return "'" + $text + "'"
 }
 
@@ -406,6 +397,7 @@ function Write-YamlLog {
         $lines.Add("  auto_repair_on_detection: $(ConvertTo-YamlScalar $AutoRepairOnDetection)") | Out-Null
         $lines.Add("  allow_wmi_repair: $(ConvertTo-YamlScalar $AllowWmiRepair)") | Out-Null
         $lines.Add("  allow_network_reset: $(ConvertTo-YamlScalar $AllowNetworkReset)") | Out-Null
+        $lines.Add("  allow_windows_old_cleanup: $(ConvertTo-YamlScalar $AllowWindowsOldCleanup)") | Out-Null
         $lines.Add("  allow_windows_update_reset: $(ConvertTo-YamlScalar $AllowWindowsUpdateReset)") | Out-Null
         $lines.Add("  allow_disk_repair: $(ConvertTo-YamlScalar $AllowDiskRepair)") | Out-Null
         $lines.Add("  confirm_thawed_maintenance_window: $(ConvertTo-YamlScalar $ConfirmThawedMaintenanceWindow)") | Out-Null
@@ -417,10 +409,6 @@ function Write-YamlLog {
         $lines.Add("  allow_hp_driver_repair_from_cbs: $(ConvertTo-YamlScalar $AllowHpDriverRepairFromCbs)") | Out-Null
         $lines.Add("  hp_image_assistant_source_path: $(ConvertTo-YamlScalar $HpImageAssistantSourcePath)") | Out-Null
         $lines.Add("  hp_image_assistant_local_path: $(ConvertTo-YamlScalar $HpImageAssistantLocalPath)") | Out-Null
-        $lines.Add("  allow_component_store_escalation: $(ConvertTo-YamlScalar $AllowComponentStoreEscalation)") | Out-Null
-        $lines.Add("  component_store_repair_script_path: $(ConvertTo-YamlScalar $ComponentStoreRepairScriptPath)") | Out-Null
-        $lines.Add("  component_store_image_path: $(ConvertTo-YamlScalar $ComponentStoreImagePath)") | Out-Null
-        $lines.Add("  component_store_setup_media_path: $(ConvertTo-YamlScalar $ComponentStoreSetupMediaPath)") | Out-Null
         $lines.Add("  allow_copilot_removal: $(ConvertTo-YamlScalar $AllowCopilotRemoval)") | Out-Null
         $lines.Add("  aggressive_cleanup: $(ConvertTo-YamlScalar $AggressiveCleanup)") | Out-Null
         $lines.Add("  clear_event_logs: $(ConvertTo-YamlScalar $ClearEventLogs)") | Out-Null
@@ -438,11 +426,17 @@ function Write-YamlLog {
         $lines.Add("  warnings: $(ConvertTo-YamlScalar $script:Summary.Warnings)") | Out-Null
         $lines.Add("  reboot_required: $(ConvertTo-YamlScalar $script:Summary.RebootRequired)") | Out-Null
         $lines.Add("  pending_reboot_detected: $(ConvertTo-YamlScalar $script:Summary.PendingRebootDetected)") | Out-Null
+        $lines.Add("  initial_disk_scan_status: $(ConvertTo-YamlScalar $script:Summary.InitialDiskScanStatus)") | Out-Null
+        $lines.Add("  spotfix_attempted: $(ConvertTo-YamlScalar $script:Summary.SpotFixAttempted)") | Out-Null
+        $lines.Add("  disk_repair_review_required: $(ConvertTo-YamlScalar $script:Summary.DiskRepairReviewRequired)") | Out-Null
         $lines.Add("  disk_scan_status: $(ConvertTo-YamlScalar $script:Summary.DiskScanStatus)") | Out-Null
         $lines.Add("  disk_maintenance_deferred: $(ConvertTo-YamlScalar $script:Summary.DiskMaintenanceDeferred)") | Out-Null
         $lines.Add("  deep_freeze_disk_state: $(ConvertTo-YamlScalar $script:Summary.DeepFreezeDiskState)") | Out-Null
         $lines.Add("  disk_corruption_suspected: $(ConvertTo-YamlScalar (Get-ScanResult412))") | Out-Null
         $lines.Add("  dism_corruption_detected: $(ConvertTo-YamlScalar $script:Summary.DismCorruptionDetected)") | Out-Null
+        $lines.Add("  dism_assessment: $(ConvertTo-YamlScalar $script:Dism412)") | Out-Null
+        $lines.Add("  sfc_assessment: $(ConvertTo-YamlScalar $script:SfcState)") | Out-Null
+        $lines.Add("  wmi_assessment: $(ConvertTo-YamlScalar $script:WmiState)") | Out-Null
         $lines.Add("  sfc_integrity_violations: $(ConvertTo-YamlScalar $script:Summary.SfcIntegrityViolations)") | Out-Null
         $lines.Add("  sfc_repair_attempted: $(ConvertTo-YamlScalar $script:Summary.SfcRepairAttempted)") | Out-Null
         $lines.Add("  sfc_repair_succeeded: $(ConvertTo-YamlScalar $script:Summary.SfcRepairSucceeded)") | Out-Null
@@ -506,7 +500,11 @@ function Write-YamlLog {
                 elseif ($entry.Data -is [System.Collections.IDictionary]) {
                     $lines.Add('    data:') | Out-Null
                     foreach ($key in $entry.Data.Keys) {
-                        $lines.Add("      $key`: $(ConvertTo-YamlScalar $entry.Data[$key])") | Out-Null
+                        $value = $entry.Data[$key]
+                        if ($value -is [System.Collections.IDictionary] -or $value -is [array]) {
+                            $value = ConvertTo-Json -InputObject $value -Depth 6 -Compress
+                        }
+                        $lines.Add("      $key`: $(ConvertTo-YamlScalar $value)") | Out-Null
                     }
                 }
                 else {
@@ -518,7 +516,7 @@ function Write-YamlLog {
             $lines.Add('  []') | Out-Null
         }
 
-        Set-Content -Path $script:YamlLogPath -Value $lines -Encoding UTF8
+        Set-Content -LiteralPath $script:YamlLogPath -Value $lines -Encoding UTF8
     }
     catch {
         Write-Warning "Failed to write YAML log: $($_.Exception.Message)"
@@ -715,6 +713,9 @@ function Invoke-Safely {
         [switch]$WarnOnly
     )
 
+    $firstDetail = $script:DetailedResults.Count
+    $failuresBefore = $script:Summary.StepsFailed
+    $warningsBefore = $script:Summary.Warnings
     try {
         $observe412=$Name -in @('DiskUsageInventory','RepairVolumeScan')
         $pre412=$null
@@ -722,7 +723,7 @@ function Invoke-Safely {
         $begin412=[datetime]::UtcNow.ToString('o')
         $done412=$false
         try {
-            & $ScriptBlock
+            & $ScriptBlock | Out-Null
             $done412=$true
         } finally {
             $end412=[datetime]::UtcNow.ToString('o')
@@ -730,10 +731,27 @@ function Invoke-Safely {
             if ($observe412) {try {$after412=Get-CCFilesystem410} catch {}}
             $null=$script:Steps412.Add(@{Before=$pre412;After=$after412;Name=$Name;Start=$begin412;End=$end412;Returned=$done412})
         }
-        if ($Name -eq 'RepairVolumeScan' -and $script:Summary.DiskScanStatus -eq 'Deferred') {
-            Write-Log 'RepairVolumeScan deferred. Filesystem assessment unknown.' 'WARN'
+        $skipped = $false
+        $warning = $null
+        $failure = $null
+        for ($i = $firstDetail; $i -lt $script:DetailedResults.Count; $i++) {
+            $entry = $script:DetailedResults[$i]
+            if ($entry.Status -eq 'Failed') { $failure = $entry.Message }
+            if ($entry.Status -eq 'Warning') { $warning = $entry.Message }
+            if ($entry.Step -eq $Name -and $entry.Status -in @('Skipped','Deferred','SkippedSafety')) { $skipped = $true }
+        }
+        if ($failure -and $script:Summary.StepsFailed -eq $failuresBefore) {
+            if ($WarnOnly) { $warning = $failure } else { Fail-Step -Name $Name -Reason $failure }
+        }
+        if ($script:Summary.StepsFailed -gt $failuresBefore) { return $false }
+        if ($warning -and $script:Summary.Warnings -eq $warningsBefore) {
+            Warn-Step -Name $Name -Reason $warning
+        }
+        if ($script:Summary.Warnings -gt $warningsBefore) {
+            if (-not $warning) { Add-DetailedResult -Step $Name -Status 'Warning' -Message 'Completed with warnings. Review the step details.' }
             return $false
         }
+        if ($skipped) { return $false }
         Complete-Step -Name $Name
         return $true
     }
@@ -752,12 +770,12 @@ function Ensure-Action1Agent {
     [CmdletBinding()]
     param(
         [string]$AgentPath = 'C:\Windows\Action1\action1_agent.exe',
-        [string]$InstallerPath = '\\SERVER\DeploymentShare\Action1-Agent.msi'
+        [string]$InstallerPath = $Action1InstallerPath
     )
 
     Write-Log 'Checking for Action1 Agent...' 'INFO'
 
-    if (Test-Path -LiteralPath $AgentPath) {
+    if (Test-Path -LiteralPath $AgentPath -PathType Leaf) {
         Write-Log 'Action1 Agent already exists. Skipping installation.' 'OK'
         Add-DetailedResult -Step 'Action1Agent' -Status 'Skipped' -Message 'Action1 Agent already installed.' -Data @{
             AgentPath = $AgentPath
@@ -765,16 +783,24 @@ function Ensure-Action1Agent {
         return
     }
 
+    if ([string]::IsNullOrWhiteSpace($InstallerPath)) {
+        Warn-Step -Name 'Action1AgentValidation' -Reason 'Action1 is absent. No Action1InstallerPath configured. Installation skipped.'
+        return
+    }
+    if ($InstallerPath -notmatch '^(?:[A-Za-z]:\\|\\\\[^\\]+\\[^\\]+\\)[^"\r\n]+\.msi$') {
+        throw 'Action1InstallerPath must be an absolute MSI file path.'
+    }
     Write-Log "Action1 Agent not found at $AgentPath. Preparing silent install..." 'WARN'
 
-    if (-not (Test-Path -LiteralPath $InstallerPath)) {
+    if (-not (Test-Path -LiteralPath $InstallerPath -PathType Leaf)) {
         throw "Action1 Agent installer not found: $InstallerPath"
     }
 
-    $arguments = "/i `"$InstallerPath`" /quiet /qn"
+    $arguments = "/i `"$InstallerPath`" /quiet /qn /norestart"
     Write-Log "Running Action1 Agent installer from $InstallerPath" 'INFO'
 
-    $process = Start-Process -FilePath 'msiexec.exe' -ArgumentList $arguments -Wait -PassThru -ErrorAction Stop
+    $process = Start-Process -FilePath "$env:SystemRoot\System32\msiexec.exe" -ArgumentList $arguments -Wait -PassThru -ErrorAction Stop
+    if ($null -eq $process.ExitCode) { throw 'Action1 MSI returned no exit code.' }
     $exitCode = [int]$process.ExitCode
 
     Add-DetailedResult -Step 'Action1AgentInstall' -Status 'Info' -Message 'Action1 Agent installer finished.' -Data @{
@@ -793,7 +819,7 @@ function Ensure-Action1Agent {
 
     Start-Sleep -Seconds 3
 
-    if (Test-Path -LiteralPath $AgentPath) {
+    if (Test-Path -LiteralPath $AgentPath -PathType Leaf) {
         Write-Log 'Action1 Agent installed successfully.' 'OK'
         Add-DetailedResult -Step 'Action1Agent' -Status 'Succeeded' -Message 'Action1 Agent detected after installation.' -Data @{
             AgentPath = $AgentPath
@@ -822,46 +848,37 @@ function Get-PendingRebootState {
     $sessionMgr       = 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager'
     $updateExe        = 'HKLM:\SOFTWARE\Microsoft\Updates'
 
-    try { $result.CBServicing_RebootPending = Test-Path -LiteralPath $cbsRebootPending } catch {}
-    try { $result.WindowsUpdate_RebootRequired = Test-Path -LiteralPath $wuRebootRequired } catch {}
-    try { $result.PackagesPending = Test-Path -LiteralPath $packagesPending } catch {}
-
+    $readErrors = @()
+    foreach ($probe in @(
+        @{ Name='CBServicing_RebootPending'; Path=$cbsRebootPending }
+        @{ Name='WindowsUpdate_RebootRequired'; Path=$wuRebootRequired }
+        @{ Name='PackagesPending'; Path=$packagesPending }
+    )) {
+        try { $result[$probe.Name] = Test-Path -LiteralPath $probe.Path -ErrorAction Stop }
+        catch { $readErrors += $probe.Name }
+    }
     try {
-        $pendingRename = (Get-ItemProperty -Path $sessionMgr -Name 'PendingFileRenameOperations' -ErrorAction Stop).PendingFileRenameOperations
-        if ($null -ne $pendingRename -and $pendingRename.Count -gt 0) {
-            $result.SessionManager_PendingFileRename = $true
-        }
-    }
-    catch {}
-
+        $key = Get-Item -LiteralPath $sessionMgr -ErrorAction Stop
+        $result.SessionManager_PendingFileRename = [bool]$key.GetValue('PendingFileRenameOperations')
+        $result.SessionManager_PendingFileRename2 = [bool]$key.GetValue('PendingFileRenameOperations2')
+    } catch { $readErrors += 'SessionManager' }
     try {
-        $pendingRename2 = (Get-ItemProperty -Path $sessionMgr -Name 'PendingFileRenameOperations2' -ErrorAction Stop).PendingFileRenameOperations2
-        if ($null -ne $pendingRename2 -and $pendingRename2.Count -gt 0) {
-            $result.SessionManager_PendingFileRename2 = $true
+        if (Test-Path -LiteralPath $updateExe -ErrorAction Stop) {
+            $key = Get-Item -LiteralPath $updateExe -ErrorAction Stop
+            $result.UpdateExeVolatile = ([int]$key.GetValue('UpdateExeVolatile',0) -ne 0)
         }
-    }
-    catch {}
-
+    } catch { $readErrors += 'UpdateExeVolatile' }
     try {
-        $uev = (Get-ItemProperty -Path $updateExe -Name 'UpdateExeVolatile' -ErrorAction Stop).UpdateExeVolatile
-        if ($null -ne $uev -and [int]$uev -ne 0) {
-            $result.UpdateExeVolatile = $true
-        }
-    }
-    catch {}
+        $sysInfo = New-Object -ComObject Microsoft.Update.SystemInfo -ErrorAction Stop
+        $value = $sysInfo.RebootRequired
+        if ($null -eq $value) { throw 'Missing restart state.' }
+        $result.WUAU_RebootRequired_COM = [bool]$value
+    } catch { $readErrors += 'MicrosoftUpdateSystemInfo' }
 
-    try {
-        $sysInfo = New-Object -ComObject Microsoft.Update.SystemInfo
-        if ($sysInfo.RebootRequired) {
-            $result.WUAU_RebootRequired_COM = $true
-        }
-    }
-    catch {}
-
-    if ($result.Values -contains $true) {
-        $result.AnyPendingReboot = $true
-    }
-
+    $hasEvidence = $result.Values -contains $true
+    $result.AnyPendingReboot = if ($hasEvidence) { $true } elseif ($readErrors.Count) { $null } else { $false }
+    $result['AssessmentComplete'] = $readErrors.Count -eq 0
+    $result['UnavailableChecks'] = [string[]]$readErrors
     Add-DetailedResult -Step 'PendingRebootCheckData' -Status 'Info' -Message 'Collected pending reboot state.' -Data $result
     [PSCustomObject]$result
 }
@@ -880,11 +897,16 @@ function Invoke-DismCommand {
 
     $proc = New-Object System.Diagnostics.Process
     $proc.StartInfo = $psi
-    [void]$proc.Start()
-
-    $stdout = $proc.StandardOutput.ReadToEnd()
-    $stderr = $proc.StandardError.ReadToEnd()
-    $proc.WaitForExit()
+    try {
+        if (-not $proc.Start()) { throw "Failed to start $($psi.FileName)." }
+        $stdoutRead = $proc.StandardOutput.ReadToEndAsync()
+        $stderrRead = $proc.StandardError.ReadToEndAsync()
+        $proc.WaitForExit()
+        $stdout = $stdoutRead.GetAwaiter().GetResult().Replace([string][char]0,'')
+        $stderr = $stderrRead.GetAwaiter().GetResult().Replace([string][char]0,'')
+        $nativeExit = $proc.ExitCode
+    }
+    finally { $proc.Dispose() }
 
     if (-not [string]::IsNullOrWhiteSpace($stdout)) {
         $stdout -split "`r?`n" | Where-Object { $_.Trim() } | ForEach-Object { Write-Log $_ 'INFO' }
@@ -895,11 +917,11 @@ function Invoke-DismCommand {
     }
 
     Add-DetailedResult -Step 'DISM' -Status 'Info' -Message ("Executed DISM: " + ($Arguments -join ' ')) -Data @{
-        ExitCode = $proc.ExitCode
+        ExitCode = $nativeExit
     }
 
     return [PSCustomObject]@{
-        ExitCode = $proc.ExitCode
+        ExitCode = $nativeExit
         StdOut   = $stdout
         StdErr   = $stderr
     }
@@ -918,11 +940,16 @@ function Invoke-SfcCommand {
 
     $proc = New-Object System.Diagnostics.Process
     $proc.StartInfo = $psi
-    [void]$proc.Start()
-
-    $stdout = $proc.StandardOutput.ReadToEnd()
-    $stderr = $proc.StandardError.ReadToEnd()
-    $proc.WaitForExit()
+    try {
+        if (-not $proc.Start()) { throw "Failed to start $($psi.FileName)." }
+        $stdoutRead = $proc.StandardOutput.ReadToEndAsync()
+        $stderrRead = $proc.StandardError.ReadToEndAsync()
+        $proc.WaitForExit()
+        $stdout = $stdoutRead.GetAwaiter().GetResult().Replace([string][char]0,'')
+        $stderr = $stderrRead.GetAwaiter().GetResult().Replace([string][char]0,'')
+        $nativeExit = $proc.ExitCode
+    }
+    finally { $proc.Dispose() }
 
     if (-not [string]::IsNullOrWhiteSpace($stdout)) {
         $stdout -split "`r?`n" | Where-Object { $_.Trim() } | ForEach-Object { Write-Log $_ 'INFO' }
@@ -933,11 +960,11 @@ function Invoke-SfcCommand {
     }
 
     Add-DetailedResult -Step 'SFC' -Status 'Info' -Message ("Executed SFC: " + $Arguments) -Data @{
-        ExitCode = $proc.ExitCode
+        ExitCode = $nativeExit
     }
 
     return [PSCustomObject]@{
-        ExitCode = $proc.ExitCode
+        ExitCode = $nativeExit
         StdOut   = $stdout
         StdErr   = $stderr
     }
@@ -1136,6 +1163,9 @@ function Invoke-StorageHealthCheck {
         Warnings              = ($warningMessages -join ' | ')
     }
 
+    $unreported = @($diskSummaries | Where-Object { -not $_.HealthStatus -or $_.HealthStatus -eq 'Unknown' })
+    $script:StorageChecked = ($unreported.Count -eq 0)
+    if ($unreported.Count) { Warn-Step -Name 'StorageHealthCheck' -Reason 'At least one physical disk did not report health.' }
     Invoke-SmartCtlOptionalReport
 }
 
@@ -1168,9 +1198,10 @@ function Test-SafeCleanupPath {
     }
 
     # Canonicalize before comparison; do not accept relative or wildcard paths.
-    if ($Path -notmatch '^[A-Za-z]:\\' -or $Path -match '[*?]') { return $false }
-    try { $normalized = [System.IO.Path]::GetFullPath($Path.Trim()).TrimEnd('\') }
+    if ($Path -notmatch '^[A-Za-z]:\\' -or $Path -match '[*?/]|\\\.{1,2}(\\|$)|[ .](\\|$)') { return $false }
+    try { $normalized = [System.IO.Path]::GetFullPath($Path).TrimEnd('\') }
     catch { return $false }
+    if ($Path.TrimEnd('\') -ine $normalized) { return $false }
 
     # Scheduled maintenance runs as SYSTEM. Its LocalAppData lives below
     # System32, which stays blocked except for these exact cache roots.
@@ -1204,37 +1235,17 @@ function Test-SafeCleanupPath {
         }
     }
 
-    $allowedPatterns = @(
-        'C:\HP_Bios_Config',
-        'C:\Windows\Temp*',
-        'C:\Windows.old*',
-        'C:\Temp*',
-        'C:\SWSetup*',
-        'C:\Lab Update Scripts*',
-        'C:\ProgramData\Win11UpgradeStage*',
-        'C:\Windows\SoftwareDistribution.bak*',
-        'C:\SoftwareDistribution.bak*',
-        'C:\Windows\SoftwareDistribution\Download*',
-        'C:\Windows\Prefetch*',
-        'C:\Windows\Logs\CBS*',
-        'C:\ProgramData\Microsoft\Windows\WER\ReportQueue*',
-        "$env:TEMP*",
-        "$env:LOCALAPPDATA\Temp*",
-        "$env:LOCALAPPDATA\Microsoft\Windows\INetCache*",
-        "$env:LOCALAPPDATA\Microsoft\Windows\WebCache*",
-        "$env:LOCALAPPDATA\CrashDumps*",
-        "$env:LOCALAPPDATA\Microsoft\Windows\DeliveryOptimization\Cache*",
-        "$env:LOCALAPPDATA\D3DSCache*",
-        "$env:LOCALAPPDATA\NVIDIA\DXCache*",
-        "$env:LOCALAPPDATA\NVIDIA\GLCache*"
-    ) | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }
-
-    foreach ($pattern in $allowedPatterns) {
-        if ($normalized -like $pattern) {
-            return $true
+    $allowedPaths = @(
+        'C:\HP_Bios_Config', 'C:\Windows\Temp', 'C:\Temp', 'C:\SWSetup',
+        'C:\Lab Update Scripts', 'C:\ProgramData\Win11UpgradeStage',
+        'C:\Windows\Prefetch', 'C:\ProgramData\Microsoft\Windows\WER\ReportQueue'
+    )
+    if ($normalized -in $allowedPaths) { return $true }
+    if ($env:LOCALAPPDATA -match '^[A-Za-z]:\\Users\\[^\\]+\\AppData\\Local$') {
+        foreach ($leaf in $systemCacheLeaves) {
+            if ($normalized -ieq ($env:LOCALAPPDATA + '\' + $leaf)) { return $true }
         }
     }
-
     return $false
 }
 
@@ -1286,10 +1297,10 @@ function Remove-FolderContents {
         }
 
         $items = if ($ContentsOnly) {
-            @(Get-ChildItem -LiteralPath $Path -Force -ErrorAction SilentlyContinue)
+            @(Get-ChildItem -LiteralPath $Path -Force -ErrorAction Stop)
         }
         else {
-            @(Get-ChildItem -LiteralPath $Path -Recurse -Force -File -ErrorAction SilentlyContinue)
+            @(Get-ChildItem -LiteralPath $Path -Recurse -Force -File -ErrorAction Stop)
         }
 
         $itemCount = $items.Count
@@ -1321,17 +1332,22 @@ function Remove-FolderContents {
         }
 
         if ($ContentsOnly) {
-            Get-ChildItem -LiteralPath $Path -Force -ErrorAction Stop | ForEach-Object {
+            $failed = 0
+            foreach ($child in $items) {
                 try {
-                    Remove-Item -LiteralPath $_.FullName -Recurse -Force -ErrorAction Stop
+                    if ($child.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Blocked a reparse point.' }
+                    Remove-Item -LiteralPath $child.FullName -Recurse -Force -ErrorAction Stop
                 }
                 catch {
-                    Write-Log "Could not remove $($_.FullName): $($_.Exception.Message)" 'WARN'
+                    $failed++
+                    Write-Log "Could not remove $($child.FullName): $($_.Exception.Message)" 'WARN'
                 }
             }
+            if ($failed) { throw "$failed item(s) could not be removed. Partial cleanup excluded from the estimated savings." }
         }
         else {
             Remove-Item -LiteralPath $Path -Recurse -Force -ErrorAction Stop
+            if (Test-Path -LiteralPath $Path -ErrorAction Stop) { throw 'Cleanup left the target in place.' }
         }
 
         return @{
@@ -1353,129 +1369,6 @@ function Remove-FolderContents {
 
 
 
-
-function Get-FolderSizeInfo {
-    [CmdletBinding()]
-    param(
-        [Parameter(Mandatory)][string]$Path
-    )
-
-    $info = [ordered]@{
-        Path       = $Path
-        Exists     = $false
-        ItemCount  = 0
-        FileCount  = 0
-        FolderCount = 0
-        SizeBytes  = [int64]0
-        SizeMB     = [double]0
-        SizeGB     = [double]0
-        Message    = $null
-    }
-
-    if (-not (Test-Path -LiteralPath $Path)) {
-        $info.Message = 'Path does not exist'
-        return [PSCustomObject]$info
-    }
-
-    $info.Exists = $true
-
-    try {
-        $items = @(Get-ChildItem -LiteralPath $Path -Recurse -Force -ErrorAction SilentlyContinue)
-        $files = @($items | Where-Object { -not $_.PSIsContainer })
-        $folders = @($items | Where-Object { $_.PSIsContainer })
-        $sizeBytes = ($files | Measure-Object -Property Length -Sum -ErrorAction SilentlyContinue).Sum
-        if ($null -eq $sizeBytes) { $sizeBytes = 0 }
-
-        $info.ItemCount = $items.Count
-        $info.FileCount = $files.Count
-        $info.FolderCount = $folders.Count
-        $info.SizeBytes = [int64]$sizeBytes
-        $info.SizeMB = [math]::Round(([double]$info.SizeBytes / 1MB), 2)
-        $info.SizeGB = [math]::Round(([double]$info.SizeBytes / 1GB), 3)
-        $info.Message = 'Size calculated successfully'
-    }
-    catch {
-        $info.Message = $_.Exception.Message
-        Write-Log "Could not calculate folder size for $Path`: $($info.Message)" 'WARN'
-    }
-
-    return [PSCustomObject]$info
-}
-
-function Stop-WindowsUpdateLockingProcesses {
-    [CmdletBinding()]
-    param()
-
-    Write-Log 'Checking for Windows Update processes that may lock SoftwareDistribution...' 'INFO'
-
-    $processNames = @(
-        'MoUsoCoreWorker',
-        'TiWorker',
-        'TrustedInstaller',
-        'UsoClient',
-        'MusNotification',
-        'MusNotificationUx',
-        'SIHClient'
-    )
-
-    $results = New-Object System.Collections.Generic.List[object]
-
-    foreach ($name in $processNames) {
-        $processes = @(Get-Process -Name $name -ErrorAction SilentlyContinue)
-
-        if ($processes.Count -eq 0) {
-            $results.Add([PSCustomObject]@{
-                Name    = $name
-                Action  = 'NotRunning'
-                Success = $true
-                Message = 'Process not running'
-            }) | Out-Null
-            continue
-        }
-
-        foreach ($proc in $processes) {
-            try {
-                Write-Log "Stopping possible Windows Update lock process: $($proc.ProcessName) PID $($proc.Id)" 'WARN'
-                Stop-Process -Id $proc.Id -Force -ErrorAction Stop
-                Start-Sleep -Milliseconds 500
-
-                $stillRunning = Get-Process -Id $proc.Id -ErrorAction SilentlyContinue
-                if ($null -eq $stillRunning) {
-                    Write-Log "Stopped process $($proc.ProcessName) PID $($proc.Id)." 'OK'
-                    $results.Add([PSCustomObject]@{
-                        Name    = $proc.ProcessName
-                        ProcessId = $proc.Id
-                        Action  = 'Stopped'
-                        Success = $true
-                        Message = 'Stopped successfully'
-                    }) | Out-Null
-                }
-                else {
-                    Write-Log "Process $($proc.ProcessName) PID $($proc.Id) is still running after stop attempt." 'WARN'
-                    $results.Add([PSCustomObject]@{
-                        Name    = $proc.ProcessName
-                        ProcessId = $proc.Id
-                        Action  = 'StopAttempted'
-                        Success = $false
-                        Message = 'Still running after Stop-Process'
-                    }) | Out-Null
-                }
-            }
-            catch {
-                Write-Log "Could not stop $($proc.ProcessName) PID $($proc.Id): $($_.Exception.Message)" 'WARN'
-                $results.Add([PSCustomObject]@{
-                    Name    = $proc.ProcessName
-                    ProcessId = $proc.Id
-                    Action  = 'FailedToStop'
-                    Success = $false
-                    Message = $_.Exception.Message
-                }) | Out-Null
-            }
-        }
-    }
-
-    return @($results)
-}
 
 function Get-FolderSizeBytesSafe {
     [CmdletBinding()]
@@ -1502,385 +1395,47 @@ function Get-FolderSizeBytesSafe {
     }
 }
 
-function Stop-SoftwareDistributionBackupLockingServices {
-    [CmdletBinding()]
-    param()
-
-    $services = @(
-        'wuauserv',
-        'bits',
-        'cryptsvc',
-        'dosvc',
-        'UsoSvc',
-        'WaaSMedicSvc',
-        'TrustedInstaller',
-        'msiserver'
-    )
-
-    foreach ($svcName in $services) {
-        try {
-            $svc = Get-Service -Name $svcName -ErrorAction SilentlyContinue
-            if ($null -eq $svc) {
-                Write-Log "Service not found while releasing SoftwareDistribution locks: $svcName" 'INFO'
-                continue
-            }
-
-            if ($svc.Status -ne 'Stopped') {
-                Write-Log "Stopping service to release SoftwareDistribution locks: $svcName ($($svc.Status))" 'INFO'
-                [void](Stop-ServiceWithValidation -Name $svcName -TimeoutSeconds 30 -KillProcessOnTimeout)
-                Start-Sleep -Seconds 2
-            }
-
-            $svc.Refresh()
-            Write-Log "Service state after stop attempt: $svcName = $($svc.Status)" 'INFO'
-        }
-        catch {
-            Write-Log "Could not stop service ${svcName}: $($_.Exception.Message)" 'WARN'
-        }
-    }
+function Test-UpdateBackupPath {
+    param([string]$Path)
+    # Only direct children, with an optional counter or timestamp suffix.
+    return $Path -match '\AC:\\(?:Windows\\)?SoftwareDistribution\.bak(?:[._-]?[0-9]+(?:[._-][0-9]+)*)?\z'
 }
 
-function Stop-SoftwareDistributionBackupLockingProcesses {
-    [CmdletBinding()]
-    param()
-
-    $processNames = @(
-        'TiWorker',
-        'TrustedInstaller',
-        'MoUsoCoreWorker',
-        'UsoClient',
-        'wuauclt',
-        'bitsadmin',
-        'msiexec',
-        'MusNotification',
-        'MusNotificationUx',
-        'SIHClient'
-    )
-
-    foreach ($procName in $processNames) {
-        try {
-            $procs = @(Get-Process -Name $procName -ErrorAction SilentlyContinue)
-            foreach ($proc in $procs) {
-                Write-Log "Stopping process to release SoftwareDistribution locks: $($proc.ProcessName) PID $($proc.Id)" 'WARN'
-                Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
-            }
-        }
-        catch {
-            Write-Log "Could not stop process ${procName}: $($_.Exception.Message)" 'WARN'
+function Assert-PlainDirectoryTree {
+    param([Parameter(Mandatory)][string]$Path)
+    $root = Get-Item -LiteralPath $Path -Force -ErrorAction Stop
+    if (-not $root.PSIsContainer) { throw "Expected a folder at $Path." }
+    for ($dir=$root; $null -ne $dir; $dir=$dir.Parent) {
+        if ($dir.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "Blocked linked path $Path." }
+    }
+    $queue = New-Object System.Collections.Stack
+    $queue.Push($root)
+    [long]$bytes = 0
+    [long]$count = 0
+    while ($queue.Count) {
+        $dir = $queue.Pop()
+        $dir.Refresh()
+        if (-not $dir.Exists -or ($dir.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw "Folder changed at $dir." }
+        foreach ($entry in $dir.EnumerateFileSystemInfos()) {
+            if ($entry.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "Blocked link $($entry.FullName)." }
+            if ($entry -is [IO.DirectoryInfo]) { $queue.Push($entry) }
+            else { $count++; $bytes += $entry.Length }
         }
     }
+    return [pscustomobject]@{Files=$count; Bytes=$bytes}
 }
 
-function Start-SoftwareDistributionBackupUpdateServices {
-    [CmdletBinding()]
-    param()
-
-    $services = @('cryptsvc', 'bits', 'wuauserv', 'dosvc', 'UsoSvc')
-
-    foreach ($svcName in $services) {
-        try {
-            $svc = Get-Service -Name $svcName -ErrorAction SilentlyContinue
-            if ($null -eq $svc) { continue }
-
-            if ($svc.Status -ne 'Running') {
-                Write-Log "Restarting update-related service after SoftwareDistribution backup cleanup: $svcName" 'INFO'
-                Start-Service -Name $svcName -ErrorAction SilentlyContinue
-                Start-Sleep -Seconds 1
-            }
-
-            $svc.Refresh()
-            Write-Log "Service state after restart attempt: $svcName = $($svc.Status)" 'INFO'
-        }
-        catch {
-            Write-Log "Could not restart service ${svcName}: $($_.Exception.Message)" 'WARN'
-        }
+function Remove-CheckedDirectoryTree {
+    param([Parameter(Mandatory)][string]$Path)
+    # Remove only individual files and empty directories. Never descend through links.
+    $dir = Get-Item -LiteralPath $Path -Force -ErrorAction Stop
+    if (-not $dir.PSIsContainer -or ($dir.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw "Unsafe folder $Path." }
+    foreach ($entry in $dir.EnumerateFileSystemInfos()) {
+        if ($entry.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "Blocked link $($entry.FullName)." }
+        if ($entry -is [IO.DirectoryInfo]) { Remove-CheckedDirectoryTree -Path $entry.FullName }
+        else { $entry.Delete() }
     }
-}
-
-
-function New-EmptyMirrorFolderForCleanup {
-    [CmdletBinding()]
-    param()
-
-    $emptyPath = Join-Path $env:TEMP ('EmptyMirror_{0}' -f ([guid]::NewGuid().ToString('N')))
-    New-Item -Path $emptyPath -ItemType Directory -Force | Out-Null
-    return $emptyPath
-}
-
-
-function Invoke-NativeProcessWithTimeout {
-    [CmdletBinding()]
-    param(
-        [Parameter(Mandatory = $true)][string]$FilePath,
-        [Parameter(Mandatory = $true)][string[]]$ArgumentList,
-        [int]$TimeoutSeconds = 60,
-        [string]$Description = 'Native process'
-    )
-
-    $outputPath = Join-Path $env:TEMP ('NativeProcessOutput_{0}.log' -f ([guid]::NewGuid().ToString('N')))
-    $errorPath = Join-Path $env:TEMP ('NativeProcessError_{0}.log' -f ([guid]::NewGuid().ToString('N')))
-
-    $result = [ordered]@{
-        FilePath       = $FilePath
-        Arguments      = ($ArgumentList -join ' ')
-        TimedOut       = $false
-        ExitCode       = $null
-        Output         = @()
-        ErrorOutput    = @()
-        Message        = ''
-    }
-
-    try {
-        Write-Log "$Description starting with timeout ${TimeoutSeconds}s: $FilePath $($ArgumentList -join ' ')" 'INFO'
-        Add-DetailedResult -Step 'NativeProcessTimeoutGuard' -Status 'Started' -Message "$Description started." -Data @{
-            FilePath = $FilePath
-            Arguments = ($ArgumentList -join ' ')
-            TimeoutSeconds = $TimeoutSeconds
-        }
-        Write-YamlLog
-
-        $proc = Start-Process -FilePath $FilePath -ArgumentList $ArgumentList -WindowStyle Hidden -RedirectStandardOutput $outputPath -RedirectStandardError $errorPath -PassThru -ErrorAction Stop
-
-        if (-not $proc.WaitForExit($TimeoutSeconds * 1000)) {
-            $result.TimedOut = $true
-            $result.Message = "$Description timed out after ${TimeoutSeconds}s and was terminated."
-            Write-Log $result.Message 'WARN'
-
-            try {
-                Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
-            }
-            catch {
-                Write-Log "Could not terminate timed-out process $($proc.Id): $($_.Exception.Message)" 'WARN'
-            }
-        }
-        else {
-            $result.ExitCode = $proc.ExitCode
-            $result.Message = "$Description completed with exit code $($proc.ExitCode)."
-            Write-Log $result.Message 'INFO'
-        }
-    }
-    catch {
-        $result.Message = "$Description failed to start or monitor: $($_.Exception.Message)"
-        Write-Log $result.Message 'WARN'
-    }
-    finally {
-        try {
-            if (Test-Path -LiteralPath $outputPath) {
-                $result.Output = @(Get-Content -LiteralPath $outputPath -ErrorAction SilentlyContinue)
-                Remove-Item -LiteralPath $outputPath -Force -ErrorAction SilentlyContinue
-            }
-        }
-        catch { }
-
-        try {
-            if (Test-Path -LiteralPath $errorPath) {
-                $result.ErrorOutput = @(Get-Content -LiteralPath $errorPath -ErrorAction SilentlyContinue)
-                Remove-Item -LiteralPath $errorPath -Force -ErrorAction SilentlyContinue
-            }
-        }
-        catch { }
-
-        Add-DetailedResult -Step 'NativeProcessTimeoutGuard' -Status $(if ($result.TimedOut) { 'TimedOut' } elseif ($null -ne $result.ExitCode -and $result.ExitCode -le 7) { 'Completed' } else { 'Warning' }) -Message $result.Message -Data @{
-            FilePath = $FilePath
-            Arguments = ($ArgumentList -join ' ')
-            ExitCode = $result.ExitCode
-            TimedOut = $result.TimedOut
-        }
-        Write-YamlLog
-    }
-
-    return [PSCustomObject]$result
-}
-
-function Invoke-RobocopyMirrorDeleteFolder {
-    [CmdletBinding()]
-    param(
-        [Parameter(Mandatory = $true)][string]$Path,
-        [Parameter(Mandatory = $true)][string]$Description,
-        [Parameter(Mandatory = $true)][string]$EmptyMirrorPath,
-        [switch]$RecreateAfterDelete,
-        [int]$RobocopyTimeoutSeconds = 120,
-        [int]$RemoveTimeoutSeconds = 60
-    )
-
-    $result = [ordered]@{
-        Path             = $Path
-        Description      = $Description
-        ExistsBefore     = $false
-        Deleted          = $false
-        Recreated        = $false
-        SizeBytesBefore  = [int64]0
-        SizeMBBefore     = [double]0
-        SizeGBBefore     = [double]0
-        ItemCountBefore  = 0
-        SpaceFreedBytes  = [int64]0
-        SpaceFreedMB     = [double]0
-        SpaceFreedGB     = [double]0
-        RobocopyExitCode = $null
-        RobocopyTimedOut = $false
-        RmdirTimedOut    = $false
-        Message          = ''
-    }
-
-    try {
-        if ([string]::IsNullOrWhiteSpace($Path)) {
-            $result.Message = 'Path was blank.'
-            return [PSCustomObject]$result
-        }
-
-        if (-not (Test-Path -LiteralPath $Path)) {
-            $result.Message = 'Path did not exist.'
-            if ($RecreateAfterDelete) {
-                New-Item -Path $Path -ItemType Directory -Force | Out-Null
-                $result.Recreated = $true
-                $result.Message = 'Path did not exist and was recreated.'
-            }
-            return [PSCustomObject]$result
-        }
-
-        $result.ExistsBefore = $true
-        $sizeBytes = Get-FolderSizeBytesSafe -Path $Path
-        $result.SizeBytesBefore = [int64]$sizeBytes
-        $result.SizeMBBefore = [math]::Round(([double]$sizeBytes / 1MB), 2)
-        $result.SizeGBBefore = [math]::Round(([double]$sizeBytes / 1GB), 3)
-        $result.ItemCountBefore = @(Get-ChildItem -LiteralPath $Path -Recurse -Force -ErrorAction SilentlyContinue).Count
-
-        Write-Log "Preparing to clean $Description`: $Path | Size before cleanup: $($result.SizeGBBefore) GB ($($result.SizeMBBefore) MB) | Items: $($result.ItemCountBefore)" 'WARN'
-        Add-DetailedResult -Step 'FolderCleanup' -Status 'Started' -Message "Preparing to clean $Description." -Data @{
-            Path = $Path
-            Description = $Description
-            SizeMBBefore = $result.SizeMBBefore
-            ItemCountBefore = $result.ItemCountBefore
-        }
-        Write-YamlLog
-
-        try {
-            $attribResult = Invoke-NativeProcessWithTimeout -FilePath 'cmd.exe' -ArgumentList @('/d','/c',"attrib -r -s -h `"$Path`" /s /d") -TimeoutSeconds 45 -Description "Attribute clear for $Description"
-            if ($attribResult.TimedOut) {
-                Write-Log "Attribute clear timed out for $Path. Continuing to deletion fallback steps." 'WARN'
-            }
-        }
-        catch {
-            Write-Log "Could not clear attributes on ${Path}: $($_.Exception.Message)" 'WARN'
-        }
-
-        if ($result.ItemCountBefore -eq 0) {
-            Write-Log "Folder appears empty; attempting fast empty-directory delete first: $Path" 'INFO'
-            try {
-                [System.IO.Directory]::Delete($Path, $false)
-            }
-            catch {
-                Write-Log "Fast empty-directory delete did not complete for ${Path}: $($_.Exception.Message). Continuing with guarded robocopy/rmdir cleanup." 'WARN'
-            }
-        }
-
-        if (Test-Path -LiteralPath $Path) {
-            $robocopyArgs = @(
-                $EmptyMirrorPath,
-                $Path,
-                '/MIR',
-                '/R:0',
-                '/W:0',
-                '/XJ',
-                '/NP',
-                '/NFL',
-                '/NDL'
-            )
-
-            $robocopyResult = Invoke-NativeProcessWithTimeout -FilePath 'robocopy.exe' -ArgumentList $robocopyArgs -TimeoutSeconds $RobocopyTimeoutSeconds -Description "Robocopy mirror cleanup for $Description"
-            $result.RobocopyExitCode = $robocopyResult.ExitCode
-            $result.RobocopyTimedOut = [bool]$robocopyResult.TimedOut
-
-            foreach ($line in @($robocopyResult.Output + $robocopyResult.ErrorOutput)) {
-                if (-not [string]::IsNullOrWhiteSpace([string]$line)) {
-                    Write-Log "robocopy: $line" 'INFO'
-                }
-            }
-
-            if ($result.RobocopyTimedOut) {
-                Write-Log "Robocopy timed out for $Path. Continuing to guarded rmdir fallback." 'WARN'
-            }
-            elseif ($null -ne $result.RobocopyExitCode -and $result.RobocopyExitCode -gt 7) {
-                Write-Log "Robocopy returned failure exit code $($result.RobocopyExitCode) for $Path. Continuing to guarded rmdir fallback." 'WARN'
-            }
-        }
-
-        if (Test-Path -LiteralPath $Path) {
-            Write-Log "Trying guarded cmd.exe rmdir fallback for: $Path" 'WARN'
-            $rmdirResult = Invoke-NativeProcessWithTimeout -FilePath 'cmd.exe' -ArgumentList @('/d','/c',"rmdir /s /q `"$Path`"") -TimeoutSeconds $RemoveTimeoutSeconds -Description "rmdir fallback for $Description"
-            $result.RmdirTimedOut = [bool]$rmdirResult.TimedOut
-        }
-
-        if (Test-Path -LiteralPath $Path) {
-            Write-Log "Trying final PowerShell Remove-Item fallback for: $Path" 'WARN'
-            try {
-                Remove-Item -LiteralPath $Path -Recurse -Force -ErrorAction Stop
-            }
-            catch {
-                Write-Log "Final Remove-Item fallback reported an issue for ${Path}: $($_.Exception.Message)" 'WARN'
-            }
-        }
-
-        if (-not (Test-Path -LiteralPath $Path)) {
-            $result.Deleted = $true
-            $result.SpaceFreedBytes = [int64]$sizeBytes
-            $result.SpaceFreedMB = [math]::Round(([double]$sizeBytes / 1MB), 2)
-            $result.SpaceFreedGB = [math]::Round(([double]$sizeBytes / 1GB), 3)
-            $result.Message = 'Deleted with guarded cleanup logic.'
-            Write-Log "Deleted $Description`: $Path | Estimated freed: $($result.SpaceFreedGB) GB ($($result.SpaceFreedMB) MB)" 'OK'
-        }
-        else {
-            $result.Message = 'Folder still exists after guarded robocopy, guarded rmdir, and Remove-Item fallback. Continuing script instead of hanging.'
-            Write-Log "FAILED to delete $Description but continuing script: $Path" 'ERROR'
-        }
-
-        Add-DetailedResult -Step 'FolderCleanup' -Status $(if ($result.Deleted) { 'Success' } else { 'Warning' }) -Message $result.Message -Data @{
-            Path = $Path
-            Description = $Description
-            Deleted = $result.Deleted
-            RobocopyExitCode = $result.RobocopyExitCode
-            RobocopyTimedOut = $result.RobocopyTimedOut
-            RmdirTimedOut = $result.RmdirTimedOut
-            SpaceFreedMB = $result.SpaceFreedMB
-        }
-        Write-YamlLog
-
-        if ($RecreateAfterDelete) {
-            New-Item -Path $Path -ItemType Directory -Force | Out-Null
-            $result.Recreated = $true
-            Write-Log "Recreated required folder: $Path" 'OK'
-            Write-YamlLog
-        }
-    }
-    catch {
-        $result.Message = $_.Exception.Message
-        Write-Log "Guarded folder cleanup failed for ${Path}: $($_.Exception.Message). Continuing script." 'ERROR'
-        Add-DetailedResult -Step 'FolderCleanup' -Status 'Error' -Message $result.Message -Data @{
-            Path = $Path
-            Description = $Description
-        }
-        Write-YamlLog
-    }
-
-    return [PSCustomObject]$result
-}
-
-function Remove-SoftwareDistributionMainFolder {
-    [CmdletBinding()]
-    param()
-
-    Write-Log 'Cleaning active C:\Windows\SoftwareDistribution folder with robocopy mirror method.' 'INFO'
-
-    $emptyPath = $null
-    try {
-        $emptyPath = New-EmptyMirrorFolderForCleanup
-        return Invoke-RobocopyMirrorDeleteFolder -Path (Join-Path $env:WINDIR 'SoftwareDistribution') -Description 'Windows Update SoftwareDistribution folder' -EmptyMirrorPath $emptyPath -RecreateAfterDelete
-    }
-    finally {
-        if ($emptyPath -and (Test-Path -LiteralPath $emptyPath)) {
-            Remove-Item -LiteralPath $emptyPath -Recurse -Force -ErrorAction SilentlyContinue
-        }
-    }
+    $dir.Delete($false)
 }
 
 function Remove-SoftwareDistributionBakFolders {
@@ -1911,8 +1466,6 @@ function Remove-SoftwareDistributionBakFolders {
     $cleanupStart = Get-Date
     $deadline = $cleanupStart.AddMinutes($CleanupTimeLimitMinutes)
     $jobTimeoutSeconds = [int]($FolderJobTimeoutMinutes * 60)
-    $robocopyTimeoutSeconds = [Math]::Max(120, [int]($jobTimeoutSeconds - 60))
-    $rmdirTimeoutSeconds = 120
 
     $stateDirectory = Split-Path -Path $StatePath -Parent
     if (-not [string]::IsNullOrWhiteSpace($stateDirectory) -and -not (Test-Path -LiteralPath $stateDirectory)) {
@@ -1958,7 +1511,7 @@ function Remove-SoftwareDistributionBakFolders {
             $State | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $Path -Encoding UTF8 -Force
         }
         catch {
-            Write-Log "Could not write SoftwareDistribution cleanup state file: $($_.Exception.Message)" 'WARN'
+            Warn-Step -Name 'SoftwareDistributionParallelCleanup' -Reason "Could not save the backup cleanup queue. $($_.Exception.Message)"
         }
     }
 
@@ -1997,13 +1550,13 @@ function Remove-SoftwareDistributionBakFolders {
             if (Test-Path -LiteralPath $basePath) {
                 $discoveredTargets += @(
                     Get-ChildItem -LiteralPath $basePath -Directory -Force -Filter 'SoftwareDistribution.bak*' -ErrorAction Stop |
-                        Where-Object { $_.Name -match '^SoftwareDistribution\.bak.*$' } |
+                        Where-Object { (Test-UpdateBackupPath -Path $_.FullName) -and -not ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) } |
                         Select-Object -ExpandProperty FullName
                 )
             }
         }
         catch {
-            Write-Log "Could not scan $basePath for SoftwareDistribution.bak* folders: $($_.Exception.Message)" 'WARN'
+            Warn-Step -Name 'SoftwareDistributionParallelCleanup' -Reason "Could not enumerate $basePath. $($_.Exception.Message)"
         }
     }
 
@@ -2015,8 +1568,17 @@ function Remove-SoftwareDistributionBakFolders {
 
     $targets = @()
     foreach ($candidate in $candidateTargets) {
-        if (Test-Path -LiteralPath $candidate) {
+        # Persisted state is only a queue hint. It cannot authorize a new path.
+        if ($candidate -isnot [string] -or -not (Test-UpdateBackupPath -Path $candidate)) {
+            Warn-Step -Name 'SoftwareDistributionParallelCleanup' -Reason 'Rejected an invalid saved backup target.'
+            continue
+        }
+        if ($discoveredTargets -contains $candidate) {
             $targets += $candidate
+        }
+        elseif (Test-Path -LiteralPath $candidate -ErrorAction Stop) {
+            Warn-Step -Name 'SoftwareDistributionParallelCleanup' -Reason 'Rejected a queue entry that was not independently discovered as a regular backup directory.'
+            continue
         }
         else {
             Remove-StatePath -State $state -PropertyName 'Pending' -Path $candidate
@@ -2080,15 +1642,54 @@ function Remove-SoftwareDistributionBakFolders {
     $queue = New-Object System.Collections.Queue
     foreach ($target in $targets) { [void]$queue.Enqueue($target) }
 
-    Stop-SoftwareDistributionBackupLockingServices
-    Stop-SoftwareDistributionBackupLockingProcesses
-
+    # This job has its own runspace. Include the vetted functions as literal source.
+    # No state-file or user-supplied string is compiled or passed to a command shell.
     $jobScript = {
-        param(
-            [string]$TargetPath,
-            [int]$RobocopyTimeoutSeconds,
-            [int]$RmdirTimeoutSeconds
-        )
+        param([string]$TargetPath)
+        $ErrorActionPreference = 'Stop'
+        function Test-UpdateBackupPath {
+            param([string]$Path)
+            # Only direct children, with an optional counter or timestamp suffix.
+            return $Path -match '\AC:\\(?:Windows\\)?SoftwareDistribution\.bak(?:[._-]?[0-9]+(?:[._-][0-9]+)*)?\z'
+        }
+
+        function Assert-PlainDirectoryTree {
+            param([Parameter(Mandatory)][string]$Path)
+            $root = Get-Item -LiteralPath $Path -Force -ErrorAction Stop
+            if (-not $root.PSIsContainer) { throw "Expected a folder at $Path." }
+            for ($dir=$root; $null -ne $dir; $dir=$dir.Parent) {
+                if ($dir.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "Blocked linked path $Path." }
+            }
+            $queue = New-Object System.Collections.Stack
+            $queue.Push($root)
+            [long]$bytes = 0
+            [long]$count = 0
+            while ($queue.Count) {
+                $dir = $queue.Pop()
+                $dir.Refresh()
+                if (-not $dir.Exists -or ($dir.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw "Folder changed at $dir." }
+                foreach ($entry in $dir.EnumerateFileSystemInfos()) {
+                    if ($entry.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "Blocked link $($entry.FullName)." }
+                    if ($entry -is [IO.DirectoryInfo]) { $queue.Push($entry) }
+                    else { $count++; $bytes += $entry.Length }
+                }
+            }
+            return [pscustomobject]@{Files=$count; Bytes=$bytes}
+        }
+
+        function Remove-CheckedDirectoryTree {
+            param([Parameter(Mandatory)][string]$Path)
+            # Remove only individual files and empty directories. Never descend through links.
+            $dir = Get-Item -LiteralPath $Path -Force -ErrorAction Stop
+            if (-not $dir.PSIsContainer -or ($dir.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw "Unsafe folder $Path." }
+            foreach ($entry in $dir.EnumerateFileSystemInfos()) {
+                if ($entry.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "Blocked link $($entry.FullName)." }
+                if ($entry -is [IO.DirectoryInfo]) { Remove-CheckedDirectoryTree -Path $entry.FullName }
+                else { $entry.Delete() }
+            }
+            $dir.Delete($false)
+        }
+
 
         $result = [ordered]@{
             Path = $TargetPath
@@ -2106,100 +1707,22 @@ function Remove-SoftwareDistributionBakFolders {
             Finished = $null
         }
 
-        function Invoke-NativeProcessWithTimeoutForSdCleanup {
-            param(
-                [Parameter(Mandatory = $true)][string]$FilePath,
-                [Parameter(Mandatory = $true)][string[]]$ArgumentList,
-                [Parameter(Mandatory = $true)][int]$TimeoutSeconds
-            )
-
-            $p = $null
-            $outputFile = Join-Path $env:TEMP ('sdcleanup_out_' + [guid]::NewGuid().ToString('N') + '.txt')
-            $errorFile = Join-Path $env:TEMP ('sdcleanup_err_' + [guid]::NewGuid().ToString('N') + '.txt')
-            $nativeResult = [ordered]@{ ExitCode = $null; TimedOut = $false; ErrorMessage = '' }
-
-            try {
-                $p = Start-Process -FilePath $FilePath -ArgumentList $ArgumentList -NoNewWindow -PassThru -RedirectStandardOutput $outputFile -RedirectStandardError $errorFile
-                if (-not $p.WaitForExit($TimeoutSeconds * 1000)) {
-                    $nativeResult.TimedOut = $true
-                    try { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue } catch { }
-                }
-                else {
-                    $nativeResult.ExitCode = $p.ExitCode
-                }
-            }
-            catch {
-                $nativeResult.ErrorMessage = $_.Exception.Message
-            }
-            finally {
-                Remove-Item -LiteralPath $outputFile -Force -ErrorAction SilentlyContinue
-                Remove-Item -LiteralPath $errorFile -Force -ErrorAction SilentlyContinue
-            }
-
-            return [PSCustomObject]$nativeResult
-        }
-
         try {
-            if ([string]::IsNullOrWhiteSpace($TargetPath)) {
-                $result.Message = 'Target path was blank.'
-                return [PSCustomObject]$result
+            if (-not (Test-UpdateBackupPath -Path $TargetPath)) { throw 'Unapproved backup path.' }
+            if (Test-Path -LiteralPath $TargetPath -ErrorAction Stop) {
+                $size = Assert-PlainDirectoryTree -Path $TargetPath
+                $result.SizeBytesBefore = $size.Bytes
+                $result.ItemCountBefore = $size.Files
+                $result.SizeMBBefore = [math]::Round($size.Bytes / 1MB, 2)
+                $result.SizeGBBefore = [math]::Round($size.Bytes / 1GB, 3)
+                Remove-CheckedDirectoryTree -Path $TargetPath
             }
-
-            if (-not (Test-Path -LiteralPath $TargetPath)) {
-                $result.Deleted = $true
-                $result.Message = 'Target folder was already gone.'
-                return [PSCustomObject]$result
-            }
-
-            try {
-                $files = @(Get-ChildItem -LiteralPath $TargetPath -Force -File -ErrorAction SilentlyContinue)
-                foreach ($file in $files) { $result.SizeBytesBefore += [int64]$file.Length; $result.ItemCountBefore++ }
-                $result.SizeMBBefore = [math]::Round(([double]$result.SizeBytesBefore / 1MB), 2)
-                $result.SizeGBBefore = [math]::Round(([double]$result.SizeBytesBefore / 1GB), 3)
-            }
-            catch { }
-
-            $emptyMirror = Join-Path $env:TEMP ('EmptyDeleteSource_' + [guid]::NewGuid().ToString('N'))
-            New-Item -Path $emptyMirror -ItemType Directory -Force | Out-Null
-
-            try {
-                $roboArgs = @($emptyMirror, $TargetPath, '/MIR', '/R:0', '/W:0', '/XJ', '/NP', '/NFL', '/NDL', '/NJH', '/NJS', '/NC', '/NS')
-                $robo = Invoke-NativeProcessWithTimeoutForSdCleanup -FilePath 'robocopy.exe' -ArgumentList $roboArgs -TimeoutSeconds $RobocopyTimeoutSeconds
-                $result.RobocopyExitCode = $robo.ExitCode
-                $result.RobocopyTimedOut = [bool]$robo.TimedOut
-                if ($robo.TimedOut) { $result.TimedOut = $true }
-
-                if (Test-Path -LiteralPath $TargetPath) {
-                    $rm = Invoke-NativeProcessWithTimeoutForSdCleanup -FilePath 'cmd.exe' -ArgumentList @('/d','/c', ('rmdir /s /q "{0}"' -f $TargetPath)) -TimeoutSeconds $RmdirTimeoutSeconds
-                    $result.RmdirTimedOut = [bool]$rm.TimedOut
-                    if ($rm.TimedOut) { $result.TimedOut = $true }
-                }
-
-                if (Test-Path -LiteralPath $TargetPath) {
-                    try { [System.IO.Directory]::Delete($TargetPath, $true) } catch { }
-                }
-            }
-            finally {
-                Remove-Item -LiteralPath $emptyMirror -Recurse -Force -ErrorAction SilentlyContinue
-            }
-
-            if (-not (Test-Path -LiteralPath $TargetPath)) {
-                $result.Deleted = $true
-                $result.Message = 'Deleted by v3.0 resumable parallel cleanup job.'
-            }
-            elseif ($result.TimedOut) {
-                $result.Message = 'Timed out before the folder could be fully deleted. It will be retried next run.'
-            }
-            else {
-                $result.Message = 'Folder still exists after cleanup attempt. It will be retried next run.'
-            }
+            $result.Deleted = -not (Test-Path -LiteralPath $TargetPath -ErrorAction Stop)
+            if (-not $result.Deleted) { throw 'Backup directory still present.' }
+            $result.Message = 'Backup directory absent after cleanup.'
         }
-        catch {
-            $result.Message = $_.Exception.Message
-        }
-        finally {
-            $result.Finished = (Get-Date).ToString('o')
-        }
+        catch { $result.Message = $_.Exception.Message }
+        finally { $result.Finished = (Get-Date).ToString('o') }
 
         return [PSCustomObject]$result
     }
@@ -2365,7 +1888,7 @@ function Remove-SoftwareDistributionBakFolders {
                 Write-YamlLog
 
                 $jobName = 'SDCleanup_' + ([guid]::NewGuid().ToString('N'))
-                $newJob = Start-Job -Name $jobName -ScriptBlock $jobScript -ArgumentList $target, $robocopyTimeoutSeconds, $rmdirTimeoutSeconds
+                $newJob = Start-Job -Name $jobName -ScriptBlock $jobScript -ArgumentList $target
                 $jobs += $newJob
                 $jobPathById[$newJob.Id] = $target
                 $jobStartedById[$newJob.Id] = Get-Date
@@ -2396,7 +1919,6 @@ function Remove-SoftwareDistributionBakFolders {
         }
         Remove-Variable -Name __SdCleanupRemainingJobs -Scope Script -ErrorAction SilentlyContinue
         Save-SoftwareDistributionCleanupState -State $state -Path $StatePath
-        Start-SoftwareDistributionBackupUpdateServices
     }
 
     $remainingPending = @(Get-StateArray $state.Pending | Where-Object { Test-Path -LiteralPath ([string]$_) })
@@ -2470,7 +1992,9 @@ function Invoke-WindowsCleanup {
         Write-Log "Starting Windows Disk Cleanup (timeout: ${TimeoutSec}s)..." 'INFO'
 
         $job = Start-Job -ScriptBlock {
-            Start-Process -FilePath "$env:SystemRoot\System32\cleanmgr.exe" -ArgumentList '/SAGERUN:1','/VERYLOWDISK' -NoNewWindow -Wait -PassThru
+            $cleaner = Start-Process -FilePath "$env:SystemRoot\System32\cleanmgr.exe" -ArgumentList '/SAGERUN:1','/VERYLOWDISK' -NoNewWindow -Wait -PassThru -ErrorAction Stop
+            try { [pscustomobject]@{ ExitCode = $cleaner.ExitCode } }
+            finally { $cleaner.Dispose() }
         }
 
         $result = Wait-Job -Job $job -Timeout $TimeoutSec
@@ -2481,8 +2005,9 @@ function Invoke-WindowsCleanup {
             throw "Disk Cleanup timed out after $TimeoutSec seconds."
         }
 
-        $proc = Receive-Job -Job $job
-        Remove-Job -Job $job -Force | Out-Null
+        try { $proc = Receive-Job -Job $job -ErrorAction Stop }
+        finally { Remove-Job -Job $job -Force -ErrorAction SilentlyContinue }
+        if ($null -eq $proc.ExitCode -or $proc.ExitCode -ne 0) { throw "Disk Cleanup exit code $($proc.ExitCode)." }
 
         return @{
             Success  = $true
@@ -2829,7 +2354,7 @@ function Invoke-Capacity4173 {
     $r.Status='Deferred'
     try {
         $r.Reason='Requires Sunday launcher, automatic maintenance and C:'
-        if (!$AutoRepairOnDetection -or $Force -or $env:SystemDrive -ne 'C:' -or !$env:EXAMPLE_MAINTENANCE_CORRELATION_ID -or (Get-Date).DayOfWeek -ne 'Sunday') {return}
+        if (!$AutoRepairOnDetection -or $Force -or $env:SystemDrive -ne 'C:' -or !$env:COMPTON_MAINTENANCE_CORRELATION_ID -or (Get-Date).DayOfWeek -ne 'Sunday') {return}
         $r.Reason='Capacity unavailable'
         $before=Get-Capacity4173
         $r.BeforeGB=$before.FreeGB
@@ -2862,7 +2387,7 @@ function Invoke-Capacity4173 {
         $r.AfterUsed=$after.Used
         if ($after.Low) {$r.Status='Still low';$r.Reason='Review the largest directories in Script 08'}
         else {$r.Status='Within target';$r.Reason='Immediate follow-up reading met both targets'}
-    } catch {Write-Log ("Capacity check stopped. "+$r.Reason) 'WARNING'}
+    } catch { Warn-Step -Name 'TempCleanup' -Reason ("Capacity check stopped. " + $r.Reason + ". " + $_.Exception.Message) }
     finally {Write-Log ('CAPACITY4173|'+($r | ConvertTo-Json -Compress)) 'INFO'}
 }
 
@@ -2901,14 +2426,13 @@ function Invoke-TempCleanup {
     [void]$cleanupTargets.Add([PSCustomObject]@{ Path = 'C:\Windows\Temp'; Description = 'Windows Temp'; ContentsOnly = $true })
     [void]$cleanupTargets.Add([PSCustomObject]@{ Path = $env:TEMP; Description = 'User Temp'; ContentsOnly = $true })
     [void]$cleanupTargets.Add([PSCustomObject]@{ Path = "$env:LOCALAPPDATA\Temp"; Description = 'Local Temp'; ContentsOnly = $true })
-    [void]$cleanupTargets.Add([PSCustomObject]@{ Path = 'C:\Windows\SoftwareDistribution\Download'; Description = 'Windows Update Cache'; ContentsOnly = $true })
+    # The explicit Windows Update reset owns the live update cache.
+    # Retain CBS evidence for the SFC workflow and subsequent diagnosis.
     [void]$cleanupTargets.Add([PSCustomObject]@{ Path = 'C:\Windows\Prefetch'; Description = 'Windows Prefetch'; ContentsOnly = $true })
-    [void]$cleanupTargets.Add([PSCustomObject]@{ Path = 'C:\Windows\Logs\CBS'; Description = 'CBS Logs'; ContentsOnly = $true })
     [void]$cleanupTargets.Add([PSCustomObject]@{ Path = "$env:LOCALAPPDATA\Microsoft\Windows\INetCache"; Description = 'Internet Cache'; ContentsOnly = $true })
     [void]$cleanupTargets.Add([PSCustomObject]@{ Path = "$env:LOCALAPPDATA\Microsoft\Windows\WebCache"; Description = 'Web Cache'; ContentsOnly = $true })
     [void]$cleanupTargets.Add([PSCustomObject]@{ Path = 'C:\ProgramData\Microsoft\Windows\WER\ReportQueue'; Description = 'Error Report Queue'; ContentsOnly = $true })
     [void]$cleanupTargets.Add([PSCustomObject]@{ Path = "$env:LOCALAPPDATA\CrashDumps"; Description = 'Crash Dumps'; ContentsOnly = $true })
-    [void]$cleanupTargets.Add([PSCustomObject]@{ Path = "$env:LOCALAPPDATA\Microsoft\Windows\DeliveryOptimization\Cache"; Description = 'Delivery Optimization Cache'; ContentsOnly = $true })
 
     if ($AggressiveCleanup) {
         [void]$cleanupTargets.Add([PSCustomObject]@{ Path = "$env:LOCALAPPDATA\D3DSCache"; Description = 'Direct3D Shader Cache'; ContentsOnly = $true })
@@ -2916,7 +2440,7 @@ function Invoke-TempCleanup {
         [void]$cleanupTargets.Add([PSCustomObject]@{ Path = "$env:LOCALAPPDATA\NVIDIA\GLCache"; Description = 'NVIDIA GL Cache'; ContentsOnly = $true })
     }
 
-    foreach ($target in $cleanupTargets) {
+    foreach ($target in ($cleanupTargets | Sort-Object -Property Path -Unique)) {
         if ($null -eq $target -or [string]::IsNullOrWhiteSpace($target.Path)) {
             Write-Log 'Skipping cleanup target because the path is blank.' 'WARN'
             continue
@@ -3029,27 +2553,12 @@ function Test-RepairVolumeScanIndicatesCorruption {
         [AllowNull()]$ScanResult
     )
 
-    if ($null -eq $ScanResult) {
-        return $false
-    }
-
+    if ($null -eq $ScanResult) { return $null }
     $resultText = ($ScanResult | Out-String).Trim()
-    if ([string]::IsNullOrWhiteSpace($resultText)) {
-        return $false
-    }
-
-    # Repair-Volume -Scan commonly returns status strings such as NoErrorsFound, ScanNeeded,
-    # SpotFixNeeded, or FullRepairNeeded. Do not treat NoErrorsFound as a match simply
-    # because it contains the word "Errors".
-    if ($resultText -match '(?i)NoErrorsFound|No errors found|No problems found|No corruption detected') {
-        return $false
-    }
-
-    if ($resultText -match '(?i)SpotFixNeeded|FullRepairNeeded|ScanNeeded|corrupt|corruption|repair needed|needs repair|errors found|file system errors') {
-        return $true
-    }
-
-    return $false
+    if ($resultText -match '^(?:NoErrorsFound|No errors found|No problems found|No corruption detected)\.?$') { return $false }
+    if ($resultText -match '^(?:SpotFixNeeded|FullRepairNeeded|Spot Fix Needed|Full Repair Needed|Corruption detected|Errors found|File system errors detected)\.?$') { return $true }
+    # ScanNeeded requests diagnosis, not permission to repair.
+    return $null
 }
 
 function Get-CCFreeze41 {
@@ -3114,7 +2623,7 @@ function Get-SystemRepairDeepFreezeState {
 }
 
 function Invoke-PnrpKeyAccessRepair {
-    # Bounded repair for the failure confirmed on DEMO-682. No key deletion,
+    # Bounded repair for the failure confirmed on DEMO-873. No key deletion,
     # startup-type change, reboot, service dependency restart or ACL reset.
     $data = [ordered]@{
         Outcome='NotChecked'; ServiceName='PNRPsvc'; ExitCodeBefore=$null
@@ -3206,7 +2715,7 @@ function Invoke-PnrpKeyAccessRepair {
         $originalSddl = $acl.GetSecurityDescriptorSddlForm(
             [System.Security.AccessControl.AccessControlSections]::Access)
         # Keep ACL backups outside routine C:\Logs retention cleanup.
-        $backupDirectory = Join-Path $env:ProgramData 'Example\SystemRepair\PermissionBackups'
+        $backupDirectory = Join-Path $env:ProgramData 'Compton\SystemRepair\PermissionBackups'
         New-Item -ItemType Directory -Path $backupDirectory -Force -ErrorAction Stop | Out-Null
         $data.BackupPath = Join-Path $backupDirectory ("MachineKeys-PNRP-{0}.json" -f $script:RunId)
         [ordered]@{
@@ -3276,6 +2785,156 @@ function Invoke-PnrpKeyAccessRepair {
 }
 
 
+# Installer health. No package execution, hash pass, or per-file telemetry here.
+function Get-CCCacheTier([long]$Bytes) {
+    if ($Bytes -ge 50GB) { return 'Severe' }
+    if ($Bytes -ge 20GB) { return 'Critical' }
+    if ($Bytes -ge 10GB) { return 'Warning' }
+    return 'Normal'
+}
+function Get-CCInstallerHealth {
+    $r=[ordered]@{ObservedUtc=[datetime]::UtcNow.ToString('o');Bytes=0L;GiB=0.0;MspBytes=0L;MspCount=0;MsiCount=0
+        Scan='Complete';Tier='Unknown';Events='Complete';Days=30;AdobeFailures=0;SourceErrors=0;AdobeSourceErrors=0
+        CoreCabErrors=0;AdobeX64='Unknown';PatchCleanFlag='Unknown';Review=$false}
+    $watch=[Diagnostics.Stopwatch]::StartNew()
+    try {
+        $root=[IO.DirectoryInfo]::new((Join-Path $env:SystemRoot 'Installer'))
+        if (!$root.Exists -or ($root.Parent.Attributes -band [IO.FileAttributes]::ReparsePoint)) {throw 'Missing or redirected root'}
+        $todo=[Collections.Generic.Stack[IO.DirectoryInfo]]::new()
+        $todo.Push($root)
+        $n=0
+        while ($todo.Count) {
+            if ($watch.Elapsed.TotalSeconds -gt 6) {throw 'Scan limit'}
+            $d=$todo.Pop()
+            try {
+                $d.Refresh()
+                if (!$d.Exists -or ($d.Attributes -band [IO.FileAttributes]::ReparsePoint)) { $r.Scan='Partial';continue }
+                foreach ($f in $d.EnumerateFileSystemInfos()) {
+                    $n++
+                    if ($n -gt 60000 -or $watch.Elapsed.TotalSeconds -gt 6) { $todo.Clear(); $r.Scan='Partial'; break }
+                    if ($f.Attributes -band [IO.FileAttributes]::ReparsePoint) { $r.Scan='Partial';continue }
+                    if ($f.Attributes -band [IO.FileAttributes]::Directory) { $todo.Push($f);continue }
+                    $r.Bytes+=$f.Length
+                    if ($f.Extension -eq '.msp') { $r.MspBytes+=$f.Length; $r.MspCount++ }
+                    if ($f.Extension -eq '.msi') { $r.MsiCount++ }
+                }
+            } catch { $r.Scan='Partial' }
+        }
+    } catch { $r.Scan='Partial' }
+    $r.GiB=[math]::Round($r.Bytes/1GB,3)
+    $r.Tier=Get-CCCacheTier $r.Bytes
+    if ($r.Scan -ne 'Complete' -and $r.Tier -eq 'Normal') { $r.Tier='Unknown' }
+    try {
+        $q=@{LogName='Application';ProviderName='MsiInstaller';Id=1036,11311;StartTime=(Get-Date).AddDays(-30)}
+        $evs=@(Get-WinEvent -FilterHashtable $q -MaxEvents 600 -ErrorAction Stop)
+        if ($evs.Count -eq 600) { $r.Events='Capped' }
+        foreach ($e in $evs) {
+            $v=$e.Properties
+            if ($e.Id -eq 11311) {
+                $r.SourceErrors++
+                $s=($v | ForEach-Object { [string]$_.Value }) -join ' '
+                if ($s -match '\bAdobe (Acrobat|Reader)\b') {
+                    $r.AdobeSourceErrors++
+                    if ($s -match '\bCore\.cab\b') { $r.CoreCabErrors++ }
+                }
+            } elseif ($v.Count -lt 5) { $r.Events='Partial' }
+            elseif ([string]$v[0].Value -match '^Adobe (Acrobat|Reader)\b') {
+                $status=0
+                if (![int]::TryParse([string]$v[4].Value,[ref]$status)) { $r.Events='Partial' }
+                elseif ($status -notin 0,1641,3010) { $r.AdobeFailures++ }
+            }
+        }
+    } catch {
+        if ($_.FullyQualifiedErrorId -notlike 'NoMatchingEventsFound*') { $r.Events='Unavailable' }
+    }
+    try {
+        if (![Environment]::Is64BitProcess) { throw 'Native x64 required' }
+        $uninstall='HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall'
+        $found=@(Get-ChildItem -LiteralPath $uninstall -ErrorAction Stop | Where-Object {
+            $_.PSChildName -match '^\{AC76BA86-[0-9A-F]{4}-(FFFF|FF00)-7760-BC15014EA700\}$' -and
+            [string]$_.GetValue('DisplayName','') -match '^Adobe (Acrobat|Reader)\b'
+        })
+        $r.AdobeX64=if ($found.Count) {'Installed'} else {'NoMatch'}
+        $path='HKLM:\SOFTWARE\Policies\Adobe\Adobe Acrobat\DC\FeatureLockDown'
+        if (Test-Path -LiteralPath $path -ErrorAction Stop) {
+            $key=Get-Item -LiteralPath $path -ErrorAction Stop
+            $r.PatchCleanFlag=if ($key.GetValueNames() -notcontains 'PatchCleanFlag') {'Absent'}
+                elseif ($key.GetValueKind('PatchCleanFlag') -eq 'DWord' -and $key.GetValue('PatchCleanFlag') -eq 1) {'Enabled'}
+                else {'ExplicitOther'}
+        } else { $r.PatchCleanFlag='Absent' }
+    } catch { $r.PatchCleanFlag='Unknown' }
+    $r.Review=($r.Tier -ne 'Normal' -or $r.SourceErrors -gt 0 -or $r.AdobeFailures -ge 3 -or $r.Events -ne 'Complete' -or $r.Scan -ne 'Complete')
+    [pscustomobject]$r
+}
+
+function Test-CCInstallerWindow {
+    try {
+        if (!$AutoRepairOnDetection -or $Force -or !$env:COMPTON_MAINTENANCE_CORRELATION_ID) {return $false}
+        $now=Get-Date
+        if ($now.DayOfWeek -ne 'Sunday' -or ($SundayRepairDate -and $SundayRepairDate -ne $now.ToString('yyyy-MM-dd'))) {return $false}
+        $policy=Get-MaintenancePolicy -Path 'C:\Scripts\Maintenance.Policy.json' -ErrorAction Stop
+        $rule=@($policy.Scripts | Where-Object Name -eq '08_System_Repair.ps1')
+        if ($rule.Count -ne 1 -or $rule[0].Window.Enforce -isnot [bool] -or !$rule[0].Window.Enforce -or 'Sunday' -notin $rule[0].Window.Days) {return $false}
+        $check=Test-MaintenanceWindow -ScriptName '08_System_Repair.ps1' -Policy $policy -ErrorAction Stop
+        return ($check.Allowed -is [bool] -and $check.Allowed)
+    } catch {return $false}
+}
+function Set-CCAdobePatchCleanup {
+    # The vendor performs cleanup on a subsequent update. Never unlink installer files.
+    $sub='SOFTWARE\Policies\Adobe\Adobe Acrobat\DC\FeatureLockDown'
+    $base=[Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::LocalMachine,[Microsoft.Win32.RegistryView]::Registry64)
+    $key=$null
+    try {
+        $key=$base.CreateSubKey($sub)
+        if ($key.GetValueNames() -contains 'PatchCleanFlag') { return 'ExistingPolicyPreserved' }
+        $key.SetValue('PatchCleanFlag',1,[Microsoft.Win32.RegistryValueKind]::DWord)
+        if ($key.GetValueKind('PatchCleanFlag') -ne 'DWord' -or $key.GetValue('PatchCleanFlag') -ne 1) { throw 'Adobe policy read-back failed.' }
+        return 'EnabledAwaitingAdobeUpdate'
+    } finally { if ($key) {$key.Dispose()};$base.Dispose() }
+}
+function Get-CCAdobeCleanupDecision($Report) {
+    if ($Report.AdobeX64 -ne 'Installed') { return 'NoSupportedRegistration' }
+    if ($Report.AdobeFailures -lt 3 -and !$Report.AdobeSourceErrors -and $Report.MspBytes -lt 10GB) {return 'NoTrigger'}
+    if ($Report.PatchCleanFlag -eq 'Enabled') {return 'AlreadyEnabled'}
+    if ($Report.PatchCleanFlag -ne 'Absent') {return 'ExistingOrUnknownPolicy'}
+    if (!(Test-CCInstallerWindow)) {return 'OutsideScheduledWindow'}
+    if (!(Test-IsAdministrator) -or ![Environment]::Is64BitProcess) {return 'WrongContext'}
+    $pending=Get-PendingRebootState
+    if ($pending.AssessmentComplete -ne $true -or $pending.AnyPendingReboot -ne $false) {return 'RebootOrUnknown'}
+    if (@(Get-Process -ErrorAction Stop | Where-Object { $_.ProcessName -in 'msiexec','Acrobat','AcroRd32','AdobeARM','RemoteUpdateManager','CPInstCU' }).Count) {return 'Busy'}
+    if ((Get-SystemRepairDeepFreezeState).State -notin 'Thawed','NotInstalled') {return 'ProtectedOrUnknown'}
+    if (!(Test-CCInstallerWindow)) {return 'OutsideScheduledWindow'}
+    return Set-CCAdobePatchCleanup
+}
+function Invoke-CCInstallerMaintenance {
+    $script:InstallerPolicyResult='CheckFailed'
+    $script:InstallerCacheObservation=Get-CCInstallerHealth
+    $r=$script:InstallerCacheObservation
+    $script:InstallerPolicyResult=Get-CCAdobeCleanupDecision $r
+    $line="INSTALLER_CACHE|Tier=$($r.Tier)|GiB=$($r.GiB)|MSPs=$($r.MspCount)|AdobeFailures=$($r.AdobeFailures)|Source1311=$($r.SourceErrors)|CoreCab=$($r.CoreCabErrors)|Policy=$script:InstallerPolicyResult"
+    Write-Log $line 'INFO'
+    if ($r.Review) {
+        Warn-Step -Name 'InstallerCache' -Reason "$line. Verify the installation source for 1311 and compare the next inventory after Adobe servicing. No direct cache removal."
+    }
+}
+
+function Test-SundayDiskWindow {
+    # Check the calendar and the current policy in the child, including verification.
+    # A queue ticket issued earlier does not extend the authorized window.
+    try {
+        if ($Force -or !$AutoRepairOnDetection -or !$AllowDiskRepair -or !$ConfirmThawedMaintenanceWindow -or
+            $AllowOfflineDiskRepair -or $AutoRebootIfNeeded) { return $false }
+        $livePolicy = Get-MaintenancePolicy -Path 'C:\Scripts\Maintenance.Policy.json' -ErrorAction Stop
+        $rule = @($livePolicy.Scripts | Where-Object { $_.Name -eq '08_System_Repair.ps1' })
+        if ($rule.Count -ne 1 -or $rule[0].Window.Enforce -isnot [bool] -or !$rule[0].Window.Enforce -or 'Sunday' -notin $rule[0].Window.Days) { return $false }
+        $window = Test-MaintenanceWindow -ScriptName '08_System_Repair.ps1' -Policy $livePolicy -ErrorAction Stop
+        $now = Get-Date
+        return ($window.Allowed -is [bool] -and $window.Allowed -and $now.DayOfWeek -eq 'Sunday' -and
+            $now.ToString('yyyy-MM-dd') -eq $SundayRepairDate -and $now.TimeOfDay -ge [timespan]'06:15:00' -and
+            $now.TimeOfDay -lt [timespan]'20:45:00')
+    } catch { return $false }
+}
+
 function Test-SystemRepairDiskOperationAllowed {
     [CmdletBinding()]
     param([Parameter(Mandatory)][ValidateSet('Scan','SpotFix','OfflineScanAndFix')][string]$Operation)
@@ -3287,7 +2946,10 @@ function Test-SystemRepairDiskOperationAllowed {
     }
     $script:Summary.DeepFreezeDiskState = [string]$state.State
     $reason = $null
-    if ($Operation -ne 'Scan' -and -not $AllowDiskRepair) {
+    if ($SundayRepairDate -and ($Operation -eq 'OfflineScanAndFix' -or !(Test-SundayDiskWindow))) {
+        $reason = 'Sunday operation not authorized. Check the queue date, live Script 08 policy and maintenance window. Full offline repair is disabled.'
+    }
+    elseif ($Operation -ne 'Scan' -and -not $AllowDiskRepair) {
         $reason = 'AllowDiskRepair is disabled; AutoRepairOnDetection alone does not permit filesystem repair.'
     }
     elseif ($Operation -eq 'OfflineScanAndFix' -and -not $AllowOfflineDiskRepair) {
@@ -3301,7 +2963,8 @@ function Test-SystemRepairDiskOperationAllowed {
     }
     if ($reason) {
         $script:Summary.DiskMaintenanceDeferred = $true
-        if ($Operation -eq 'Scan') { $script:Summary.DiskScanStatus = 'Deferred'; $script:Policy412=$reason }
+        $script:Policy412=$reason
+        if ($Operation -eq 'Scan') { $script:Summary.DiskScanStatus = 'Deferred' }
         Write-Log "DISK_MAINTENANCE_DEFERRED|Operation=$Operation|DeepFreezeState=$($state.State)|Reason=$reason" 'WARN'
         Warn-Step -Name "DiskGuard-$Operation" -Reason $reason
         Add-DetailedResult -Step "DiskGuard-$Operation" -Status 'Skipped' -Message $reason -Data @{
@@ -3327,23 +2990,21 @@ function Invoke-RepairVolumeScan {
     $script:Summary.DiskScanStatus = 'Started'
     $systemDrive = $env:SystemDrive.TrimEnd(':')
     Write-Log "Running Repair-Volume scan on $($env:SystemDrive)" 'INFO'
-    $result = Repair-Volume -DriveLetter $systemDrive -Scan -ErrorAction Stop
-
-    $resultText = $null
-    $corruptionDetected = $false
-    if ($null -ne $result) {
-        $resultText = ($result | Out-String).Trim()
-        if (-not [string]::IsNullOrWhiteSpace($resultText)) {
-            Write-Log "Repair-Volume scan result for $($env:SystemDrive): $resultText" 'INFO'
-        }
-        $corruptionDetected = Test-RepairVolumeScanIndicatesCorruption -ScanResult $result
+    $script:Summary.DiskCorruptionSuspected = $null
+    try { $result = Repair-Volume -DriveLetter $systemDrive -Scan -ErrorAction Stop }
+    catch { $script:Summary.DiskScanStatus = 'Failed'; throw }
+    $resultText = ($result | Out-String).Trim()
+    $corruptionDetected = Test-RepairVolumeScanIndicatesCorruption -ScanResult $result
+    if ($null -eq $corruptionDetected) {
+        $script:Summary.DiskScanStatus = 'Unknown'
+        throw "Repair-Volume did not give a definitive result. Output=[$resultText]"
     }
-
+    Write-Log "Repair-Volume scan result for $($env:SystemDrive): $resultText" 'INFO'
     if ($corruptionDetected) {
         if ($UpdateSummary) {
             $script:Summary.DiskCorruptionSuspected = $true
         }
-        Warn-Step -Name $StepName -Reason 'Disk scan output indicates scan, spot fix, full repair, errors, or corruption may still exist.'
+        Warn-Step -Name $StepName -Reason 'A filesystem repair indication was reported by Repair-Volume.'
     }
     else {
         if ($UpdateSummary) {
@@ -3371,11 +3032,11 @@ function Invoke-RepairVolumeSpotFix {
 
     try {
         $script:FsSpotAttempt410=$true
+        $script:Summary.SpotFixAttempted=$true
         Repair-Volume -DriveLetter $systemDrive -SpotFix -ErrorAction Stop | Out-Null
-        $script:Summary.RepairVolumeSpotFixSucceeded = $true
         Add-RepairAttempt 'Repair-Volume -SpotFix'
-        Add-DetailedResult -Step 'RepairVolumeSpotFix' -Status 'Success' -Message 'Repair-Volume -SpotFix completed successfully.'
-        Write-Log 'Repair-Volume spot fix completed; verify filesystem health and any pending repair/reboot before freezing.' 'OK'
+        Add-DetailedResult -Step 'RepairVolumeSpotFix' -Status 'Info' -Message 'SpotFix returned. A fresh scan must verify the result.'
+        Write-Log 'SpotFix returned. Starting verification.' 'INFO'
         return $true
     }
     catch {
@@ -3384,7 +3045,7 @@ function Invoke-RepairVolumeSpotFix {
         Add-DetailedResult -Step 'RepairVolumeSpotFix' -Status 'Warning' -Message 'Repair-Volume -SpotFix could not complete.' -Data @{
             Error = $_.Exception.Message
         }
-        return $false
+        throw
     }
 }
 
@@ -3399,101 +3060,105 @@ function Invoke-RepairVolumeOfflineFix {
 }
 
 function Invoke-DismDetection {
-    $script:Dism412='Unknown'
-    Write-Log "Running DISM CheckHealth..." 'INFO'
-    $check = Invoke-DismCommand -Arguments @('/Online','/Cleanup-Image','/CheckHealth')
-
-    Write-Log "Running DISM ScanHealth..." 'INFO'
-    $scan = Invoke-DismCommand -Arguments @('/Online','/Cleanup-Image','/ScanHealth')
-
-    $combined = (($check.StdOut, $scan.StdOut, $check.StdErr, $scan.StdErr) -join "`n")
-    if ($scan.ExitCode -eq 0 -and $check.ExitCode -eq 0) {
-        if ($scan.StdOut -match 'No component store corruption (was )?detected') { $script:Dism412='Clear' }
-        elseif ($scan.StdOut -match 'component store is repairable|component store cannot be repaired|component store corruption detected') { $script:Dism412='Detected' }
+    $script:Dism412 = 'Unknown'
+    $script:Summary.DismCorruptionDetected = $null
+    Write-Log 'Running DISM CheckHealth and ScanHealth.' 'INFO'
+    $check = Invoke-DismCommand -Arguments @('/Online','/English','/Cleanup-Image','/CheckHealth')
+    $scan = Invoke-DismCommand -Arguments @('/Online','/English','/Cleanup-Image','/ScanHealth')
+    if ($null -eq $check.ExitCode -or $null -eq $scan.ExitCode -or $check.ExitCode -ne 0 -or $scan.ExitCode -ne 0) {
+        throw "DISM assessment unavailable. CheckHealth=$($check.ExitCode), ScanHealth=$($scan.ExitCode)."
     }
+    # A clean quick check cannot override a later full scan reporting corruption.
+    $text = ([string]$scan.StdOut) -replace '\x00',''
+    $clear = $text -match 'No component store corruption (?:was )?detected'
+    $positive = ($text -replace 'No component store corruption (?:was )?detected','') -match 'component store is repairable(?!\s*:\s*No)|component store cannot be repaired|component store corruption (?:was )?detected'
+    if ($clear -eq $positive) { throw 'DISM ScanHealth returned ambiguous or unrecognized output.' }
+    $script:Summary.DismCorruptionDetected = $positive
+    if ($positive) {
+        $script:Dism412 = 'Detected'
+        Warn-Step -Name 'DISMDetection' -Reason 'The full DISM scan detected component store corruption.'
+    } else {
+        $script:Dism412 = 'Clear'
+        Write-Log 'DISM ScanHealth reported no corruption.' 'OK'
+    }
+}
 
-    if ($check.ExitCode -ne 0 -or $scan.ExitCode -ne 0) {
-        $script:Summary.DismCorruptionDetected = $true
-        Warn-Step -Name 'DISMDetection' -Reason 'DISM detection returned a non-zero exit code.'
+function Invoke-OnlineRestore {
+    # Both the DISM and SFC paths can request RestoreHealth. Run it once per pass.
+    if ($script:RestoreVerified -or $script:OnlineRepairPending) { return }
+    if ($script:Attempt412) { throw 'A previous DISM restore failed. No second attempt in this run.' }
+    $script:Attempt412 = $true
+    Add-RepairAttempt 'DISM RestoreHealth'
+    $repair = Invoke-DismCommand -Arguments @('/Online','/Cleanup-Image','/RestoreHealth')
+    if ($repair.ExitCode -eq 3010) {
+        $script:Summary.RebootRequired = $true
+        $script:OnlineRepairPending = $true
+        Warn-Step -Name 'DISMRepair' -Reason 'DISM requires a reboot before further repairs and verification.'
         return
     }
-
-    # Avoid false positives from phrases like "No component store corruption detected."
-    if ($combined -match '(?i)No component store corruption detected|No component store corruption was detected|The component store is repairable\s*:\s*No') {
-        $script:Summary.DismCorruptionDetected = $false
-        Write-Log 'DISM did not detect component store corruption.' 'OK'
-        return
-    }
-
-    if ($combined -match '(?i)The component store is repairable|component store is repairable|repairable\s*:\s*Yes|corruption detected|component store corruption detected') {
-        $script:Summary.DismCorruptionDetected = $true
-        Warn-Step -Name 'DISMDetection' -Reason 'DISM detected component store corruption.'
-    }
-    else {
-        $script:Summary.DismCorruptionDetected = $false
-        Write-Log 'DISM detection completed without confirmed corruption.' 'OK'
-    }
+    if ($null -eq $repair.ExitCode -or $repair.ExitCode -ne 0) { throw "DISM RestoreHealth exit $($repair.ExitCode)." }
+    $script:RestoreVerified = $true
 }
 
 function Invoke-DismRepair {
-    $script:Attempt412=$true
-    Write-Log "Running DISM RestoreHealth..." 'WARN'
-    $repair = Invoke-DismCommand -Arguments @('/Online','/Cleanup-Image','/RestoreHealth')
-    if ($repair.ExitCode -ne 0) {
-        throw "DISM RestoreHealth exited with code $($repair.ExitCode)"
-    }
-
-    Write-Log "Running DISM StartComponentCleanup..." 'INFO'
+    Invoke-OnlineRestore
+    if ($script:OnlineRepairPending) { return }
+    Add-RepairAttempt 'DISM StartComponentCleanup'
     $cleanup = Invoke-DismCommand -Arguments @('/Online','/Cleanup-Image','/StartComponentCleanup')
-    if ($cleanup.ExitCode -ne 0) {
-        throw "DISM StartComponentCleanup exited with code $($cleanup.ExitCode)"
+    if ($cleanup.ExitCode -eq 3010) {
+        $script:Summary.RebootRequired = $true
+        $script:OnlineRepairPending = $true
+        Warn-Step -Name 'DISMRepair' -Reason 'DISM cleanup requires restart before further verification.'
+        return
     }
+    if ($null -eq $cleanup.ExitCode -or $cleanup.ExitCode -ne 0) { throw "DISM StartComponentCleanup exit $($cleanup.ExitCode)." }
+}
 
-    Add-RepairAttempt 'DISM RestoreHealth + StartComponentCleanup'
+function Get-SfcVerificationState {
+    param($Result)
+    $text = (($Result.StdOut,$Result.StdErr) -join ' ') -replace '\x00',''
+    $text = $text -replace '\s+',' '
+    if ($null -eq $Result.ExitCode -or $Result.ExitCode -notin @(0,1) -or
+        $text -match 'could not perform|could not start|repair pending|cannot perform') { return 'Unknown' }
+    $clear = $text -match 'did not find any integrity violations'
+    $positive = $text -match 'found integrity violations|found corrupt files'
+    if ($clear -eq $positive) { return 'Unknown' }
+    if ($positive) { return 'Detected' }
+    if ($Result.ExitCode -eq 0) { return 'Clear' }
+    return 'Unknown'
 }
 
 function Invoke-SfcDetection {
-    Write-Log "Running SFC verify-only scan..." 'INFO'
+    $script:SfcState = 'Unknown'
+    $script:Summary.SfcIntegrityViolations = $null
     $result = Invoke-SfcCommand -Arguments '/verifyonly'
-
-    $combined = (($result.StdOut, $result.StdErr) -join "`n")
-
-    if ($combined -match '(?i)Windows Resource Protection found integrity violations|found integrity violations') {
-        $script:Summary.SfcIntegrityViolations = $true
-        Warn-Step -Name 'SFCDetection' -Reason 'SFC detected integrity violations.'
-        return
-    }
-
-    if ($combined -match '(?i)Windows Resource Protection did not find any integrity violations|did not find any integrity violations') {
-        $script:Summary.SfcIntegrityViolations = $false
-        Write-Log 'SFC did not detect integrity violations.' 'OK'
-        return
-    }
-
-    if ($combined -match '(?i)Windows Resource Protection found corrupt files and successfully repaired them|Windows Resource Protection found corrupt files but was unable to fix some of them') {
-        $script:Summary.SfcIntegrityViolations = $true
-        Warn-Step -Name 'SFCDetection' -Reason 'SFC reported corrupt files.'
-        return
-    }
-
-    if ($result.ExitCode -notin 0,1) {
-        $script:Summary.SfcIntegrityViolations = $true
-        Warn-Step -Name 'SFCDetection' -Reason "SFC verify returned unusual exit code $($result.ExitCode)."
-    }
-    else {
-        Write-Log 'SFC detection completed without confirmed integrity violations.' 'OK'
+    $script:SfcState = Get-SfcVerificationState -Result $result
+    if ($script:SfcState -eq 'Unknown') { throw "SFC verification inconclusive. Exit=$($result.ExitCode)." }
+    $script:Summary.SfcIntegrityViolations = $script:SfcState -eq 'Detected'
+    if ($script:Summary.SfcIntegrityViolations) {
+        Warn-Step -Name 'SFCDetection' -Reason 'SFC reported integrity violations.'
+    } else {
+        Write-Log 'SFC reported no integrity violations.' 'OK'
     }
 }
 
-function Invoke-SfcRepair {
-    Write-Log "Running SFC /SCANNOW..." 'WARN'
-    $result = Invoke-SfcCommand -Arguments '/scannow'
-
-    if ($result.ExitCode -notin 0,1) {
-        throw "SFC /SCANNOW exited with code $($result.ExitCode)"
+function Invoke-ComponentVerification {
+    # Attempt both checks even if one fails. Never use stale pre-repair flags.
+    $issues = @()
+    $script:Dism412 = 'Unknown'
+    $script:SfcState = 'Unknown'
+    $script:Summary.DismCorruptionDetected = $null
+    $script:Summary.SfcIntegrityViolations = $null
+    try { Invoke-DismDetection } catch { $issues += $_.Exception.Message }
+    $script:Post412 = $script:Dism412
+    try { Invoke-SfcDetection } catch { $issues += $_.Exception.Message }
+    if ($script:Summary.SfcRepairAttempted) {
+        $script:Summary.SfcRepairSucceeded = ($script:SfcState -eq 'Clear')
+        if ($script:Summary.SfcRepairSucceeded) { $script:Summary.CbsDriverCorruptionRemaining = $false }
     }
-
-    Add-RepairAttempt 'SFC /SCANNOW'
+    if ($issues.Count -or $script:Dism412 -notin @('Clear','Detected') -or $script:SfcState -notin @('Clear','Detected')) {
+        throw "Incomplete post-repair verification. $($issues -join ' | ')"
+    }
 }
 
 function Export-CbsCorruptionDetails {
@@ -3501,6 +3166,9 @@ function Export-CbsCorruptionDetails {
         [int]$TailLines = 20000
     )
 
+    $script:Summary.CbsDriverCorruptionDetected = $false
+    $script:Summary.CbsCorruptDriverFiles.Clear()
+    $script:Summary.CbsCorruptFileCount = 0
     $cbsPath = Join-Path $env:SystemRoot 'Logs\CBS\CBS.log'
     $extractPath = Join-Path $LogDirectory ($script:BaseFileName + '-CBS-SFC-CorruptionExtract.txt')
 
@@ -3512,7 +3180,7 @@ function Export-CbsCorruptionDetails {
 
     try {
         $lines = @(Get-Content -LiteralPath $cbsPath -Tail $TailLines -ErrorAction Stop)
-        $matches = @($lines | Where-Object {
+        $matchingLines = @($lines | Where-Object {
             $_ -match '\[SR\]' -or
             $_ -match 'Corrupt file:' -or
             $_ -match 'Cannot repair member file' -or
@@ -3523,7 +3191,7 @@ function Export-CbsCorruptionDetails {
             $_ -match 'CSI.*corrupt'
         })
 
-        if ($matches.Count -gt 0) {
+        if ($matchingLines.Count -gt 0) {
             $header = @(
                 "# CBS/SFC corruption extract",
                 "# Computer: $($script:ComputerName)",
@@ -3533,13 +3201,13 @@ function Export-CbsCorruptionDetails {
                 ""
             )
             Ensure-LogDirectory
-            $header + $matches | Set-Content -LiteralPath $extractPath -Encoding UTF8 -Force
+            $header + $matchingLines | Set-Content -LiteralPath $extractPath -Encoding UTF8 -Force
             $script:Summary.CbsCorruptionExtractPath = $extractPath
 
-            $corruptFileLines = @($matches | Where-Object { $_ -match 'Corrupt file:|Cannot repair member file|Hash mismatch|could not reproject corrupted file' })
+            $corruptFileLines = @($matchingLines | Where-Object { $_ -match 'Corrupt file:|Cannot repair member file|Hash mismatch|could not reproject corrupted file' })
             $script:Summary.CbsCorruptFileCount = $corruptFileLines.Count
 
-            Write-Log "CBS_CORRUPTION_EXTRACT|Status=Created|Path=$extractPath|MatchingLines=$($matches.Count)|CorruptFileLines=$($corruptFileLines.Count)" 'WARN'
+            Write-Log "CBS_CORRUPTION_EXTRACT|Status=Created|Path=$extractPath|MatchingLines=$($matchingLines.Count)|CorruptFileLines=$($corruptFileLines.Count)" 'WARN'
 
             foreach ($line in ($corruptFileLines | Select-Object -First 25)) {
                 $safeLine = ([string]$line) -replace '\s+', ' '
@@ -3566,7 +3234,7 @@ function Export-CbsCorruptionDetails {
             Add-DetailedResult -Step 'CBSCorruptionExtract' -Status 'Warning' -Message 'CBS/SFC corruption details were extracted.' -Data @{
                 SourcePath = $cbsPath
                 ExtractPath = $extractPath
-                MatchingLines = $matches.Count
+                MatchingLines = $matchingLines.Count
                 CorruptFileLines = $corruptFileLines.Count
             }
         }
@@ -3578,7 +3246,7 @@ function Export-CbsCorruptionDetails {
             }
         }
 
-        return $matches
+        return $matchingLines
     }
     catch {
         Write-Log "CBS_CORRUPTION_EXTRACT|Status=Failed|Error=$($_.Exception.Message)" 'WARN'
@@ -3594,42 +3262,37 @@ function Invoke-SystemFileRepairWorkflow {
     Export-CbsCorruptionDetails | Out-Null
 
     try {
-        Write-Log 'SFC_CBS_REPAIR_WORKFLOW|Step=DISMRestoreHealth|Status=Starting' 'WARN'
-        $dismRestore = Invoke-DismCommand -Arguments @('/Online','/Cleanup-Image','/RestoreHealth')
-        if ($dismRestore.ExitCode -ne 0) {
-            throw "DISM RestoreHealth exited with code $($dismRestore.ExitCode)"
-        }
-        Add-RepairAttempt 'DISM RestoreHealth for SFC/CBS corruption'
-        Write-Log 'SFC_CBS_REPAIR_WORKFLOW|Step=DISMRestoreHealth|Status=Completed' 'OK'
+        Invoke-OnlineRestore
+        if ($script:OnlineRepairPending) { return }
 
         Write-Log 'SFC_CBS_REPAIR_WORKFLOW|Step=SFCScannow|Status=Starting' 'WARN'
+        Add-RepairAttempt 'SFC /SCANNOW for CBS corruption'
         $sfcRepair = Invoke-SfcCommand -Arguments '/scannow'
-        if ($sfcRepair.ExitCode -notin 0,1) {
+        if ($null -eq $sfcRepair.ExitCode -or $sfcRepair.ExitCode -notin 0,1) {
             throw "SFC /SCANNOW exited with code $($sfcRepair.ExitCode)"
         }
-        Add-RepairAttempt 'SFC /SCANNOW for CBS corruption'
-        Write-Log "SFC_CBS_REPAIR_WORKFLOW|Step=SFCScannow|Status=Completed|ExitCode=$($sfcRepair.ExitCode)" 'OK'
+        Write-Log "SFC /SCANNOW returned $($sfcRepair.ExitCode). Verifying integrity." 'INFO' 
 
         Write-Log 'SFC_CBS_REPAIR_WORKFLOW|Step=VerifyOnlyAfterRepair|Status=Starting' 'INFO'
         $verify = Invoke-SfcCommand -Arguments '/verifyonly'
-        $verifyText = (($verify.StdOut, $verify.StdErr) -join "`n")
-
-        if ($verifyText -match '(?i)did not find any integrity violations') {
+        $script:SfcState = Get-SfcVerificationState -Result $verify
+        if ($script:SfcState -eq 'Clear') {
             $script:Summary.SfcIntegrityViolations = $false
             $script:Summary.SfcRepairSucceeded = $true
             $script:Summary.CbsDriverCorruptionRemaining = $false
             Write-Log 'SFC_REPAIR_RESULT|Status=CleanAfterRepair|IntegrityViolations=False' 'OK'
         }
-        elseif ($verifyText -match '(?i)found integrity violations|found corrupt files|unable to fix') {
+        elseif ($script:SfcState -eq 'Detected') {
             $script:Summary.SfcIntegrityViolations = $true
             $script:Summary.SfcRepairSucceeded = $false
-            Write-Log 'SFC_REPAIR_RESULT|Status=StillDetectedAfterRepair|IntegrityViolations=True|NextStep=If CBS driver corruption remains, Tier3 HPIA driver-only remediation may run' 'WARN'
+            Warn-Step -Name 'SfcCbsRepairWorkflow' -Reason 'Verification still reports integrity violations after SFC.'
             Export-CbsCorruptionDetails | Out-Null
             $script:Summary.CbsDriverCorruptionRemaining = [bool]$script:Summary.CbsDriverCorruptionDetected
         }
         else {
             $script:Summary.SfcRepairSucceeded = $false
-            Write-Log "SFC_REPAIR_RESULT|Status=UnknownAfterRepair|ExitCode=$($verify.ExitCode)" 'WARN'
+            $script:Summary.SfcIntegrityViolations = $null
+            throw "SFC verification inconclusive after repair. Exit=$($verify.ExitCode)."
         }
 
         Add-DetailedResult -Step 'SfcCbsRepairWorkflow' -Status 'Info' -Message 'SFC/CBS repair workflow completed.' -Data @{
@@ -3642,356 +3305,6 @@ function Invoke-SystemFileRepairWorkflow {
     catch {
         $script:Summary.SfcRepairSucceeded = $false
         Write-Log "SFC_REPAIR_RESULT|Status=Failed|Error=$($_.Exception.Message)" 'ERROR'
-        Add-DetailedResult -Step 'SfcCbsRepairWorkflow' -Status 'Failed' -Message $_.Exception.Message -Data @{
-            CbsCorruptionExtractPath = $script:Summary.CbsCorruptionExtractPath
-        }
-        throw
-    }
-}
-
-function Get-WindowsInPlaceRepairFingerprint {
-    [CmdletBinding()]
-    param()
-
-    $corruptionSignals = @()
-    if ($script:Summary.DismCorruptionDetected) { $corruptionSignals += 'DISM' }
-    if ($script:Summary.SfcIntegrityViolations) { $corruptionSignals += 'SFC' }
-    if ($script:Summary.CbsDriverCorruptionRemaining) { $corruptionSignals += 'CBSDriver' }
-    if ($corruptionSignals.Count -eq 0) { $corruptionSignals += 'ComponentStore' }
-
-    $identity = '{0}|WindowsInPlaceRepair|{1}' -f `
-        ([string]$script:ComputerName).Trim().ToUpperInvariant(),
-        (($corruptionSignals | Sort-Object -Unique) -join ',')
-
-    $sha256 = [System.Security.Cryptography.SHA256]::Create()
-    try {
-        $bytes = [System.Text.Encoding]::UTF8.GetBytes($identity)
-        return (($sha256.ComputeHash($bytes) | ForEach-Object { $_.ToString('x2') }) -join '')
-    }
-    finally {
-        $sha256.Dispose()
-    }
-}
-
-function Write-WindowsInPlaceRepairEvent {
-    [CmdletBinding()]
-    param(
-        [Parameter(Mandatory)]
-        [ValidateSet('ApprovalRequired','RepairResult')]
-        [string]$EventKind,
-
-        [Parameter(Mandatory)]
-        [string]$Status,
-
-        [Parameter(Mandatory)]
-        [string]$Reason,
-
-        [AllowNull()]
-        [Nullable[int]]$ExitCode,
-
-        [AllowNull()]
-        [Nullable[bool]]$CorruptionStillPresent,
-
-        [AllowNull()]
-        [string]$FailureDetail
-    )
-
-    try {
-        Ensure-LogDirectory
-
-        if ([string]::IsNullOrWhiteSpace([string]$script:Summary.InPlaceRepairFingerprint)) {
-            $script:Summary.InPlaceRepairFingerprint = Get-WindowsInPlaceRepairFingerprint
-        }
-
-        $windowsBuild = Get-WindowsBuildTelemetry
-        $eventType = if ($EventKind -eq 'ApprovalRequired') {
-            'endpoint.remediation.approval_required'
-        }
-        else {
-            'endpoint.remediation.result'
-        }
-
-        $event = [PSCustomObject][ordered]@{
-            '@timestamp'       = (Get-Date).ToUniversalTime().ToString('o')
-            EventType          = $eventType
-            SchemaVersion      = '1.0'
-            RunId              = $script:RunId
-            ComputerName       = $script:ComputerName
-            ScriptName         = $script:ScriptName
-            ScriptVersion      = $script:ScriptVersion
-            RemediationClass   = 'WindowsInPlaceRepair'
-            Fingerprint        = [string]$script:Summary.InPlaceRepairFingerprint
-            FingerprintVersion = '1'
-            Status             = $Status
-            Reason             = $Reason
-            Approval = [ordered]@{
-                Required   = [bool]$script:Summary.InPlaceRepairRequired
-                Authorized = [bool]$script:Summary.InPlaceRepairAuthorized
-                Status     = [string]$script:Summary.InPlaceRepairApprovalStatus
-            }
-            Repair = [ordered]@{
-                Attempted               = [bool]$script:Summary.ComponentStoreEscalationAttempted
-                Outcome                 = [string]$script:Summary.InPlaceRepairOutcome
-                ExitCode                = $ExitCode
-                CorruptionStillPresent  = $CorruptionStillPresent
-                DismCorruptionDetected  = [bool]$script:Summary.DismCorruptionDetected
-                SfcIntegrityViolations  = [bool]$script:Summary.SfcIntegrityViolations
-                RebootRequired          = [bool]$script:Summary.RebootRequired
-                FailureDetail           = $FailureDetail
-                HelperLogDirectory      = $LogDirectory
-            }
-            Evidence = [ordered]@{
-                RepairsAttempted = @($script:Summary.RepairsAttempted | Select-Object -Unique | ForEach-Object { [string]$_ })
-                CbsCorruptFileCount = [int]$script:Summary.CbsCorruptFileCount
-                WindowsEdition     = [string]$windowsBuild.EditionId
-                WindowsDisplayVersion = [string]$windowsBuild.DisplayVersion
-                WindowsBuild       = [string]$windowsBuild.Build
-                TextLogPath        = if (-not [string]::IsNullOrWhiteSpace($script:PublishedTextLogPath)) {
-                    $script:PublishedTextLogPath
-                }
-                else {
-                    $script:TextLogPath
-                }
-            }
-        }
-
-        $script:RemediationTelemetryEvents.Add($event) | Out-Null
-        Write-Log ("Queued {0} event for remediation class WindowsInPlaceRepair. Status={1}; Fingerprint={2}" -f `
-            $eventType,
-            $Status,
-            $script:Summary.InPlaceRepairFingerprint) 'INFO'
-    }
-    catch {
-        Write-Log "Unable to publish WindowsInPlaceRepair $EventKind telemetry: $($_.Exception.Message)" 'WARN'
-    }
-}
-
-function Write-QueuedWindowsInPlaceRepairEvents {
-    [CmdletBinding()]
-    param()
-
-    if ($null -eq $script:RemediationTelemetryEvents -or $script:RemediationTelemetryEvents.Count -eq 0) {
-        return
-    }
-
-    $eventsToWrite = @($script:RemediationTelemetryEvents)
-    foreach ($event in $eventsToWrite) {
-        try {
-            $json = $event | ConvertTo-Json -Depth 10 -Compress
-            Write-MaintenanceTelemetryLine -Path $script:TelemetryNdjsonPath -JsonLine $json
-            Write-Log ("Published {0} event for remediation class WindowsInPlaceRepair. Status={1}; Fingerprint={2}" -f `
-                $event.EventType,
-                $event.Status,
-                $event.Fingerprint) 'INFO'
-        }
-        catch {
-            Write-Log "Unable to publish queued WindowsInPlaceRepair telemetry: $($_.Exception.Message)" 'WARN'
-        }
-    }
-
-    $script:RemediationTelemetryEvents.Clear()
-}
-
-function Test-WindowsInPlaceRepairApproval {
-    [CmdletBinding()]
-    param()
-
-    # Read on demand; never write the API key or HTTP error body to telemetry.
-    $apiKey = $null
-    try {
-        $endpoint = [uri]$ApprovalStatusUrl
-        if (-not $endpoint.IsAbsoluteUri -or $endpoint.Scheme -notin @('http','https') -or
-            $endpoint.AbsolutePath -ne '/webhook/script08/approval-status' -or
-            $endpoint.Query -or $endpoint.Fragment -or $endpoint.UserInfo) {
-            throw 'Invalid production approval endpoint.'
-        }
-        $apiKey = (Get-Content -LiteralPath $ApprovalApiKeyPath -Raw -ErrorAction Stop).Trim()
-        if ([string]::IsNullOrWhiteSpace($apiKey) -or $apiKey -match '[\r\n]') {
-            throw 'Missing or invalid approval key.'
-        }
-        $computer = ([string]$script:ComputerName).Trim().ToUpperInvariant()
-        $fingerprint = [string]$script:Summary.InPlaceRepairFingerprint
-        $lookupUri = '{0}?computerName={1}&fingerprint={2}' -f $endpoint.AbsoluteUri,
-            [uri]::EscapeDataString($computer), [uri]::EscapeDataString($fingerprint)
-        $response = Invoke-RestMethod -Method Get -Uri $lookupUri -Headers @{
-            'x-Example-remediation-key' = $apiKey
-        } -TimeoutSec $ApprovalLookupTimeoutSeconds -MaximumRedirection 0 -ErrorAction Stop
-
-        $expiry = [DateTimeOffset]::MinValue
-        $expiryValid = [DateTimeOffset]::TryParse([string]$response.expiresAt, [ref]$expiry)
-        $approved = ($response.approved -is [bool]) -and ($response.approved -eq $true) -and
-            ([string]$response.status -ceq 'Approved') -and
-            ([string]$response.computerName -ceq $computer) -and
-            ([string]$response.fingerprint -ceq $fingerprint) -and
-            $expiryValid -and ($expiry -gt [DateTimeOffset]::UtcNow)
-        if ($approved) {
-            $script:Summary.InPlaceRepairApprovalStatus = 'ApprovedByN8n'
-            Write-Log 'APPROVAL_LOOKUP|Status=Approved|IdentityMatched=True|Unexpired=True' 'INFO'
-            return $true
-        }
-        $script:Summary.InPlaceRepairApprovalStatus = 'ApprovalNotGranted'
-        Write-Log 'APPROVAL_LOOKUP|Status=NotGranted|NextStep=ReviewApprovalDashboard' 'WARN'
-        return $false
-    }
-    catch {
-        $script:Summary.InPlaceRepairApprovalStatus = 'ApprovalLookupUnavailable'
-        Write-Log 'APPROVAL_LOOKUP|Status=Unavailable|RepairDeferred=True|Check=Endpoint,KeyFile,Connectivity' 'WARN'
-        return $false
-    }
-    finally { $apiKey = $null }
-}
-
-function Invoke-ComponentStoreEscalation {
-    [CmdletBinding()]
-    param()
-
-    $script:Summary.ComponentStoreEscalationAttempted = $false
-    $script:Summary.InPlaceRepairAuthorized = $false
-    $script:Summary.InPlaceRepairRequired = $true
-    $script:Summary.InPlaceRepairFingerprint = Get-WindowsInPlaceRepairFingerprint
-
-    $approvalGranted = Test-WindowsInPlaceRepairApproval
-    if (-not $AllowComponentStoreEscalation -or -not $approvalGranted) {
-        $script:Summary.InPlaceRepairOutcome = 'DeferredAwaitingApproval'
-        Write-Log 'COMPONENT_STORE_ESCALATION|Status=Deferred|Requires=ExplicitOptInAndValidN8nApproval' 'WARN'
-        Add-DetailedResult -Step 'ComponentStoreEscalation' -Status 'Skipped' -Message 'Persistent corruption remains, but source-WIM and in-place repair escalation is not authorized.'
-        Write-WindowsInPlaceRepairEvent `
-            -EventKind ApprovalRequired `
-            -Status 'AwaitingApproval' `
-            -Reason 'Persistent component-store or system-file corruption remains after the approved online repair sequence.' `
-            -ExitCode $null `
-            -CorruptionStillPresent $true `
-            -FailureDetail $null
-        Write-WindowsInPlaceRepairEvent `
-            -EventKind RepairResult `
-            -Status 'DeferredAwaitingApproval' `
-            -Reason 'Escalation requires both explicit opt-in and a matching, unexpired n8n approval.' `
-            -ExitCode $null `
-            -CorruptionStillPresent $true `
-            -FailureDetail $null
-        $script:Summary.InPlaceRepairResultPublished = $true
-        return
-    }
-
-    $script:Summary.InPlaceRepairAuthorized = $true
-    $script:Summary.ComponentStoreEscalationAttempted = $true
-
-    try {
-
-        if (-not (Test-Path -LiteralPath $ComponentStoreRepairScriptPath -PathType Leaf)) {
-            throw "Component-store escalation helper was not found: $ComponentStoreRepairScriptPath"
-        }
-        if (-not (Test-Path -LiteralPath $ComponentStoreImagePath -PathType Leaf)) {
-            throw "Component-store repair image was not found: $ComponentStoreImagePath"
-        }
-        if (-not (Test-Path -LiteralPath (Join-Path $ComponentStoreSetupMediaPath 'setup.exe') -PathType Leaf)) {
-            throw "Expanded Windows setup media is missing setup.exe: $ComponentStoreSetupMediaPath"
-        }
-
-        $localParent = Split-Path -Path $ComponentStoreRepairLocalPath -Parent
-        if (-not (Test-Path -LiteralPath $localParent -PathType Container)) {
-            New-Item -Path $localParent -ItemType Directory -Force -ErrorAction Stop | Out-Null
-        }
-        Copy-Item -LiteralPath $ComponentStoreRepairScriptPath -Destination $ComponentStoreRepairLocalPath -Force -ErrorAction Stop
-
-        $localHash = (Get-FileHash -LiteralPath $ComponentStoreRepairLocalPath -Algorithm SHA256 -ErrorAction Stop).Hash
-        $sourceHash = (Get-FileHash -LiteralPath $ComponentStoreRepairScriptPath -Algorithm SHA256 -ErrorAction Stop).Hash
-        if ($localHash -ne $sourceHash) {
-            throw 'The locally staged component-store repair helper failed SHA-256 verification.'
-        }
-
-        $powerShell = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
-        $arguments = @(
-        '-NoProfile',
-        '-NonInteractive',
-        '-ExecutionPolicy', 'Bypass',
-        '-File', ('"{0}"' -f $ComponentStoreRepairLocalPath),
-        '-ImagePath', ('"{0}"' -f $ComponentStoreImagePath),
-        '-SetupMediaShare', ('"{0}"' -f $ComponentStoreSetupMediaPath),
-        '-AdkSharePath', ('"{0}"' -f $ComponentStoreAdkPath),
-        '-EnableInPlaceRepair:$true'
-        )
-
-        Write-Log 'COMPONENT_STORE_ESCALATION|Status=Starting|Sequence=MatchWimIndex,SourceWimRestoreHealth,WindowsUpdateFallback,InPlaceRepairIfStillCorrupt' 'WARN'
-        Write-Log "Component-store helper staged and verified: $ComponentStoreRepairLocalPath; SHA256=$localHash" 'INFO'
-        Add-RepairAttempt 'Component-store source-WIM/in-place repair escalation'
-
-        $process = Start-Process -FilePath $powerShell -ArgumentList ($arguments -join ' ') -Wait -PassThru -WindowStyle Hidden -ErrorAction Stop
-        $script:Summary.ComponentStoreEscalationExitCode = [int]$process.ExitCode
-
-        if ($process.ExitCode -notin @(0, 1641, 3010)) {
-            throw "Component-store escalation helper failed with exit code $($process.ExitCode). Review its timestamped log under $LogDirectory."
-        }
-
-        if ($process.ExitCode -in @(1641, 3010)) {
-            $script:Summary.RebootRequired = $true
-            $script:Summary.InPlaceRepairOutcome = 'StartedRebootRequired'
-            Write-Log "COMPONENT_STORE_ESCALATION|Status=RepairInstallAccepted|ExitCode=$($process.ExitCode)|RebootRequired=True|Preserve=Apps,Files,Profiles,DomainMembership,Settings" 'WARN'
-            Write-WindowsInPlaceRepairEvent `
-                -EventKind RepairResult `
-                -Status 'StartedRebootRequired' `
-                -Reason 'Windows Setup accepted the in-place repair; final verification is pending a reboot and resume run.' `
-                -ExitCode ([int]$process.ExitCode) `
-                -CorruptionStillPresent $null `
-                -FailureDetail $null
-        }
-        else {
-            Write-Log 'COMPONENT_STORE_ESCALATION|Status=Completed|ExitCode=0|Verification=Starting' 'INFO'
-            Invoke-DismDetection
-            Invoke-SfcDetection
-            $corruptionStillPresent = [bool]($script:Summary.DismCorruptionDetected -or $script:Summary.SfcIntegrityViolations)
-
-            if ($corruptionStillPresent) {
-                $script:Summary.InPlaceRepairOutcome = 'CompletedWithCorruption'
-                Write-Log 'COMPONENT_STORE_ESCALATION|Status=CompletedWithCorruption|ExitCode=0|CorruptionStillPresent=True' 'WARN'
-                Write-WindowsInPlaceRepairEvent `
-                    -EventKind RepairResult `
-                    -Status 'CompletedWithCorruption' `
-                    -Reason 'The escalation helper completed, but post-repair DISM or SFC verification still detects corruption.' `
-                    -ExitCode 0 `
-                    -CorruptionStillPresent $true `
-                    -FailureDetail 'Post-repair verification did not report a clean component store and system-file state.'
-            }
-            else {
-                $script:Summary.InPlaceRepairOutcome = 'Succeeded'
-                Write-Log 'COMPONENT_STORE_ESCALATION|Status=Succeeded|ExitCode=0|CorruptionStillPresent=False' 'OK'
-                Write-WindowsInPlaceRepairEvent `
-                    -EventKind RepairResult `
-                    -Status 'Succeeded' `
-                    -Reason 'Post-repair DISM and SFC verification completed without remaining corruption.' `
-                    -ExitCode 0 `
-                    -CorruptionStillPresent $false `
-                    -FailureDetail $null
-            }
-        }
-
-        $script:Summary.InPlaceRepairResultPublished = $true
-        Add-DetailedResult -Step 'ComponentStoreEscalation' -Status 'Success' -Message 'Component-store escalation helper completed or handed off to Windows Setup.' -Data @{
-            ExitCode        = [int]$process.ExitCode
-            HelperPath      = $ComponentStoreRepairLocalPath
-            ImagePath       = $ComponentStoreImagePath
-            SetupMediaShare = $ComponentStoreSetupMediaPath
-            HelperSha256    = $localHash
-            Fingerprint     = $script:Summary.InPlaceRepairFingerprint
-            Outcome         = $script:Summary.InPlaceRepairOutcome
-        }
-    }
-    catch {
-        $script:Summary.InPlaceRepairOutcome = 'Failed'
-        $failureExitCode = if ($null -ne $script:Summary.ComponentStoreEscalationExitCode) {
-            [int]$script:Summary.ComponentStoreEscalationExitCode
-        }
-        else {
-            $null
-        }
-        Write-WindowsInPlaceRepairEvent `
-            -EventKind RepairResult `
-            -Status 'Failed' `
-            -Reason 'The component-store escalation helper or in-place repair workflow failed.' `
-            -ExitCode $failureExitCode `
-            -CorruptionStillPresent $true `
-            -FailureDetail $_.Exception.Message
-        $script:Summary.InPlaceRepairResultPublished = $true
         throw
     }
 }
@@ -4021,6 +3334,7 @@ function Find-HpImageAssistantExecutable {
     $candidatePaths = @(
         'C:\Program Files\HP\HP Image Assistant\HPImageAssistant.exe',
         'C:\Program Files (x86)\HP\HP Image Assistant\HPImageAssistant.exe',
+        'C:\ProgramData\Compton\HPImageAssistant\HPImageAssistant.exe',
         (Join-Path $HpImageAssistantLocalPath 'HPImageAssistant.exe')
     )
 
@@ -4068,7 +3382,9 @@ function Ensure-HpImageAssistantAvailable {
 
     if ($sourceExe) {
         Write-Log "HPIA_STAGE|Mode=CopyExtractedFolder|Source=$($sourceExe.DirectoryName)|Destination=$HpImageAssistantLocalPath" 'INFO'
-        Copy-Item -LiteralPath (Join-Path $sourceExe.DirectoryName '*') -Destination $HpImageAssistantLocalPath -Recurse -Force -ErrorAction Stop
+        foreach ($item in Get-ChildItem -LiteralPath $sourceExe.DirectoryName -Force -ErrorAction Stop) {
+            Copy-Item -LiteralPath $item.FullName -Destination $HpImageAssistantLocalPath -Recurse -Force -ErrorAction Stop
+        }
         $stagedExe = Find-HpImageAssistantExecutable
         if ($stagedExe) {
             $script:Summary.HpImageAssistantPath = $stagedExe
@@ -4094,7 +3410,7 @@ function Ensure-HpImageAssistantAvailable {
 
     if ($installer.Extension -ieq '.msi') {
         $args = "/i `"$($installer.FullName)`" /qn /norestart"
-        $proc = Start-Process -FilePath 'msiexec.exe' -ArgumentList $args -Wait -PassThru -WindowStyle Hidden
+        $proc = Start-Process -FilePath "$env:SystemRoot\System32\msiexec.exe" -ArgumentList $args -Wait -PassThru -WindowStyle Hidden
         if ($proc.ExitCode -notin 0,3010,1641) {
             throw "HPIA MSI installer failed with exit code $($proc.ExitCode)"
         }
@@ -4106,7 +3422,12 @@ function Ensure-HpImageAssistantAvailable {
             throw "HPIA installer/extractor failed with exit code $($proc.ExitCode)"
         }
     }
-
+    if ($proc.ExitCode -in @(3010,1641)) {
+        $script:Summary.RebootRequired = $true
+        $script:OnlineRepairPending = $true
+        Warn-Step -Name 'HpiaDriverRepairFromCbs' -Reason 'HPIA staging requested restart. Recheck after reboot.'
+        return
+    }
     $afterInstall = Find-HpImageAssistantExecutable
     if (-not $afterInstall) {
         throw "HPImageAssistant.exe was not found after staging/installing HPIA."
@@ -4154,6 +3475,8 @@ function Invoke-HpiaDriverOnlyRepairFromCbs {
     Write-Log "HPIA_DRIVER_REMEDIATION|Status=Starting|Trigger=CBS_DRIVER_CORRUPTION|Drivers=$driverList|Category=DriversOnly|Excluded=BIOS,Firmware" 'WARN'
 
     $hpiaExe = Ensure-HpImageAssistantAvailable
+    if ($script:OnlineRepairPending) { return }
+    if ([string]::IsNullOrWhiteSpace($hpiaExe)) { throw 'No usable HPIA executable was staged.' }
     $hpiaRoot = Join-Path 'C:\ProgramData\SystemRepair' 'HPIA-CBS-DriverRepair'
     $hpiaReportFolder = Join-Path $hpiaRoot 'Reports'
     $hpiaDownloadFolder = Join-Path $hpiaRoot 'SoftPaqs'
@@ -4182,10 +3505,15 @@ function Invoke-HpiaDriverOnlyRepairFromCbs {
 
     $proc = New-Object System.Diagnostics.Process
     $proc.StartInfo = $psi
-    [void]$proc.Start()
-    $stdout = $proc.StandardOutput.ReadToEnd()
-    $stderr = $proc.StandardError.ReadToEnd()
-    $proc.WaitForExit()
+    try {
+        if (-not $proc.Start()) { throw 'HPIA process failed to start.' }
+        $outRead = $proc.StandardOutput.ReadToEndAsync()
+        $errRead = $proc.StandardError.ReadToEndAsync()
+        $proc.WaitForExit()
+        $stdout = $outRead.GetAwaiter().GetResult()
+        $stderr = $errRead.GetAwaiter().GetResult()
+        $hpiaExitCode = $proc.ExitCode
+    } finally { $proc.Dispose() }
 
     if (-not [string]::IsNullOrWhiteSpace($stdout)) {
         $stdout -split "`r?`n" | Where-Object { $_.Trim() } | Select-Object -First 80 | ForEach-Object { Write-Log "HPIA_STDOUT|$($_.Trim())" 'INFO' }
@@ -4197,44 +3525,46 @@ function Invoke-HpiaDriverOnlyRepairFromCbs {
     $reportFiles = @()
     try { $reportFiles = @(Get-ChildItem -LiteralPath $hpiaReportFolder -File -Recurse -ErrorAction SilentlyContinue | Select-Object -ExpandProperty FullName) } catch { }
 
-    if ($proc.ExitCode -in 0,256,3010,3020,4096) {
-        if ($proc.ExitCode -in 3010,3020) { $script:Summary.RebootRequired = $true }
+    if ($hpiaExitCode -in 0,256,3010,3020,4096) {
+        if ($hpiaExitCode -in 3010,3020) { $script:Summary.RebootRequired = $true; $script:OnlineRepairPending = $true }
         $script:Summary.HpDriverRepairSucceeded = $true
         Add-RepairAttempt 'HP Image Assistant driver-only remediation for CBS driver corruption'
-        Write-Log "HPIA_DRIVER_REMEDIATION|Status=Completed|ExitCode=$($proc.ExitCode)|ReportFolder=$hpiaReportFolder|SoftpaqDownloadFolder=$hpiaDownloadFolder|RebootRequired=$($script:Summary.RebootRequired)" 'OK'
+        Write-Log "HPIA_DRIVER_REMEDIATION|Status=Completed|ExitCode=$($hpiaExitCode)|ReportFolder=$hpiaReportFolder|SoftpaqDownloadFolder=$hpiaDownloadFolder|RebootRequired=$($script:Summary.RebootRequired)" 'OK'
     }
     else {
         $script:Summary.HpDriverRepairSucceeded = $false
-        Write-Log "HPIA_DRIVER_REMEDIATION|Status=Failed|ExitCode=$($proc.ExitCode)|ReportFolder=$hpiaReportFolder|SoftpaqDownloadFolder=$hpiaDownloadFolder" 'ERROR'
+        Write-Log "HPIA_DRIVER_REMEDIATION|Status=Failed|ExitCode=$($hpiaExitCode)|ReportFolder=$hpiaReportFolder|SoftpaqDownloadFolder=$hpiaDownloadFolder" 'ERROR'
     }
 
-    if ($script:Summary.HpDriverRepairSucceeded) {
+    if ($script:Summary.HpDriverRepairSucceeded -and -not $script:OnlineRepairPending) {
         Write-Log 'HPIA_DRIVER_REMEDIATION|Step=PostHpiaSfcVerify|Status=Starting' 'INFO'
         try {
             $postHpiaVerify = Invoke-SfcCommand -Arguments '/verifyonly'
-            $postHpiaVerifyText = (($postHpiaVerify.StdOut, $postHpiaVerify.StdErr) -join "`n")
-            if ($postHpiaVerifyText -match '(?i)did not find any integrity violations') {
+            $script:SfcState = Get-SfcVerificationState -Result $postHpiaVerify
+            if ($script:SfcState -eq 'Clear') {
                 $script:Summary.SfcIntegrityViolations = $false
                 $script:Summary.CbsDriverCorruptionRemaining = $false
                 Write-Log 'HPIA_DRIVER_REMEDIATION|Step=PostHpiaSfcVerify|Status=CleanAfterDriverRepair|IntegrityViolations=False' 'OK'
             }
-            elseif ($postHpiaVerifyText -match '(?i)found integrity violations|found corrupt files|unable to fix') {
+            elseif ($script:SfcState -eq 'Detected') {
                 $script:Summary.SfcIntegrityViolations = $true
                 $script:Summary.CbsDriverCorruptionRemaining = $true
-                Write-Log 'HPIA_DRIVER_REMEDIATION|Step=PostHpiaSfcVerify|Status=StillCorruptAfterDriverRepair|IntegrityViolations=True|NextStep=Review CBS extract and consider in-place repair install' 'WARN'
+                Write-Log 'HPIA_DRIVER_REMEDIATION|Step=PostHpiaSfcVerify|Status=StillCorruptAfterDriverRepair|IntegrityViolations=True|NextStep=Review CBS extract with a technician' 'WARN'
                 Export-CbsCorruptionDetails | Out-Null
             }
             else {
-                Write-Log "HPIA_DRIVER_REMEDIATION|Step=PostHpiaSfcVerify|Status=Unknown|ExitCode=$($postHpiaVerify.ExitCode)" 'WARN'
+                throw 'Unable to verify SFC after HP driver remediation.'
             }
         }
         catch {
-            Write-Log "HPIA_DRIVER_REMEDIATION|Step=PostHpiaSfcVerify|Status=Failed|Error=$($_.Exception.Message)" 'WARN'
+            $script:SfcState = 'Unknown'
+            $script:Summary.SfcIntegrityViolations = $null
+            throw
         }
     }
 
     Add-DetailedResult -Step 'HpiaDriverRepairFromCbs' -Status 'Info' -Message 'HPIA driver-only remediation attempted because CBS driver corruption was detected.' -Data @{
-        ExitCode = $proc.ExitCode
+        ExitCode = $hpiaExitCode
         HpiaPath = $hpiaExe
         ReportFolder = $hpiaReportFolder
         SoftpaqDownloadFolder = $hpiaDownloadFolder
@@ -4244,13 +3574,16 @@ function Invoke-HpiaDriverOnlyRepairFromCbs {
     }
 
     if (-not $script:Summary.HpDriverRepairSucceeded) {
-        throw "HPIA driver-only remediation failed with exit code $($proc.ExitCode)"
+        throw "HPIA driver-only remediation failed with exit code $($hpiaExitCode)"
     }
 }
 
 function Invoke-WmiCheck {
+    $script:WmiState = 'Unknown'
+    $script:Summary.WmiRepositoryInconsistent = $null
     Write-Log "Checking WMI repository consistency..." 'INFO'
     $output = & "$env:SystemRoot\System32\wbem\winmgmt.exe" /verifyrepository 2>&1
+    $verifyCode = $LASTEXITCODE
     $text = ($output | Out-String).Trim()
 
     if ($text) {
@@ -4261,15 +3594,21 @@ function Invoke-WmiCheck {
         Output = $text
     }
 
-    if ($text -match 'inconsistent') {
+    if ($text -match '\brepository is inconsistent\b') {
+        $script:WmiState = 'Detected'
         $script:Summary.WmiRepositoryInconsistent = $true
         Warn-Step -Name 'WmiRepositoryCheck' -Reason 'WMI repository reported as inconsistent.'
-    }
+    } elseif ($verifyCode -eq 0 -and $text -match '\brepository is consistent\b') {
+        $script:WmiState = 'Clear'
+        $script:Summary.WmiRepositoryInconsistent = $false
+    } else { throw "Unable to verify the WMI repository. Exit=$verifyCode." }
 }
 
 function Invoke-WmiRepair {
     Write-Log "Repairing WMI repository..." 'WARN'
     $output = & "$env:SystemRoot\System32\wbem\winmgmt.exe" /salvagerepository 2>&1
+    $salvageCode = $LASTEXITCODE
+    if ($salvageCode -ne 0) { throw "WMI salvage failed with exit code $salvageCode." }
     $text = ($output | Out-String).Trim()
 
     if ($text) {
@@ -4280,17 +3619,22 @@ function Invoke-WmiRepair {
     Add-DetailedResult -Step 'WmiRepair' -Status 'Info' -Message 'WMI salvage completed.' -Data @{
         Output = $text
     }
+    Invoke-WmiCheck
+    if ($script:WmiState -ne 'Clear') { throw 'WMI verification after salvage was not clean.' }
 }
 
 function Invoke-NetworkReset {
     Write-Log "Flushing DNS cache..." 'INFO'
-    ipconfig /flushdns | Out-Null
+    & "$env:SystemRoot\System32\ipconfig.exe" /flushdns | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "ipconfig /flushdns failed with exit code $LASTEXITCODE." }
 
     Write-Log "Resetting Winsock..." 'WARN'
-    netsh winsock reset | Out-Null
+    & "$env:SystemRoot\System32\netsh.exe" winsock reset | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "netsh winsock reset failed with exit code $LASTEXITCODE." }
 
     Write-Log "Resetting TCP/IP stack..." 'WARN'
-    netsh int ip reset | Out-Null
+    & "$env:SystemRoot\System32\netsh.exe" int ip reset | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "netsh int ip reset failed with exit code $LASTEXITCODE." }
 
     $script:Summary.RebootRequired = $true
     Add-RepairAttempt 'Winsock/TCPIP reset'
@@ -4299,7 +3643,8 @@ function Invoke-NetworkReset {
 
 function Invoke-DnsFlushOnly {
     Write-Log "Flushing DNS cache..." 'INFO'
-    ipconfig /flushdns | Out-Null
+    & "$env:SystemRoot\System32\ipconfig.exe" /flushdns | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "ipconfig /flushdns failed with exit code $LASTEXITCODE." }
     Add-DetailedResult -Step 'DnsFlush' -Status 'Info' -Message 'DNS cache flushed.'
 }
 
@@ -4723,17 +4068,16 @@ function Invoke-SearchServiceRestart {
             return
         }
 
-        if ($svc.Status -eq 'Running') {
-            Write-Log 'Restarting Windows Search service to clear possible Explorer/indexer hangs...' 'WARN'
-            Restart-Service -Name WSearch -Force -ErrorAction Stop
+        if ($svc.Status -ne 'Running' -or $svc.StartType -eq 'Disabled') {
+            Add-DetailedResult -Step 'SearchServiceRestart' -Status 'Skipped' -Message 'Preserved inactive or disabled Windows Search.'
+            return
         }
-        else {
-            Write-Log "Starting Windows Search service. Current status: $($svc.Status)" 'WARN'
-            Start-Service -Name WSearch -ErrorAction Stop
+        Restart-Service -Name WSearch -ErrorAction Stop
+        if ((Wait-ServiceStateSafe -Name WSearch -DesiredStatus Running -TimeoutSeconds 30).Status -ne 'Running') {
+            throw 'Windows Search did not return to Running.'
         }
-
-        Add-RepairAttempt 'Windows Search service restart/start'
-        Add-DetailedResult -Step 'SearchServiceRestart' -Status 'Info' -Message 'Windows Search service restart/start completed.'
+        Add-RepairAttempt 'Windows Search service restart'
+        Add-DetailedResult -Step 'SearchServiceRestart' -Status 'Info' -Message 'Confirmed Windows Search returned to Running.' 
         Write-Log 'EXPLORER_SEARCH_SERVICE_RESTARTED|Service=WSearch' 'INFO'
     }
     catch {
@@ -4780,68 +4124,83 @@ function Invoke-ExplorerHealthDiagnostics {
         Write-Log 'No repeated Explorer instability pattern detected from recent Application log events.' 'OK'
     }
 
-    if ($AllowExplorerHealthRepair) {
+    if ($AutoRepairOnDetection -and $AllowExplorerHealthRepair -and $script:Summary.ExplorerInstabilityDetected -and
+        (Get-SystemRepairDeepFreezeState).State -in @('Thawed','NotInstalled')) {
         Invoke-ExplorerCacheCleanup
         Invoke-SearchServiceRestart
     }
     else {
-        Write-Log 'Explorer cache cleanup and Windows Search restart skipped because AllowExplorerHealthRepair is disabled.' 'INFO'
+        Write-Log 'Explorer repairs skipped. Requires an observed problem, automatic repair permission and a writable maintenance state.' 'INFO'
     }
 
     Add-DetailedResult -Step 'ExplorerHealthDiagnostics' -Status 'Info' -Message 'Explorer health diagnostics completed.' -Data @{
         EventsAnalyzed = @($events).Count
         NonMicrosoftShellExtensionCount = @($shellExtensions).Count
         BrokenNetworkPathCount = @($networkProblems).Count
-        RepairsAllowed = $AllowExplorerHealthRepair
+        RepairsAllowed = [bool]($AllowExplorerHealthRepair -and $AutoRepairOnDetection)
     }
 }
 
 function Invoke-IconCacheRebuild {
     Write-Log "Rebuilding icon and thumbnail caches..." 'WARN'
 
-    Get-Process explorer -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
-    Start-Sleep -Seconds 2
-
-    $explorerCachePath = "$env:LOCALAPPDATA\Microsoft\Windows\Explorer"
-    $deletedFiles = New-Object System.Collections.Generic.List[string]
-
-    $singleFileTargets = @(
-        "$env:LOCALAPPDATA\IconCache.db"
-    )
-
-    foreach ($path in $singleFileTargets) {
-        if (Test-Path -LiteralPath $path) {
-            try {
-                Remove-Item -LiteralPath $path -Force -ErrorAction Stop
-                $deletedFiles.Add((Split-Path -Leaf $path)) | Out-Null
-            }
-            catch {
-                Write-Log "Failed to delete cache file $path : $($_.Exception.Message)" 'WARN'
-            }
-        }
+    $session = [Diagnostics.Process]::GetCurrentProcess().SessionId
+    if ($session -eq 0 -or -not [Environment]::UserInteractive) {
+        Warn-Step -Name 'IconCacheRebuild' -Reason 'Icon cache rebuild requires the affected interactive session.'
+        return
     }
+    $shells = @(Get-Process -Name explorer -ErrorAction SilentlyContinue | Where-Object { $_.SessionId -eq $session -and $_.Path -ieq "$env:SystemRoot\explorer.exe" })
+    if (-not $shells.Count) { throw 'No matching shell found in the current session.' }
+    try {
+        foreach ($shell in $shells) {
+            if (-not $shell.HasExited) { Stop-Process -InputObject $shell -Force -ErrorAction Stop }
+        }
+        Start-Sleep -Seconds 2
 
-    if (Test-Path -LiteralPath $explorerCachePath) {
-        $patterns = @(
-            'iconcache*',
-            'thumbcache_*.db',
-            'thumbcache_idx.db'
+        $explorerCachePath = "$env:LOCALAPPDATA\Microsoft\Windows\Explorer"
+        $deletedFiles = New-Object System.Collections.Generic.List[string]
+
+        $singleFileTargets = @(
+            "$env:LOCALAPPDATA\IconCache.db"
         )
 
-        foreach ($pattern in $patterns) {
-            Get-ChildItem -LiteralPath $explorerCachePath -Filter $pattern -Force -ErrorAction SilentlyContinue | ForEach-Object {
+        foreach ($path in $singleFileTargets) {
+            if (Test-Path -LiteralPath $path) {
                 try {
-                    Remove-Item -LiteralPath $_.FullName -Force -ErrorAction Stop
-                    $deletedFiles.Add($_.Name) | Out-Null
+                    Remove-Item -LiteralPath $path -Force -ErrorAction Stop
+                    $deletedFiles.Add((Split-Path -Leaf $path)) | Out-Null
                 }
                 catch {
-                    Write-Log "Failed to delete cache file $($_.FullName): $($_.Exception.Message)" 'WARN'
+                    Warn-Step -Name IconCacheRebuild -Reason "Failed to delete cache file $path : $($_.Exception.Message)"
                 }
             }
         }
-    }
 
-    Start-Process explorer.exe
+        if (Test-Path -LiteralPath $explorerCachePath) {
+            $patterns = @(
+                'iconcache*',
+                'thumbcache_*.db',
+                'thumbcache_idx.db'
+            )
+
+            foreach ($pattern in $patterns) {
+                Get-ChildItem -LiteralPath $explorerCachePath -Filter $pattern -Force -ErrorAction SilentlyContinue | ForEach-Object {
+                    try {
+                        Remove-Item -LiteralPath $_.FullName -Force -ErrorAction Stop
+                        $deletedFiles.Add($_.Name) | Out-Null
+                    }
+                    catch {
+                        Warn-Step -Name IconCacheRebuild -Reason "Failed to delete cache file $($_.FullName): $($_.Exception.Message)"
+                    }
+                }
+            }
+        }
+
+    }
+    finally {
+        $running = @(Get-Process -Name explorer -ErrorAction SilentlyContinue | Where-Object { $_.SessionId -eq $session })
+        if (-not $running.Count) { Start-Process -FilePath "$env:SystemRoot\explorer.exe" -ErrorAction Stop }
+    }
     Add-RepairAttempt 'Icon and thumbnail cache rebuild'
     Add-DetailedResult -Step 'IconCacheRebuild' -Status 'Info' -Message 'Icon and thumbnail cache rebuild completed.' -Data @{
         DeletedFiles = ($deletedFiles -join '; ')
@@ -4849,152 +4208,10 @@ function Invoke-IconCacheRebuild {
 }
 
 
-function Set-RegistryDWORDValue {
-    param(
-        [Parameter(Mandatory)][string]$Path,
-        [Parameter(Mandatory)][string]$Name,
-        [Parameter(Mandatory)][int]$Value
-    )
-
-    if (-not (Test-Path -LiteralPath $Path)) {
-        New-Item -Path $Path -Force | Out-Null
-    }
-
-    New-ItemProperty -Path $Path -Name $Name -Value $Value -PropertyType DWord -Force | Out-Null
-}
-
-function Disable-CopilotForLoadedUsers {
-    $targetSids = New-Object System.Collections.Generic.List[string]
-    $targetSids.Add('HKEY_CURRENT_USER') | Out-Null
-
-    Get-ChildItem Registry::HKEY_USERS -ErrorAction SilentlyContinue |
-        Where-Object {
-            $_.PSChildName -match '^S-1-5-21-' -and
-            $_.PSChildName -notmatch '_Classes$'
-        } |
-        ForEach-Object {
-            $targetSids.Add("HKEY_USERS\\$($_.PSChildName)") | Out-Null
-        }
-
-    foreach ($root in $targetSids | Select-Object -Unique) {
-        $policyPath = "Registry::$root\Software\Policies\Microsoft\Windows\WindowsCopilot"
-        $explorerPath = "Registry::$root\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced"
-
-        Set-RegistryDWORDValue -Path $policyPath -Name 'TurnOffWindowsCopilot' -Value 1
-        Set-RegistryDWORDValue -Path $explorerPath -Name 'ShowCopilotButton' -Value 0
-
-        Add-DetailedResult -Step 'CopilotDisableRegistry' -Status 'Info' -Message 'Applied Copilot disable settings for loaded profile.' -Data @{
-            Root = $root
-            PolicyPath = $policyPath
-            ExplorerPath = $explorerPath
-        }
-    }
-}
-
-function Disable-CopilotForDefaultUser {
-    $defaultHiveName = 'HKU\DefaultTempCopilot'
-    $defaultHivePsPath = 'Registry::HKEY_USERS\DefaultTempCopilot'
-    $defaultUserNtUserDat = 'C:\Users\Default\NTUSER.DAT'
-
-    if (-not (Test-Path -LiteralPath $defaultUserNtUserDat)) {
-        Write-Log 'Default User NTUSER.DAT not found; future new users were not updated for Copilot disable.' 'WARN'
-        return
-    }
-
-    $hiveLoaded = $false
-    try {
-        $loadResult = & reg.exe load $defaultHiveName $defaultUserNtUserDat
-        if ($LASTEXITCODE -ne 0) {
-            throw "Failed to load Default User hive: $($loadResult -join ' ')"
-        }
-
-        $hiveLoaded = $true
-        Start-Sleep -Milliseconds 750
-
-        $policyPath = "$defaultHivePsPath\Software\Policies\Microsoft\Windows\WindowsCopilot"
-        $explorerPath = "$defaultHivePsPath\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced"
-
-        Set-RegistryDWORDValue -Path $policyPath -Name 'TurnOffWindowsCopilot' -Value 1
-        Set-RegistryDWORDValue -Path $explorerPath -Name 'ShowCopilotButton' -Value 0
-
-        Add-DetailedResult -Step 'CopilotDisableDefaultUser' -Status 'Info' -Message 'Applied Copilot disable settings for Default User profile.' -Data @{
-            PolicyPath = $policyPath
-            ExplorerPath = $explorerPath
-        }
-    }
-    finally {
-        if ($hiveLoaded) {
-            Start-Sleep -Milliseconds 750
-            [System.GC]::Collect()
-            [System.GC]::WaitForPendingFinalizers()
-            Start-Sleep -Milliseconds 750
-            & reg.exe unload $defaultHiveName | Out-Null
-        }
-    }
-}
-
-function Invoke-CopilotDisableAndRemoval {
-    Write-Log 'Disabling Microsoft Copilot for current, loaded, and future user profiles...' 'WARN'
-
-    Set-RegistryDWORDValue -Path 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsCopilot' -Name 'TurnOffWindowsCopilot' -Value 1
-    Set-RegistryDWORDValue -Path 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\Explorer' -Name 'HideCopilotButton' -Value 1
-
-    Disable-CopilotForLoadedUsers
-    Disable-CopilotForDefaultUser
-
-    $removedPackages = New-Object System.Collections.Generic.List[string]
-    $packagePatterns = @(
-        'Microsoft.Windows.Copilot',
-        '*Copilot*'
-    )
-
-    foreach ($pattern in $packagePatterns) {
-        $packages = @(Get-AppxPackage -AllUsers -Name $pattern -ErrorAction SilentlyContinue)
-        foreach ($pkg in $packages) {
-            if ($removedPackages -contains $pkg.PackageFullName) {
-                continue
-            }
-
-            try {
-                Remove-AppxPackage -Package $pkg.PackageFullName -AllUsers -ErrorAction Stop
-                $removedPackages.Add($pkg.PackageFullName) | Out-Null
-                Write-Log "Removed Copilot Appx package: $($pkg.Name) [$($pkg.PackageFullName)]" 'OK'
-            }
-            catch {
-                Write-Log "Failed to remove Copilot Appx package $($pkg.PackageFullName): $($_.Exception.Message)" 'WARN'
-            }
-        }
-
-        $provisionedPackages = @(Get-AppxProvisionedPackage -Online | Where-Object {
-            $_.DisplayName -like $pattern -or $_.PackageName -like $pattern
-        })
-
-        foreach ($prov in $provisionedPackages) {
-            try {
-                Remove-AppxProvisionedPackage -Online -PackageName $prov.PackageName -ErrorAction Stop | Out-Null
-                $removedPackages.Add($prov.PackageName) | Out-Null
-                Write-Log "Removed provisioned Copilot package: $($prov.DisplayName) [$($prov.PackageName)]" 'OK'
-            }
-            catch {
-                Write-Log "Failed to remove provisioned Copilot package $($prov.PackageName): $($_.Exception.Message)" 'WARN'
-            }
-        }
-    }
-
-    Get-Process explorer -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
-    Start-Sleep -Seconds 2
-    Start-Process explorer.exe
-
-    $script:Summary.RebootRequired = $true
-    Add-RepairAttempt 'Microsoft Copilot disable and removal'
-    Add-DetailedResult -Step 'CopilotDisableAndRemoval' -Status 'Info' -Message 'Microsoft Copilot disable and removal routine completed.' -Data @{
-        RemovedPackages = ($removedPackages | Select-Object -Unique) -join '; '
-    }
-}
-
 function Invoke-FirewallReset {
     Write-Log "Resetting Windows Firewall to defaults..." 'WARN'
-    netsh advfirewall reset | Out-Null
+    & "$env:SystemRoot\System32\netsh.exe" advfirewall reset | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "netsh advfirewall reset failed with exit code $LASTEXITCODE." }
     Add-RepairAttempt 'Firewall reset'
     Add-DetailedResult -Step 'FirewallReset' -Status 'Info' -Message 'Firewall reset completed.'
 }
@@ -5010,6 +4227,7 @@ function Get-ServiceStateSafe {
             Name        = $svc.Name
             DisplayName = $svc.DisplayName
             Status      = [string]$svc.Status
+            StartType   = [string]$svc.StartType
             Exists      = $true
             Error       = $null
         }
@@ -5018,7 +4236,7 @@ function Get-ServiceStateSafe {
         return [PSCustomObject]@{
             Name        = $Name
             DisplayName = $null
-            Status      = 'NotFound'
+            Status      = 'Unavailable'
             Exists      = $false
             Error       = $_.Exception.Message
         }
@@ -5050,414 +4268,164 @@ function Wait-ServiceStateSafe {
     return Get-ServiceStateSafe -Name $Name
 }
 
-function Get-ServiceProcessIdSafe {
-    [CmdletBinding()]
-    param(
-        [Parameter(Mandatory)][string]$Name
-    )
-
-    try {
-        $cimService = Get-CimInstance -ClassName Win32_Service -Filter "Name='$Name'" -ErrorAction Stop
-        if ($null -ne $cimService -and $cimService.ProcessId -gt 0) {
-            return [int]$cimService.ProcessId
-        }
-    }
-    catch {
-        Write-Log "Unable to read process ID for service $Name`: $($_.Exception.Message)" 'WARN'
-    }
-
-    return 0
-}
-
-function Stop-ServiceWithValidation {
+function Set-RepairServiceState {
     [CmdletBinding()]
     param(
         [Parameter(Mandatory)][string]$Name,
-        [int]$TimeoutSeconds = 30,
-        [switch]$KillProcessOnTimeout
+        [ValidateSet('Stopped','Running')][string]$DesiredStatus
     )
-
-    $before = Get-ServiceStateSafe -Name $Name
-    $killedProcess = $false
-    $processId = 0
-    $killMessage = $null
-
-    if (-not $before.Exists) {
-        Write-Log "Service validation: $Name was not found. Skipping stop." 'WARN'
-        return [PSCustomObject]@{
-            Name          = $Name
-            BeforeStatus  = $before.Status
-            AfterStatus   = $before.Status
-            Success       = $true
-            ProcessId     = 0
-            ProcessKilled = $false
-            Message       = 'Service not found; skipped'
-        }
+    $current = Get-ServiceStateSafe -Name $Name
+    if (-not $current.Exists) { throw "Cannot read $Name. $($current.Error)" }
+    if ($current.Status -eq $DesiredStatus) { return }
+    if ($DesiredStatus -eq 'Running' -and $current.Status -eq 'StopPending') {
+        $current = Wait-ServiceStateSafe -Name $Name -DesiredStatus Stopped -TimeoutSeconds 45
     }
-
-    Write-Log "Service validation: $Name current state is $($before.Status)." 'INFO'
-
-    if ($before.Status -eq 'Stopped') {
-        Write-Log "Service validation: $Name is already stopped." 'OK'
-        return [PSCustomObject]@{
-            Name          = $Name
-            BeforeStatus  = $before.Status
-            AfterStatus   = 'Stopped'
-            Success       = $true
-            ProcessId     = 0
-            ProcessKilled = $false
-            Message       = 'Already stopped'
-        }
+    if ($current.Status -eq 'StartPending' -and $DesiredStatus -eq 'Running') {
+        $current = Wait-ServiceStateSafe -Name $Name -DesiredStatus Running -TimeoutSeconds 45
+        if ($current.Status -eq 'Running') { return }
     }
-
-    $processId = Get-ServiceProcessIdSafe -Name $Name
-
-    # Stop-Service can itself block indefinitely while a service remains in StopPending.
-    # Send the stop request through sc.exe in a separate process so the request has its
-    # own hard timeout before the service-state timeout and process-kill fallback begin.
-    $stopRequestTimeoutSeconds = [math]::Min([math]::Max(5, $TimeoutSeconds), 15)
-    $scProcess = $null
-
+    if ($current.Status -notin @('Stopped','Running')) { throw "$Name is $($current.Status)." }
+    if ($current.Status -eq $DesiredStatus) { return }
+    $verb = if ($DesiredStatus -eq 'Stopped') { 'stop' } else { 'start' }
+    # Request a normal transition. Only the sc.exe we started has a timeout.
+    $client = Start-Process -FilePath "$env:SystemRoot\System32\sc.exe" -ArgumentList @($verb,$Name) -WindowStyle Hidden -PassThru -ErrorAction Stop
     try {
-        Write-Log "Requesting stop for service $Name. Stop-request timeout: $stopRequestTimeoutSeconds second(s); service-state timeout: $TimeoutSeconds second(s)..." 'INFO'
-
-        $scProcess = Start-Process -FilePath "$env:SystemRoot\System32\sc.exe" `
-            -ArgumentList @('stop', $Name) `
-            -WindowStyle Hidden `
-            -PassThru `
-            -ErrorAction Stop
-
-        if (-not $scProcess.WaitForExit($stopRequestTimeoutSeconds * 1000)) {
-            Write-Log "The stop request for service $Name exceeded $stopRequestTimeoutSeconds second(s). Terminating the hung sc.exe request process and continuing with validation." 'WARN'
-            try {
-                $scProcess.Kill()
-                $scProcess.WaitForExit(5000) | Out-Null
-            }
-            catch {
-                Write-Log "Unable to terminate the hung sc.exe request process for $Name`: $($_.Exception.Message)" 'WARN'
-            }
+        $null = $client.Handle
+        if (-not $client.WaitForExit(15000)) {
+            if (-not $client.HasExited) { $client.Kill() }
+            throw "Timed out requesting $verb for $Name."
         }
-        elseif ($scProcess.ExitCode -notin @(0, 1062)) {
-            Write-Log "sc.exe returned exit code $($scProcess.ExitCode) while requesting that $Name stop. Service-state validation will continue." 'WARN'
+        $client.Refresh()
+        $code = $client.ExitCode
+        if ($null -eq $code -or ($code -ne 0 -and
+            -not ($verb -eq 'start' -and $code -eq 1056) -and
+            -not ($verb -eq 'stop' -and $code -eq 1062))) {
+            throw "sc.exe $verb $Name returned $code."
         }
-    }
-    catch {
-        Write-Log "The timed stop request reported an issue for $Name`: $($_.Exception.Message). Service-state validation will continue." 'WARN'
-    }
-    finally {
-        if ($null -ne $scProcess) {
-            $scProcess.Dispose()
-        }
-    }
-
-    $after = Wait-ServiceStateSafe -Name $Name -DesiredStatus 'Stopped' -TimeoutSeconds $TimeoutSeconds
-
-    if ($after.Status -ne 'Stopped' -and $KillProcessOnTimeout) {
-        if ($processId -le 0) {
-            $processId = Get-ServiceProcessIdSafe -Name $Name
-        }
-
-        if ($processId -gt 0) {
-            try {
-                Write-Log "Service $Name did not stop within $TimeoutSeconds second(s). Killing backing process PID $processId..." 'WARN'
-                Stop-Process -Id $processId -Force -ErrorAction Stop
-                $killedProcess = $true
-                Start-Sleep -Seconds 2
-                $after = Wait-ServiceStateSafe -Name $Name -DesiredStatus 'Stopped' -TimeoutSeconds 10
-                $killMessage = "Killed backing process PID $processId after timeout"
-            }
-            catch {
-                $killMessage = "Failed to kill backing process PID $processId`: $($_.Exception.Message)"
-                Write-Log $killMessage 'ERROR'
-            }
-        }
-        else {
-            $killMessage = 'No valid backing process ID was available to kill after timeout'
-            Write-Log "Service $Name did not stop within $TimeoutSeconds second(s), but no valid backing process ID was found." 'WARN'
-        }
-    }
-
-    $success = ($after.Status -eq 'Stopped')
-
-    if ($success) {
-        if ($killedProcess) {
-            Write-Log "Service validation: $Name stopped after killing PID $processId." 'OK'
-        }
-        else {
-            Write-Log "Service validation: $Name stopped successfully." 'OK'
-        }
-    }
-    else {
-        Write-Log "Service validation: $Name did not stop. Current state: $($after.Status)." 'WARN'
-    }
-
-    $message = if ($success -and $killedProcess) {
-        $killMessage
-    }
-    elseif ($success) {
-        'Stopped successfully'
-    }
-    elseif ($killMessage) {
-        "Expected Stopped but found $($after.Status). $killMessage"
-    }
-    else {
-        "Expected Stopped but found $($after.Status)"
-    }
-
-    return [PSCustomObject]@{
-        Name          = $Name
-        BeforeStatus  = $before.Status
-        AfterStatus   = $after.Status
-        Success       = $success
-        ProcessId     = $processId
-        ProcessKilled = $killedProcess
-        Message       = $message
+    } finally { $client.Dispose() }
+    $result = Wait-ServiceStateSafe -Name $Name -DesiredStatus $DesiredStatus -TimeoutSeconds 45
+    if (-not $result.Exists -or $result.Status -ne $DesiredStatus) {
+        throw "Expected $Name to be $DesiredStatus. Observed $($result.Status)."
     }
 }
 
-function Start-ServiceWithValidation {
-    param(
-        [Parameter(Mandatory)][string]$Name,
-        [int]$TimeoutSeconds = 30
-    )
-
-    $before = Get-ServiceStateSafe -Name $Name
-
-    if (-not $before.Exists) {
-        Write-Log "Service validation: $Name was not found. Skipping start." 'WARN'
-        return [PSCustomObject]@{
-            Name         = $Name
-            BeforeStatus = $before.Status
-            AfterStatus  = $before.Status
-            Success      = $true
-            Message      = 'Service not found; skipped'
+function Assert-UpdateResetSafe {
+    param([string[]]$RequireStopped)
+    $freeze = Get-SystemRepairDeepFreezeState
+    if ($freeze.State -notin @('Thawed','NotInstalled')) { throw "Update reset blocked. Deep Freeze state is $($freeze.State)." }
+    $busy = @(Get-Process -ErrorAction Stop | Where-Object {
+        $_.ProcessName -in @('TiWorker','dism','DismHost','msiexec','MoUsoCoreWorker','SetupHost','WUSA','sfc')
+    })
+    if ($busy.Count) { throw "Servicing processes still present. Retry later. $($busy.ProcessName -join ', ')" }
+    foreach ($svc in $RequireStopped) {
+        $observed = Get-ServiceStateSafe -Name $svc
+        if (-not $observed.Exists -or $observed.Status -ne 'Stopped') {
+            throw "Update cache left in place. Cannot confirm $svc stopped."
         }
-    }
-
-    if ($before.Status -eq 'Running') {
-        Write-Log "Service validation: $Name is already running." 'OK'
-        return [PSCustomObject]@{
-            Name         = $Name
-            BeforeStatus = $before.Status
-            AfterStatus  = 'Running'
-            Success      = $true
-            Message      = 'Already running'
-        }
-    }
-
-    try {
-        Write-Log "Starting service $Name..." 'INFO'
-        Start-Service -Name $Name -ErrorAction Stop
-    }
-    catch {
-        Write-Log "Start-Service reported an issue for $Name`: $($_.Exception.Message)" 'WARN'
-    }
-
-    $after = Wait-ServiceStateSafe -Name $Name -DesiredStatus 'Running' -TimeoutSeconds $TimeoutSeconds
-    $success = ($after.Status -eq 'Running')
-
-    if ($success) {
-        Write-Log "Service validation: $Name started successfully." 'OK'
-    }
-    else {
-        Write-Log "Service validation: $Name did not start. Current state: $($after.Status)." 'WARN'
-    }
-
-    return [PSCustomObject]@{
-        Name         = $Name
-        BeforeStatus = $before.Status
-        AfterStatus  = $after.Status
-        Success      = $success
-        Message      = if ($success) { 'Started successfully' } else { "Expected Running but found $($after.Status)" }
     }
 }
 
-
-function Remove-PathWithRetry {
-    [CmdletBinding()]
-    param(
-        [Parameter(Mandatory)][string]$Path,
-        [Parameter(Mandatory)][string]$Description,
-        [int]$MaxAttempts = 5,
-        [int]$InitialDelaySeconds = 2,
-        [switch]$ReleaseWindowsUpdateLocks
-    )
-
-    $result = [ordered]@{
-        Path            = $Path
-        Description     = $Description
-        ExistsBefore    = $false
-        Deleted         = $false
-        Attempts        = 0
-        ItemCount       = 0
-        FileCount       = 0
-        FolderCount     = 0
-        SizeBytesBefore = [int64]0
-        SizeMBBefore    = [double]0
-        SizeGBBefore    = [double]0
-        SizeBytesAfter  = [int64]0
-        SizeMBAfter     = [double]0
-        SizeGBAfter     = [double]0
-        SpaceFreed      = [int64]0
-        EstimatedFreedBytes = [int64]0
-        EstimatedFreedMB = [double]0
-        EstimatedFreedGB = [double]0
-        Message         = $null
-    }
-
-    if (-not (Test-Path -LiteralPath $Path)) {
-        $result.Message = 'Path does not exist; nothing to delete'
-        Write-Log "$Description does not exist at $Path. Nothing to delete." 'INFO'
-        return [PSCustomObject]$result
-    }
-
-    $result.ExistsBefore = $true
-
-    $beforeInfo = Get-FolderSizeInfo -Path $Path
-    $result.ItemCount = $beforeInfo.ItemCount
-    $result.FileCount = $beforeInfo.FileCount
-    $result.FolderCount = $beforeInfo.FolderCount
-    $result.SizeBytesBefore = [int64]$beforeInfo.SizeBytes
-    $result.SizeMBBefore = [double]$beforeInfo.SizeMB
-    $result.SizeGBBefore = [double]$beforeInfo.SizeGB
-
-    Write-Log "Preparing to delete $Description at $Path. No backup will be created." 'INFO'
-    Write-Log "Size before deletion for $Description`: $($result.SizeGBBefore) GB ($($result.SizeMBBefore) MB), items: $($result.ItemCount), files: $($result.FileCount), folders: $($result.FolderCount)." 'INFO'
-
-    for ($attempt = 1; $attempt -le $MaxAttempts; $attempt++) {
-        $result.Attempts = $attempt
-
-        try {
-            if (-not (Test-Path -LiteralPath $Path)) {
-                $result.Deleted = $true
-                $result.Message = 'Path already gone during retry validation'
-                Write-Log "$Description no longer exists at $Path." 'OK'
-                break
-            }
-
-            if ($ReleaseWindowsUpdateLocks -and $attempt -gt 1) {
-                Write-Log "Attempt $attempt is releasing possible Windows Update locks before retrying $Description deletion." 'WARN'
-                Stop-WindowsUpdateLockingProcesses | Out-Null
-            }
-
-            Write-Log "Deletion attempt $attempt of $MaxAttempts for $Description..." 'INFO'
-            Remove-Item -LiteralPath $Path -Recurse -Force -ErrorAction Stop
-
-            Start-Sleep -Seconds 1
-            if (-not (Test-Path -LiteralPath $Path)) {
-                $result.Deleted = $true
-                $result.Message = 'Deleted successfully'
-                Write-Log "Deleted $Description successfully on attempt $attempt." 'OK'
-                break
-            }
-
-            throw "$Description still exists after Remove-Item completed."
-        }
-        catch {
-            $result.Message = $_.Exception.Message
-            Write-Log "Deletion attempt $attempt failed for $Description`: $($result.Message)" 'WARN'
-
-            if ($ReleaseWindowsUpdateLocks) {
-                Stop-WindowsUpdateLockingProcesses | Out-Null
-            }
-
-            if ($attempt -lt $MaxAttempts) {
-                $delay = $InitialDelaySeconds * $attempt
-                Write-Log "Waiting $delay second(s), then retrying $Description deletion. Files may still be locked by services or Windows Update processes." 'INFO'
-                [System.GC]::Collect()
-                [System.GC]::WaitForPendingFinalizers()
-                Start-Sleep -Seconds $delay
-            }
-        }
-    }
-
-    if (Test-Path -LiteralPath $Path) {
-        $afterInfo = Get-FolderSizeInfo -Path $Path
-        $result.SizeBytesAfter = [int64]$afterInfo.SizeBytes
-        $result.SizeMBAfter = [double]$afterInfo.SizeMB
-        $result.SizeGBAfter = [double]$afterInfo.SizeGB
-    }
-
-    $freedBytes = [int64]([math]::Max(0, ([int64]$result.SizeBytesBefore - [int64]$result.SizeBytesAfter)))
-    $result.SpaceFreed = $freedBytes
-    $result.EstimatedFreedBytes = $freedBytes
-    $result.EstimatedFreedMB = [math]::Round(([double]$freedBytes / 1MB), 2)
-    $result.EstimatedFreedGB = [math]::Round(([double]$freedBytes / 1GB), 3)
-
-    if ($result.Deleted) {
-        Write-Log "Estimated space freed by deleting $Description`: $($result.EstimatedFreedGB) GB ($($result.EstimatedFreedMB) MB)." 'OK'
-    }
-    else {
-        Write-Log "Failed to delete $Description after $MaxAttempts attempt(s). Last error: $($result.Message). Estimated remaining size: $($result.SizeGBAfter) GB." 'ERROR'
-    }
-
-    return [PSCustomObject]$result
+function Move-RepairCache {
+    param([string]$From,[string]$To)
+    # Same-volume directory rename. Directory.Move will never replace an existing destination.
+    $paths = $ExecutionContext.SessionState.Path
+    [IO.Directory]::Move($paths.GetUnresolvedProviderPathFromPSPath($From), $paths.GetUnresolvedProviderPathFromPSPath($To))
 }
 
 function Invoke-WindowsUpdateComponentReset {
-    Write-Log "Resetting Windows Update components..." 'WARN'
-    Write-Log "SoftwareDistribution will be deleted directly. No .bak, .bak1, or timestamped backup folder will be created." 'INFO'
-
-    $services = @('wuauserv','bits','cryptsvc','msiserver','usosvc','DoSvc','WaaSMedicSvc')
-    $stopResults = New-Object System.Collections.Generic.List[object]
-    $startResults = New-Object System.Collections.Generic.List[object]
-    $deleteResults = New-Object System.Collections.Generic.List[object]
-    $lockProcessResults = New-Object System.Collections.Generic.List[object]
-    $mainCleanupResult = $null
-    $backupCleanupResult = $null
-
-    foreach ($svc in $services) {
-        $stopResults.Add((Stop-ServiceWithValidation -Name $svc -TimeoutSeconds 45 -KillProcessOnTimeout)) | Out-Null
+    if (-not $AllowWindowsUpdateReset) { throw 'Windows Update reset is disabled.' }
+    if (-not [Environment]::Is64BitProcess -or $env:SystemRoot -ine 'C:\Windows') {
+        throw 'Update reset requires native 64-bit PowerShell and the expected Windows path.'
     }
-
-    $criticalServicesStillRunning = @($stopResults | Where-Object {
-        $_.Name -in @('wuauserv','bits','cryptsvc') -and $_.Success -eq $false
-    })
-
-    if ($criticalServicesStillRunning.Count -gt 0) {
-        Warn-Step -Name 'WindowsUpdateComponentReset' -Reason "One or more Windows Update services did not stop cleanly: $($criticalServicesStillRunning.Name -join ', ')"
+    $services = @('usosvc','WaaSMedicSvc','DoSvc','bits','wuauserv','msiserver','cryptsvc')
+    $paths = @('C:\Windows\SoftwareDistribution','C:\Windows\System32\catroot2')
+    $before = [ordered]@{}
+    $after = [ordered]@{}
+    $touched = @()
+    $staged = @()
+    $errorsFound = @()
+    $committed = $false
+    $suffix = '.reset-' + [guid]::NewGuid().ToString('N')
+    try {
+        $reboot = Get-PendingRebootState
+        if ($true -ne $reboot.AssessmentComplete -or $false -ne $reboot.AnyPendingReboot -or $script:Summary.RebootRequired) {
+            throw 'Reset deferred because a reboot is pending or the restart checks are incomplete.'
+        }
+        Assert-UpdateResetSafe
+        foreach ($svc in $services) {
+            $state = Get-ServiceStateSafe -Name $svc
+            if (-not $state.Exists -or $state.Status -notin @('Running','Stopped')) { throw "Cannot establish initial state for $svc. $($state.Error)" }
+            if ($state.Status -eq 'Running' -and $state.StartType -notin @('Automatic','Manual')) {
+                throw "Unable to safely restore $svc with start type $($state.StartType)."
+            }
+            $before[$svc] = $state.Status
+        }
+        Add-RepairAttempt 'Windows Update component reset'
+        foreach ($svc in $services) {
+            if ($before[$svc] -eq 'Running') {
+                # Track before the request in case the transition succeeds after a timeout.
+                $touched = @($svc) + $touched
+                Set-RepairServiceState -Name $svc -DesiredStatus Stopped
+            }
+        }
+        Assert-UpdateResetSafe -RequireStopped $services
+        foreach ($path in $paths) {
+            if (Test-Path -LiteralPath $path -ErrorAction Stop) {
+                $null = Assert-PlainDirectoryTree -Path $path
+            }
+        }
+        # Rename both caches before deleting anything. If staging fails, undo earlier moves.
+        foreach ($path in $paths) {
+            if (-not (Test-Path -LiteralPath $path -ErrorAction Stop)) { continue }
+            Assert-UpdateResetSafe -RequireStopped $services
+            $newPath = $path + $suffix
+            Move-RepairCache -From $path -To $newPath
+            $staged = @($path) + $staged
+            if (-not (Test-Path -LiteralPath $newPath -PathType Container -ErrorAction Stop)) {
+                throw "Unable to verify staging for $path."
+            }
+        }
+        Assert-UpdateResetSafe -RequireStopped $services
+        foreach ($path in $paths) {
+            if (Test-Path -LiteralPath $path -ErrorAction Stop) { throw "Cache path reappeared during reset. $path" }
+        }
+        $committed = $true
+        if ($staged.Count) { $script:Summary.RebootRequired = $true }
     }
-
-    Start-Sleep -Seconds 2
-
-    foreach ($lockResult in @(Stop-WindowsUpdateLockingProcesses)) { $lockProcessResults.Add($lockResult) | Out-Null }
-
-    $mainCleanupResult = Remove-SoftwareDistributionMainFolder
-    $backupCleanupResult = Remove-SoftwareDistributionBakFolders
-
-    $paths = @(
-        @{ Path = "$env:WINDIR\System32\catroot2"; Description = 'Windows Update Catroot2 folder' }
-    )
-
-    foreach ($target in $paths) {
-        $deleteResults.Add((Remove-PathWithRetry -Path $target.Path -Description $target.Description -MaxAttempts 5 -InitialDelaySeconds 2 -ReleaseWindowsUpdateLocks)) | Out-Null
+    catch { $errorsFound += $_.Exception.Message }
+    finally {
+        if (-not $committed) {
+            foreach ($path in $staged) {
+                try { Move-RepairCache -From ($path + $suffix) -To $path }
+                catch { $errorsFound += "Rollback failed for $path$suffix. $($_.Exception.Message)" }
+            }
+        }
+        foreach ($svc in $touched) {
+            try { Set-RepairServiceState -Name $svc -DesiredStatus Running }
+            catch { $errorsFound += "Cannot restore $svc. $($_.Exception.Message)" }
+        }
+        foreach ($svc in $before.Keys) {
+            $after[$svc] = (Get-ServiceStateSafe -Name $svc).Status
+            if ($after[$svc] -ne $before[$svc]) { $errorsFound += "$svc was $($before[$svc]) and is now $($after[$svc])." }
+        }
     }
-
-    foreach ($svc in $services) {
-        $startResults.Add((Start-ServiceWithValidation -Name $svc -TimeoutSeconds 45)) | Out-Null
+    # Only purge detached folders from this run after restoring services.
+    if ($committed -and -not $errorsFound.Count) {
+        foreach ($path in $staged) {
+            $retired = $path + $suffix
+            try {
+                $null = Assert-PlainDirectoryTree -Path $retired
+                Remove-CheckedDirectoryTree -Path $retired
+                if (Test-Path -LiteralPath $retired -ErrorAction Stop) { throw 'Folder still present.' }
+            }
+            catch { $errorsFound += "Review retained cache $retired. $($_.Exception.Message)" }
+        }
     }
-
-    $failedDeletes = @($deleteResults | Where-Object { $_.ExistsBefore -eq $true -and $_.Deleted -eq $false })
-    $failedStarts = @($startResults | Where-Object { $_.Success -eq $false })
-
-    if ($failedDeletes.Count -gt 0) {
-        Warn-Step -Name 'WindowsUpdateComponentReset' -Reason "One or more update folders could not be deleted: $($failedDeletes.Description -join ', ')"
+    Add-DetailedResult -Step 'WindowsUpdateComponentReset' -Status 'Info' -Message 'Update reset checks and restoration results.' -Data @{
+        Before=$before; After=$after; StagedPaths=@($staged | ForEach-Object { $_ + $suffix })
+        Committed=$committed; Errors=$errorsFound
     }
-
-    if ($failedStarts.Count -gt 0) {
-        Warn-Step -Name 'WindowsUpdateComponentReset' -Reason "One or more update services did not restart cleanly: $($failedStarts.Name -join ', ')"
-    }
-
-    $script:Summary.RebootRequired = $true
-    Add-RepairAttempt 'Windows Update component reset with robocopy mirror SoftwareDistribution cleanup, SoftwareDistribution.bak* cleanup, folder size logging, lock release, and service validation'
-    Add-DetailedResult -Step 'WindowsUpdateComponentReset' -Status 'Info' -Message 'Windows Update components reset. SoftwareDistribution and SoftwareDistribution.bak* folders were cleaned using robocopy mirror cleanup; estimated GB freed was logged.' -Data @{
-        StoppedServicesJson = ($stopResults | ConvertTo-Json -Compress)
-        LockProcessesJson  = ($lockProcessResults | ConvertTo-Json -Compress)
-        MainSoftwareDistributionCleanupJson = ($mainCleanupResult | ConvertTo-Json -Compress)
-        BackupCleanupJson  = ($backupCleanupResult | ConvertTo-Json -Compress)
-        DeletedPathsJson   = ($deleteResults | ConvertTo-Json -Compress)
-        StartedServicesJson = ($startResults | ConvertTo-Json -Compress)
-    }
+    if ($errorsFound.Count) { throw ($errorsFound -join ' | ') }
 }
 
 function Invoke-ScheduledTaskHealthCheck {
@@ -5516,8 +4484,8 @@ function Add-SystemRepairDiagnostic {
         Add-DetailedResult -Step $Name -Status 'Info' -Message 'Observation-only diagnostics collected; measurements are not automatic repair triggers.' -Data $data
     } catch {
         $script:ObservationDiagnostics[$Name] = [ordered]@{ Status='Unavailable'; Data=$null; Error=$_.Exception.Message }
-        Add-DetailedResult -Step $Name -Status 'Info' -Message ('Diagnostics unavailable: ' + $_.Exception.Message)
-        Write-Log "$Name unavailable: $($_.Exception.Message)" 'INFO'
+        Add-DetailedResult -Step $Name -Status 'Warning' -Message ('Diagnostics unavailable: ' + $_.Exception.Message)
+        Write-Log "$Name unavailable: $($_.Exception.Message)" 'WARN'
     }
 }
 
@@ -5941,8 +4909,8 @@ function Show-Summary {
     Write-Log "Pending Reboot Detected: $($script:Summary.PendingRebootDetected)" 'INFO'
     Write-Log "Reboot Required: $($script:Summary.RebootRequired)" 'INFO'
     Write-Log "Disk assessment: $($script:Summary.DiskScanStatus)" 'INFO'
-    Write-Log "DISM Corruption Detected: $($script:Summary.DismCorruptionDetected)" 'INFO'
-    Write-Log "SFC Integrity Violations: $($script:Summary.SfcIntegrityViolations)" 'INFO'
+    Write-Log "DISM assessment: $script:Dism412" 'INFO'
+    Write-Log "SFC assessment: $script:SfcState" 'INFO' 
     Write-Log "SFC Repair Attempted: $($script:Summary.SfcRepairAttempted)" 'INFO'
     Write-Log "SFC Repair Succeeded: $($script:Summary.SfcRepairSucceeded)" 'INFO'
     Write-Log "CBS Corrupt File Count: $($script:Summary.CbsCorruptFileCount)" 'INFO'
@@ -5953,7 +4921,7 @@ function Show-Summary {
     Write-Log "HPIA Driver Repair Attempted: $($script:Summary.HpDriverRepairAttempted)" 'INFO'
     Write-Log "HPIA Driver Repair Succeeded: $($script:Summary.HpDriverRepairSucceeded)" 'INFO'
     Write-Log "HPIA Path: $($script:Summary.HpImageAssistantPath)" 'INFO'
-    Write-Log "WMI Repository Inconsistent: $($script:Summary.WmiRepositoryInconsistent)" 'INFO'
+    Write-Log "WMI assessment: $script:WmiState" 'INFO' 
     Write-Log "Storage Health Warnings: $($script:Summary.StorageHealthWarnings)" 'INFO'
     Write-Log "Storage Failure Predicted: $($script:Summary.StorageFailurePredicted)" 'INFO'
     Write-Log "Storage Wear Over 50 Percent Detected: $($script:Summary.StorageWearOver50Detected)" 'INFO'
@@ -6029,8 +4997,9 @@ function Invoke-RollbackRetentionCleanup {
                 throw "Safety check blocked rollback cleanup outside the expected root: $folderPath"
             }
 
-            Write-Log "Deleting rollback folder older than $RetentionDays day(s): $folderPath | LastWriteTime=$($folder.LastWriteTime)" 'INFO'
-            Remove-Item -LiteralPath $folderPath -Recurse -Force -ErrorAction Stop
+            Write-Log "Checking rollback folder older than $RetentionDays day(s): $folderPath | LastWriteTime=$($folder.LastWriteTime)" 'INFO'
+            $null = Assert-PlainDirectoryTree -Path $folderPath
+            Remove-CheckedDirectoryTree -Path $folderPath
 
             if (Test-Path -LiteralPath $folderPath) {
                 throw 'Folder still exists after deletion attempt.'
@@ -6078,7 +5047,20 @@ function Remove-WindowsOldFolder {
         return
     }
 
-    Write-Log "Windows.old detected. Preparing forced cleanup of $Path..." 'INFO'
+    if (-not $AllowWindowsOldCleanup) {
+        Add-DetailedResult -Step 'WindowsOldCleanup' -Status 'Skipped' -Message 'Windows.old retained for rollback. Explicit cleanup permission is required.'
+        Write-Log 'Retaining Windows.old for rollback.' 'INFO'
+        return
+    }
+    if ($Path -ine 'C:\Windows.old' -or $script:Summary.StepsFailed -or $script:Summary.RebootRequired -or
+        $script:Summary.DismCorruptionDetected -or $script:Summary.SfcIntegrityViolations) {
+        throw 'Windows.old retained due to an unsafe path, repair or restart state.'
+    }
+    $restart = Get-PendingRebootState
+    if ($true -ne $restart.AssessmentComplete -or $false -ne $restart.AnyPendingReboot) { throw 'Windows.old retained pending restart verification.' }
+    Assert-UpdateResetSafe
+    $null = Assert-PlainDirectoryTree -Path $Path
+    Write-Log "Preparing explicitly requested cleanup of $Path." 'INFO' 
 
     $sizeBefore = Get-FolderSizeBytesSafe -Path $Path
     $errors = @()
@@ -6098,6 +5080,7 @@ function Remove-WindowsOldFolder {
             Write-Log "icacls returned exit code $LASTEXITCODE while preparing Windows.old cleanup." 'WARN'
         }
 
+        if ($errors.Count) { throw ($errors -join ' | ') }
         & "$env:SystemRoot\System32\attrib.exe" -R -S -H "$Path\*" /S /D 2>&1 | Out-Null
 
         # rd.exe is significantly more reliable than Remove-Item for very large
@@ -6172,12 +5155,10 @@ function Invoke-MaintenanceTelemetryRotation {
     $rotationPath = Join-Path (Split-Path -Parent $TelemetryPath) $rotationName
 
     try {
-        Move-Item -LiteralPath $TelemetryPath -Destination $rotationPath -Force -ErrorAction Stop
-        [System.IO.File]::WriteAllText(
-            $TelemetryPath,
-            [string]::Empty,
-            [System.Text.UTF8Encoding]::new($false)
-        )
+        # Never overwrite a previous rotation or truncate a concurrent writer's new file.
+        [IO.File]::Move($TelemetryPath,$rotationPath)
+        $file = [IO.File]::Open($TelemetryPath,[IO.FileMode]::OpenOrCreate,[IO.FileAccess]::Write,[IO.FileShare]::ReadWrite)
+        $file.Dispose()
         Write-Log "Rotated maintenance telemetry to $rotationPath because it reached the ${MaximumSizeMB}MB limit." 'OK'
         Add-DetailedResult -Step 'MaintenanceTelemetryRotation' -Status 'Success' -Message 'Maintenance telemetry was rotated.' -Data @{
             MaximumSizeMB = $MaximumSizeMB
@@ -6540,21 +5521,26 @@ function New-SystemRepairTelemetryEvent {
 
     $freeBefore = if ($null -ne $script:DiskSpaceBefore) { $script:DiskSpaceBefore.FreeGB } else { $null }
     $freeAfter = if ($null -ne $script:DiskSpaceAfter) { $script:DiskSpaceAfter.FreeGB } else { $null }
-    $reclaimed = if ($null -ne $freeBefore -and $null -ne $freeAfter) { [math]::Round(([double]$freeAfter - [double]$freeBefore), 2) } else { 0.0 }
+    $reclaimed = if ($null -ne $freeBefore -and $null -ne $freeAfter) { [math]::Round(([double]$freeAfter - [double]$freeBefore), 2) } else { $null }
 
-    $pendingBefore = if ($null -ne $script:PendingRebootBefore) { [bool]$script:PendingRebootBefore.AnyPendingReboot } else { $false }
-    $pendingAfter  = if ($null -ne $script:PendingRebootAfter) { [bool]$script:PendingRebootAfter.AnyPendingReboot } else { [bool]$script:Summary.PendingRebootDetected }
+    $pendingBefore = $script:PendingRebootBefore.AnyPendingReboot
+    $pendingAfter = $script:PendingRebootAfter.AnyPendingReboot
 
     [string[]]$reasonsBefore = @($script:Summary.PendingRebootReasonsBefore | ForEach-Object { [string]$_ } | Select-Object -Unique)
     [string[]]$reasonsAfter  = @($script:Summary.PendingRebootReasonsAfter | ForEach-Object { [string]$_ } | Select-Object -Unique)
     [string[]]$newRebootReasons = @($reasonsAfter | Where-Object { $_ -notin $reasonsBefore })
 
-    $effectiveRebootRequired = [bool]($script:Summary.RebootRequired -or $pendingAfter)
-    $newRebootRequirementDetected = [bool]((-not $pendingBefore -and $pendingAfter) -or $newRebootReasons.Count -gt 0)
+    $effectiveRebootRequired = if ($script:Summary.RebootRequired) { $true } else { $pendingAfter }
+    $newRebootRequirementDetected = if ($script:PendingRebootBefore.AssessmentComplete -and $script:PendingRebootAfter.AssessmentComplete) {
+        [bool]((-not $pendingBefore -and $pendingAfter) -or $newRebootReasons.Count -gt 0)
+    } else { $null }
 
-    $dismRepairAttempted = [bool](@($repairs | Where-Object { $_ -match 'DISM RestoreHealth' }).Count -gt 0)
-    $dismRepairStatus = if (-not $script:Summary.DismCorruptionDetected) {
-        'NoCorruptionDetected'
+    $dismRepairAttempted = [bool]$script:Attempt412
+    $dismRepairStatus = if ($script:OnlineRepairPending) { 'PendingReboot' }
+    elseif ($script:Dism412 -eq 'Unknown') { 'Unverified' }
+    elseif ($script:Dism412 -eq 'Clear' -and $dismRepairAttempted) { 'VerifiedClearAfterAttempt' }
+    elseif ($script:Dism412 -eq 'Clear') {
+        'NoCorruptionDetected' 
     }
     elseif ($dismRepairAttempted) {
         'RepairAttempted'
@@ -6567,10 +5553,15 @@ function New-SystemRepairTelemetryEvent {
     }
 
     [string[]]$healthIssues = @()
+    if ($script:Dism412 -eq 'Unknown') { $healthIssues += 'DISM assessment unavailable' }
+    if ($script:SfcState -eq 'Unknown') { $healthIssues += 'SFC assessment unavailable' }
+    if ($script:WmiState -eq 'Unknown') { $healthIssues += 'WMI assessment unavailable' }
+    if (-not $script:StorageChecked) { $healthIssues += 'Storage assessment unavailable' }
     if ($script:Summary.DismCorruptionDetected) { $healthIssues += 'DISM component store corruption detected' }
     if ($script:Summary.SfcIntegrityViolations) { $healthIssues += 'SFC integrity violations detected' }
     if ($script:Summary.DiskMaintenanceDeferred) { $healthIssues += 'Disk maintenance deferred; see disk scan status and Deep Freeze state' }
     if ($script:Summary.DiskCorruptionSuspected) { $healthIssues += 'Disk corruption suspected' }
+    if ($script:Summary.DiskRepairReviewRequired) { $healthIssues += 'DiskRepairReview - technician review required' }
     if ($script:Summary.WmiRepositoryInconsistent) { $healthIssues += 'WMI repository inconsistent' }
     if ($script:Summary.StorageFailurePredicted) { $healthIssues += 'Storage failure predicted' }
     if ($script:Summary.StorageHealthWarnings -gt 0) { $healthIssues += 'Storage health warning detected' }
@@ -6584,7 +5575,8 @@ function New-SystemRepairTelemetryEvent {
         $script:Summary.StorageHealthWarnings -eq 0 -and
         -not $script:Summary.StorageWearOver50Detected
     )
-    $wmiHealthy = [bool](-not $script:Summary.WmiRepositoryInconsistent)
+    if (-not $script:StorageChecked) { $storageHealthy = $null }
+    $wmiHealthy = if ($script:WmiState -eq 'Unknown') { $null } else { $script:WmiState -eq 'Clear' }
     $windowsBuild = Get-WindowsBuildTelemetry
 
     [PSCustomObject][ordered]@{
@@ -6628,15 +5620,17 @@ function New-SystemRepairTelemetryEvent {
                     RepairsAttempted      = $repairs
                     StepsSucceeded        = [int]$script:Summary.StepsSucceeded
                     StepsFailed           = [int]$script:Summary.StepsFailed
-                    FailedStepCount       = [int]$failedSteps.Count
+                    FailedStepCount       = [int]$failedStepNames.Count
                     FailedStepNames       = $failedStepNames
-                    WarningStepCount      = [int]$warningSteps.Count
+                    WarningStepCount      = [int]$warningStepNames.Count
                     WarningStepNames      = $warningStepNames
                 }
 
                 RebootSummary = [ordered]@{
                     PendingBefore                = $pendingBefore
                     PendingAfter                 = $pendingAfter
+                    FinalCheckComplete           = [bool]$script:FinalRebootCheckComplete
+                    UnavailableChecks            = @($script:PendingRebootAfter.UnavailableChecks | Where-Object { $_ })
                     PreExistingPendingReboot     = $pendingBefore
                     EffectiveRebootRequired      = $effectiveRebootRequired
                     NewRebootRequirementDetected = $newRebootRequirementDetected
@@ -6649,12 +5643,21 @@ function New-SystemRepairTelemetryEvent {
                 HealthSummary = [ordered]@{
                     HealthIssueCount            = [int]$healthIssues.Count
                     HealthIssues                = $healthIssues
-                    DismCorruptionDetected      = [bool]$script:Summary.DismCorruptionDetected
+                    DismAssessment              = $script:Dism412
+                    SfcAssessment               = $script:SfcState
+                    WmiAssessment               = $script:WmiState
+                    DismCorruptionDetected      = $script:Summary.DismCorruptionDetected
                     DismRepairAttempted         = $dismRepairAttempted
                     DismRepairStatus            = $dismRepairStatus
-                    SfcIntegrityViolations      = [bool]$script:Summary.SfcIntegrityViolations
+                    SfcIntegrityViolations      = $script:Summary.SfcIntegrityViolations
                     SfcRepairAttempted          = [bool]$script:Summary.SfcRepairAttempted
                     SfcRepairSucceeded          = [bool]$script:Summary.SfcRepairSucceeded
+                    InstallerCache = $script:InstallerCacheObservation
+                    AdobePatchCleanup = $script:InstallerPolicyResult
+                    SundayRepairDate            = if ($SundayRepairDate) { [string]$SundayRepairDate } else { $null }
+                    InitialDiskScanStatus       = [string]$script:Summary.InitialDiskScanStatus
+                    SpotFixAttempted            = [bool]$script:Summary.SpotFixAttempted
+                    DiskRepairReviewRequired    = [bool]$script:Summary.DiskRepairReviewRequired
                     DiskScanStatus              = [string]$script:Summary.DiskScanStatus
                     DiskMaintenanceDeferred     = [bool]$script:Summary.DiskMaintenanceDeferred
                     DeepFreezeDiskState         = [string]$script:Summary.DeepFreezeDiskState
@@ -6678,8 +5681,8 @@ function New-SystemRepairTelemetryEvent {
                 RebootInitiated       = [bool]$script:RebootInitiated
                 DiskCorruptionSuspected = (Get-ScanResult412)
                 RepairVolumeSpotFixSucceeded = [bool]$script:Summary.RepairVolumeSpotFixSucceeded
-                DismCorruptionDetected = [bool]$script:Summary.DismCorruptionDetected
-                SfcIntegrityViolations = [bool]$script:Summary.SfcIntegrityViolations
+                DismCorruptionDetected = $script:Summary.DismCorruptionDetected
+                SfcIntegrityViolations = $script:Summary.SfcIntegrityViolations
                 SfcRepairAttempted     = [bool]$script:Summary.SfcRepairAttempted
                 SfcRepairSucceeded     = [bool]$script:Summary.SfcRepairSucceeded
                 CbsCorruptFileCount    = [int]$script:Summary.CbsCorruptFileCount
@@ -6688,15 +5691,7 @@ function New-SystemRepairTelemetryEvent {
                 CbsCorruptDriverFileNames = @($script:Summary.CbsCorruptDriverFiles | ForEach-Object { [string]$_ } | Select-Object -Unique)
                 HpDriverRepairAttempted = [bool]$script:Summary.HpDriverRepairAttempted
                 HpDriverRepairSucceeded = [bool]$script:Summary.HpDriverRepairSucceeded
-                ComponentStoreEscalationAuthorized = [bool]$script:Summary.InPlaceRepairAuthorized
-                ComponentStoreEscalationAttempted = [bool]$script:Summary.ComponentStoreEscalationAttempted
-                ComponentStoreEscalationExitCode = $script:Summary.ComponentStoreEscalationExitCode
-                InPlaceRepairRequired = [bool]$script:Summary.InPlaceRepairRequired
-                InPlaceRepairFingerprint = [string]$script:Summary.InPlaceRepairFingerprint
-                InPlaceRepairApprovalStatus = [string]$script:Summary.InPlaceRepairApprovalStatus
-                InPlaceRepairOutcome = [string]$script:Summary.InPlaceRepairOutcome
-                InPlaceRepairResultPublished = [bool]$script:Summary.InPlaceRepairResultPublished
-                WmiRepositoryInconsistent = [bool]$script:Summary.WmiRepositoryInconsistent
+                WmiRepositoryInconsistent = $script:Summary.WmiRepositoryInconsistent
                 StorageHealthWarnings = [int]$script:Summary.StorageHealthWarnings
                 StorageFailurePredictionDetected = [bool]$script:Summary.StorageFailurePredicted
                 StorageWearOver50Detected = [bool]$script:Summary.StorageWearOver50Detected
@@ -6736,6 +5731,85 @@ function New-SystemRepairTelemetryEvent {
     }
 }
 
+function Complete-RepairStatus {
+    $script:FinalRebootCheckComplete = $false
+    $script:Summary.PendingRebootDetected = $null
+    $script:PendingRebootAfter = $null
+    $null = Invoke-Safely -Name 'PendingRebootFinalCheck' -ScriptBlock {
+        $script:PendingRebootAfter = Get-PendingRebootState
+        $script:Summary.PendingRebootDetected = $script:PendingRebootAfter.AnyPendingReboot
+        foreach ($reason in @(Get-PendingRebootReasons -State $script:PendingRebootAfter)) {
+            $script:Summary.PendingRebootReasonsAfter.Add($reason)
+        }
+        if ($true -ne $script:PendingRebootAfter.AssessmentComplete -or
+            $script:Summary.PendingRebootDetected -isnot [bool]) {
+            throw "Final reboot status incomplete. Automatic reboot withheld. $($script:PendingRebootAfter.UnavailableChecks -join ', ')"
+        }
+        $script:FinalRebootCheckComplete = $true
+    } -WarnOnly
+
+    if ($script:Summary.StepsFailed -gt 0) {
+        $script:FinalStatus = 'Failed'
+        $script:FinalExitCode = 2
+        if (-not $script:FailureMessage) {
+            $script:FailureMessage = @($script:DetailedResults | Where-Object { $_.Status -eq 'Failed' } |
+                ForEach-Object { "$($_.Step) - $($_.Message)" } | Select-Object -Unique -First 5) -join ' | '
+        }
+        return
+    }
+    if ($script:Summary.RebootRequired -or $script:Summary.PendingRebootDetected) {
+        $script:FinalStatus = 'SuccessRebootRequired'
+        $script:FinalExitCode = 3010
+        if ($AutoRebootIfNeeded -and $script:FinalRebootCheckComplete) {
+            $protection = Get-SystemRepairDeepFreezeState
+            if ($protection.State -eq 'NotInstalled' -or ($protection.State -eq 'Thawed' -and $ConfirmThawedMaintenanceWindow)) {
+                Invoke-RebootIfNeeded -DelaySeconds $AutoRebootDelaySeconds
+                if (-not $script:RebootInitiated) { throw 'Restart request was not confirmed.' }
+                $script:FinalStatus = 'SuccessRebootInitiated'
+            } else {
+                Warn-Step -Name 'DeepFreezeRebootGuard' -Reason "Automatic reboot withheld. Deep Freeze state=$($protection.State)."
+            }
+        }
+        return
+    }
+    $script:FinalStatus = if ($script:Summary.Warnings -gt 0) { 'SuccessWithWarnings' } else { 'Success' }
+    $script:FinalExitCode = 0
+}
+
+function Set-TelemetryFailureStatus {
+    param($Event)
+    if (-not $script:TelemetryFailures.Count) { return }
+    $message = 'Local telemetry incomplete. ' + ($script:TelemetryFailures -join ', ')
+    if ($script:FinalExitCode -eq 0) {
+        $script:FinalExitCode = 4
+        $script:FinalStatus = 'TelemetryFailure'
+        $script:FailureMessage = $message
+    }
+    if ($null -ne $Event) {
+        $Event.maintenance.execution.Status = $script:FinalStatus
+        $Event.maintenance.execution.ExitCode = $script:FinalExitCode
+        $Event.maintenance.execution.FailureMessage = $script:FailureMessage
+        $Event.maintenance.execution['TelemetryFailures'] = $script:TelemetryFailures.ToArray()
+        if ($script:FinalExitCode -eq 4) { $Event.event.outcome = 'failure' }
+    }
+}
+
+function Save-RepairSnapshot {
+    param([Parameter(Mandatory)]$Event)
+    $temp = $script:LatestTelemetryPath + '.' + $script:RunId + '.tmp'
+    try {
+        $json = ConvertTo-Json -InputObject $Event -Depth 12 -ErrorAction Stop
+        [IO.File]::WriteAllText($temp, $json + [Environment]::NewLine, [Text.UTF8Encoding]::new($false))
+        if ([IO.File]::Exists($script:LatestTelemetryPath)) {
+            [IO.File]::Replace($temp,$script:LatestTelemetryPath,[System.Management.Automation.Language.NullString]::Value)
+        } else {
+            [IO.File]::Move($temp,$script:LatestTelemetryPath)
+        }
+    } finally {
+        if ([IO.File]::Exists($temp)) { [IO.File]::Delete($temp) }
+    }
+}
+
 function Write-SystemRepairTelemetry {
     param(
         [Parameter(Mandatory)][string]$Status,
@@ -6747,7 +5821,6 @@ function Write-SystemRepairTelemetry {
 
     try {
         Ensure-LogDirectory
-        Write-QueuedWindowsInPlaceRepairEvents
         $event = New-SystemRepairTelemetryEvent -Status $Status -ExitCode $ExitCode -FailureMessage $FailureMessage
 
         try {
@@ -6761,29 +5834,53 @@ function Write-SystemRepairTelemetry {
                 $sr.SpaceReclaimedGB) 'INFO'
         }
         catch { }
-        $compact = $event | ConvertTo-Json -Depth 12 -Compress
-        $pretty = $event | ConvertTo-Json -Depth 12
         try {
             $fs=Get-CCFilesystem410
             if (Get-Variable FsSpotAttempt410 -Scope Script -ValueOnly -ErrorAction SilentlyContinue) {
-                $fs.Repair=if ($script:Summary.RepairVolumeSpotFixSucceeded) {'Spot Fix returned success, verify after restart'} else {'Spot Fix failed or incomplete'}
+                $fs.Repair=if ($script:Summary.RepairVolumeSpotFixSucceeded) {'SpotFix verified by fresh scan'} else {'SpotFix failed or unverified'}
             }
             $fs['Trace412']=@{Steps=$script:Steps412.ToArray();Scan=$script:Summary.DiskScanStatus;Reason=$script:Policy412;Initial=$script:Initial412;Attempt=$script:Attempt412;Post=$script:Post412;Capacity4173=$script:Capacity4173}
-            $side=[ordered]@{'@timestamp'=$fs.Utc;ComputerName=$env:COMPUTERNAME;EventType='endpoint.filesystem';ScriptName=$script:ScriptName;ScriptVersion=$script:ScriptVersion;StartTime=$script:RunStart.ToUniversalTime().ToString('o');EndTime=$fs.Utc;Filesystem410=($fs|ConvertTo-Json -Depth 7 -Compress)}
-            Write-MaintenanceTelemetryLine -Path $script:TelemetryNdjsonPath -JsonLine ($side|ConvertTo-Json -Compress)
-        } catch { Write-Warning 'Additional filesystem telemetry unavailable' }
-        Write-MaintenanceTelemetryLine -Path $script:TelemetryNdjsonPath -JsonLine $compact
-        [System.IO.File]::WriteAllText($script:LatestTelemetryPath, $pretty + [Environment]::NewLine, (New-Object System.Text.UTF8Encoding($false)))
-        $script:TelemetryWritten = $true
-        Write-Log "Telemetry written to $($script:TelemetryNdjsonPath) and $($script:LatestTelemetryPath)" 'OK'
+            $side=[ordered]@{'@timestamp'=$fs.Utc;ComputerName=$env:COMPUTERNAME;EventType='endpoint.filesystem';RunId=$script:RunId;ScriptName=$script:ScriptName;ScriptVersion=$script:ScriptVersion;StartTime=$script:RunStart.ToUniversalTime().ToString('o');EndTime=$fs.Utc;Filesystem410=($fs|ConvertTo-Json -Depth 7 -Compress)}
+            Write-MaintenanceTelemetryLine -Path $script:TelemetryNdjsonPath -JsonLine ($side | ConvertTo-Json -Depth 6 -Compress)
+        } catch {
+            $script:TelemetryFailures.Add('Filesystem NDJSON')
+            Write-Log "Filesystem telemetry failed. $($_.Exception.Message)" 'WARN'
+        }
+
+        Set-TelemetryFailureStatus -Event $event
+        $saved = $false
+        try { Save-RepairSnapshot -Event $event; $saved = $true }
+        catch {
+            $script:TelemetryFailures.Add('Latest JSON')
+            Set-TelemetryFailureStatus -Event $event
+            Write-Log "Latest snapshot failed. $($_.Exception.Message)" 'ERROR'
+        }
+        try {
+            $compact = ConvertTo-Json -InputObject $event -Depth 12 -Compress -ErrorAction Stop
+            Write-MaintenanceTelemetryLine -Path $script:TelemetryNdjsonPath -JsonLine $compact
+            $script:TelemetryWritten = $true
+        }
+        catch {
+            $script:TelemetryFailures.Add('Execution NDJSON')
+            Set-TelemetryFailureStatus -Event $event
+            Write-Log "Execution NDJSON failed. $($_.Exception.Message)" 'ERROR'
+            if ($saved) {
+                try { Save-RepairSnapshot -Event $event }
+                catch { Write-Log "Snapshot status refresh failed. $($_.Exception.Message)" 'ERROR' }
+            }
+        }
+        if (-not $script:TelemetryFailures.Count) {
+            Write-Log "Local telemetry written to $script:TelemetryNdjsonPath and $script:LatestTelemetryPath." 'OK'
+        }
     }
     catch {
-        Write-Log "Telemetry write failed: $($_.Exception.Message)" 'ERROR'
+        $script:TelemetryFailures.Add('Execution telemetry')
+        Set-TelemetryFailureStatus
+        Write-Log "Telemetry generation failed. $($_.Exception.Message)" 'ERROR'
     }
 }
 
-# Canonical Copilot implementation. This later definition supersedes the
-# legacy in-file routine while preserving the existing opt-in switch.
+# Copilot remediation is available only through the shared module when requested.
 function Invoke-CopilotDisableAndRemoval {
     $copilotResult = Invoke-ComprehensiveCopilotRemoval `
         -Logger { param($Message,$Level) Write-Log $Message $Level }
@@ -6809,6 +5906,124 @@ function Invoke-CopilotDisableAndRemoval {
         }
 }
 
+function Invoke-DetectedComponentRepairs {
+    $needsDism = $script:Dism412 -eq 'Detected'
+    $needsSfc = $script:SfcState -eq 'Detected'
+    if (-not ($needsDism -or $needsSfc)) { return }
+    if ($script:Dism412 -eq 'Unknown' -or $script:SfcState -eq 'Unknown') {
+        Warn-Step -Name 'ComponentRepair' -Reason 'Both initial assessments must complete before automatic component repair.'
+        return
+    }
+    if ((Get-SystemRepairDeepFreezeState).State -notin @('Thawed','NotInstalled')) {
+        Warn-Step -Name 'ComponentRepair' -Reason 'Cannot confirm a writable Deep Freeze state.'
+        return
+    }
+    $priorFailures = $script:Summary.StepsFailed
+    if ($needsDism) { $null = Invoke-Safely -Name 'DISMRepair' -ScriptBlock { Invoke-DismRepair } }
+    if ($needsSfc -and -not $script:OnlineRepairPending -and $script:Summary.StepsFailed -eq $priorFailures) {
+        $null = Invoke-Safely -Name 'SfcCbsRepairWorkflow' -ScriptBlock { Invoke-SystemFileRepairWorkflow }
+        if ($AllowHpDriverRepairFromCbs -and $script:Summary.CbsDriverCorruptionRemaining -and
+            $script:SfcState -eq 'Detected' -and $script:Summary.StepsFailed -eq $priorFailures -and -not $script:OnlineRepairPending) {
+            $null = Invoke-Safely -Name 'Tier3HpiaDriverRemediationFromCbs' -ScriptBlock { Invoke-HpiaDriverOnlyRepairFromCbs }
+        }
+    }
+    if ($script:OnlineRepairPending) {
+        $script:Post412 = 'PendingReboot'
+        Add-DetailedResult -Step 'ComponentStorePostRepairVerification' -Status 'Deferred' -Message 'Repeat verification after the requested restart.'
+        return
+    }
+    $null = Invoke-Safely -Name 'ComponentStorePostRepairVerification' -ScriptBlock { Invoke-ComponentVerification }
+    if ($script:Summary.StepsFailed -gt $priorFailures -or $script:Dism412 -eq 'Unknown' -or $script:SfcState -eq 'Unknown') {
+        Write-Log 'Component repair or verification failed. Review the DISM and SFC results.' 'WARN'
+        return
+    }
+    if ($script:Dism412 -eq 'Clear' -and $script:SfcState -eq 'Clear') {
+        Write-Log 'COMPONENT_STORE_POST_REPAIR_VERIFY|Status=Clean' 'OK'
+        return
+    }
+    Warn-Step -Name 'ComponentRepairReview' -Reason "Corruption remains after online repair (DISM=$script:Dism412, SFC=$script:SfcState). Review the DISM and CBS logs."
+    return
+}
+
+function Invoke-DetectedDiskRepairs {
+    if (-not $AllowDiskRepair -or (Get-ScanResult412) -ne $true) { return }
+    $script:RepairVolumeSpotFixResult = $false
+    $script:RepairVolumePostSpotFixScan = $null
+    $null = Invoke-Safely -Name 'RepairVolumeSpotFix' -ScriptBlock {
+        $script:RepairVolumeSpotFixResult = Invoke-RepairVolumeSpotFix
+    }
+    if ($true -ne $script:RepairVolumeSpotFixResult) { return }
+    $script:Summary.RepairVolumeSpotFixSucceeded = $false
+    $null = Invoke-Safely -Name 'RepairVolumePostSpotFixScan' -ScriptBlock {
+        $script:RepairVolumePostSpotFixScan = Invoke-RepairVolumeScan -StepName 'RepairVolumePostSpotFixScan' -UpdateSummary
+    }
+    $fresh = $script:RepairVolumePostSpotFixScan
+    if ($null -eq $fresh -or $null -eq $fresh.CorruptionDetected -or $null -eq (Get-ScanResult412)) {
+        Warn-Step -Name 'RepairVolumePostSpotFixScan' -Reason 'No definitive result. Offline repair withheld.'
+        return
+    }
+    if ($false -eq $fresh.CorruptionDetected -and $false -eq (Get-ScanResult412)) {
+        $script:Summary.RepairVolumeSpotFixSucceeded = $true
+        Write-Log 'Verified clean filesystem after SpotFix.' 'OK'
+    } elseif ($true -eq $fresh.CorruptionDetected -and $true -eq (Get-ScanResult412) -and !$SundayRepairDate -and $AllowOfflineDiskRepair) {
+        $null = Invoke-Safely -Name 'OfflineDiskRepair' -ScriptBlock { Invoke-RepairVolumeOfflineFix }
+    } else {
+        Add-DetailedResult -Step 'OfflineDiskRepair' -Status 'Skipped' -Message 'Review the post-repair evidence and offline repair permission.'
+    }
+}
+
+function Invoke-SystemVolumeAssessment {
+    Invoke-Safely -Name 'RepairVolumeScan' -ScriptBlock { Invoke-RepairVolumeScan } -WarnOnly | Out-Null
+    $script:Summary.InitialDiskScanStatus = $script:Summary.DiskScanStatus
+    if (!$SundayRepairDate) { return }
+    # Use the fresh result immediately, once. A dirty bit, historical event, or
+    # ScanNeeded result alone never authorizes a repair.
+    if ($true -eq (Get-ScanResult412) -and $AutoRepairOnDetection -and $AllowDiskRepair) {
+        Invoke-DetectedDiskRepairs
+    }
+    $initial = $script:Summary.InitialDiskScanStatus
+    if ($initial -eq 'CorruptionDetected' -and !$script:Summary.RepairVolumeSpotFixSucceeded) {
+        $reason = if (!$script:Summary.SpotFixAttempted) { 'Repair deferred after corruption was detected.' }
+            elseif ($script:Summary.DiskScanStatus -eq 'CorruptionDetected' -and $true -eq $script:RepairVolumeSpotFixResult) { 'Corruption persists after SpotFix.' }
+            else { 'SpotFix failed or a clean follow-up scan could not be confirmed.' }
+        $script:Summary.DiskRepairReviewRequired = $true
+        Warn-Step -Name 'DiskRepairReview' -Reason "$reason Technician review required. No automatic offline repair."
+    } elseif ($initial -in @('Unknown','Failed','Started')) {
+        $script:Summary.DiskRepairReviewRequired = $true
+        Warn-Step -Name 'DiskRepairReview' -Reason 'Initial scan failed or was inconclusive. No repair attempted. Review the volume.'
+    }
+    Write-Log "SUNDAY_DISK_RESULT|Initial=$initial|Attempted=$($script:Summary.SpotFixAttempted)|Final=$($script:Summary.DiskScanStatus)|Verified=$($script:Summary.RepairVolumeSpotFixSucceeded)|Deferred=$($script:Summary.DiskMaintenanceDeferred)|Review=$($script:Summary.DiskRepairReviewRequired)" 'INFO'
+}
+
+# Verify the execution context before importing machine-wide modules or doing work.
+try {
+    if (-not (Test-IsAdministrator)) { throw 'Run Script 08 as Administrator or SYSTEM.' }
+    if (-not [Environment]::Is64BitProcess) { throw 'Run Script 08 with 64-bit Windows PowerShell.' }
+    $MaintenanceFrameworkPath = 'C:\Scripts\Maintenance.Framework.psm1'
+    Import-Module -Name $MaintenanceFrameworkPath -Force -DisableNameChecking -ErrorAction Stop
+    if ($AllowCopilotRemoval) {
+        Import-Module -Name 'C:\Scripts\Maintenance.Copilot.psm1' -Force -DisableNameChecking -ErrorAction Stop
+    }
+    $MaintenanceConfig = Initialize-MaintenanceEnvironment -ScriptRoot 'C:\Scripts' -LogRoot $LogDirectory -ErrorAction Stop
+}
+catch {
+    $script:FailureMessage = $_.Exception.Message
+    $script:FinalStatus = 'Failed'
+    $script:FinalExitCode = 1
+    $script:Summary.StepsFailed = 1
+    Write-Error -Message "Script 08 preflight failed. $script:FailureMessage" -ErrorAction Continue
+    try {
+        Ensure-LogDirectory
+        Add-DetailedResult -Step 'Preflight' -Status 'Failed' -Message $script:FailureMessage
+        $record = New-SystemRepairTelemetryEvent -Status 'Failed' -ExitCode 1 -FailureMessage $script:FailureMessage
+        Save-RepairSnapshot -Event $record
+        if (Get-Command -Name Write-MaintenanceTelemetryLine -CommandType Function -ErrorAction SilentlyContinue) {
+            Write-MaintenanceTelemetryLine -Path $script:TelemetryNdjsonPath -JsonLine ($record | ConvertTo-Json -Depth 12 -Compress)
+        }
+    } catch { Write-Warning "Preflight telemetry unavailable. $($_.Exception.Message)" }
+    exit 1
+}
+
 # Initialize the active runtime log in the staging directory before any
 # execution-path logging occurs. The staging path is outside all TempCleanup targets.
 # Elastic only receives it after publication.
@@ -6819,35 +6034,27 @@ catch {
     Write-Warning "Unable to initialize staged Script 08 logging: $($_.Exception.Message)"
     # Last-resort fallback also stays under ProgramData so Script 08 cleanup
     # cannot remove its own active log.
-    $fallbackRoot = 'C:\ProgramData\Example\Maintenance-Logs\Fallback'
-    if (-not (Test-Path -LiteralPath $fallbackRoot)) {
-        New-Item -Path $fallbackRoot -ItemType Directory -Force | Out-Null
-    }
-    $script:TextLogPath = Join-Path $fallbackRoot ("{0}-08_System_Repair-Fallback-{1}.log" -f $script:ComputerName, $script:TimestampForFile)
+    $script:LogSession = $null
     $script:PublishedTextLogPath = $null
+    $fallbackRoot = 'C:\ProgramData\Compton\Maintenance-Logs\Fallback'
+    try {
+        if (-not (Test-Path -LiteralPath $fallbackRoot)) {
+            $null = New-Item -Path $fallbackRoot -ItemType Directory -Force -ErrorAction Stop
+        }
+        $script:TextLogPath = Join-Path $fallbackRoot ("{0}-08_System_Repair-Fallback-{1}.log" -f $script:ComputerName, $script:TimestampForFile)
+        $null = New-Item -ItemType File -Path $script:TextLogPath -Force -ErrorAction Stop
+        Warn-Step -Name 'LogStaging' -Reason 'Standard log initialization failed. Using the fallback text log.'
+    } catch {
+        $script:FailureMessage = "Unable to initialize either text log. $($_.Exception.Message)"
+        $script:FinalStatus = 'Failed'
+        $script:FinalExitCode = 1
+        $script:Summary.StepsFailed++
+        Write-Error -Message $script:FailureMessage -ErrorAction Continue
+        Write-SystemRepairTelemetry -Status Failed -ExitCode 1 -FailureMessage $script:FailureMessage
+        exit 1
+    }
 }
 
-if (-not (Test-IsAdministrator)) {
-    $script:Summary.StepsFailed++
-    $script:FailureMessage = 'This script must be run as Administrator.'
-    $script:FinalStatus = 'Failed'
-    $script:FinalExitCode = 1
-    try { Ensure-LogDirectory } catch {}
-    try { Write-Log $script:FailureMessage 'ERROR' } catch {}
-    Write-Error $script:FailureMessage
-    Write-SystemRepairTelemetry -Status $script:FinalStatus -ExitCode $script:FinalExitCode -FailureMessage $script:FailureMessage
-    try {
-        Write-Log ("Completed {0}. Status={1}; ExitCode={2}; Warnings={3}; Errors={4}" -f `
-            $script:ScriptName,
-            $script:FinalStatus,
-            $script:FinalExitCode,
-            $script:Summary.Warnings,
-            $script:Summary.StepsFailed) 'ERROR'
-    }
-    catch {}
-    Publish-SystemRepairLog
-    exit $script:FinalExitCode
-}
 
 try {
     Ensure-LogDirectory
@@ -6873,7 +6080,7 @@ try {
         Write-Log 'Detection-first mode is enabled. Approved repairs will run only when corresponding problems are detected.' 'INFO'
     }
     else {
-        Write-Log 'Detection-only mode is enabled. Automatic repair actions are disabled unless their independent opt-in switches are enabled.' 'INFO'
+        Write-Log 'Automatic repair is off. Routine cleanup, DNS flush, Action1 validation and independently requested operations still run.' 'INFO'
     }
     Write-Log "Detailed YAML log will be written to $($script:YamlLogPath)" 'INFO'
 
@@ -6883,13 +6090,16 @@ try {
     Invoke-Safely -Name 'RebootInvestigation' -ScriptBlock { Invoke-SystemRepairRebootInvestigation } -WarnOnly | Out-Null
 
     Invoke-Safely -Name 'Action1AgentValidation' -ScriptBlock { Ensure-Action1Agent } -WarnOnly | Out-Null
+    Invoke-Safely -Name 'InstallerCache' -ScriptBlock { Invoke-CCInstallerMaintenance } -WarnOnly | Out-Null
     Invoke-Safely -Name 'DiskSpaceCheck' -ScriptBlock { Invoke-DiskSpaceCheck } -WarnOnly | Out-Null
     Invoke-Safely -Name 'DiskUsageInventory' -ScriptBlock { Invoke-DiskUsageInventory -TopDirectories 10 } -WarnOnly | Out-Null
     Invoke-Safely -Name 'StorageHealthCheck' -ScriptBlock { Invoke-StorageHealthCheck } -WarnOnly | Out-Null
 
     Invoke-Safely -Name 'PendingRebootCheck' -ScriptBlock {
         $script:PendingRebootBefore = Get-PendingRebootState
-        $script:Summary.PendingRebootDetected = [bool]$script:PendingRebootBefore.AnyPendingReboot
+        if (-not $script:PendingRebootBefore.AssessmentComplete) {
+            Warn-Step -Name 'PendingRebootCheck' -Reason "Incomplete initial reboot checks. $($script:PendingRebootBefore.UnavailableChecks -join ', ')"
+        }
         foreach ($reason in @(Get-PendingRebootReasons -State $script:PendingRebootBefore)) {
             $script:Summary.PendingRebootReasonsBefore.Add($reason) | Out-Null
         }
@@ -6899,7 +6109,7 @@ try {
         if ($script:PendingRebootBefore.AnyPendingReboot) { Warn-Step -Name 'PendingRebootCheck' -Reason 'A pending reboot was detected before maintenance began.' }
     } -WarnOnly | Out-Null
 
-    Invoke-Safely -Name 'RepairVolumeScan' -ScriptBlock { Invoke-RepairVolumeScan } -WarnOnly | Out-Null
+    Invoke-SystemVolumeAssessment
     Invoke-Safely -Name 'DISMDetection' -ScriptBlock { Invoke-DismDetection; $script:Initial412=$script:Dism412 } -WarnOnly | Out-Null
     Invoke-Safely -Name 'SFCDetection' -ScriptBlock { Invoke-SfcDetection } -WarnOnly | Out-Null
     Invoke-Safely -Name 'WmiRepositoryCheck' -ScriptBlock { Invoke-WmiCheck } -WarnOnly | Out-Null
@@ -6913,52 +6123,26 @@ try {
     Invoke-Safely -Name 'DefenderStatusCheck' -ScriptBlock { Invoke-DefenderStatusCheck } -WarnOnly | Out-Null
 
     if ($AutoRepairOnDetection) {
-        if ($script:Summary.DismCorruptionDetected) { Invoke-Safely -Name 'DISMRepair' -ScriptBlock { Invoke-DismRepair } | Out-Null }
-        if ($script:Summary.SfcIntegrityViolations) { Invoke-Safely -Name 'SfcCbsRepairWorkflow' -ScriptBlock { Invoke-SystemFileRepairWorkflow } -WarnOnly | Out-Null }
-        if ($script:Summary.CbsDriverCorruptionDetected -and $script:Summary.SfcIntegrityViolations) { Invoke-Safely -Name 'Tier3HpiaDriverRemediationFromCbs' -ScriptBlock { Invoke-HpiaDriverOnlyRepairFromCbs } -WarnOnly | Out-Null }
-
-        if ($script:Summary.DismCorruptionDetected -or $script:Summary.SfcIntegrityViolations) {
-            Write-Log 'COMPONENT_STORE_POST_REPAIR_VERIFY|Status=Starting|Checks=DISMScanHealth,SFCVerifyOnly' 'INFO'
-            Invoke-Safely -Name 'ComponentStorePostRepairVerification' -ScriptBlock {
-                Invoke-DismDetection
-                $script:Post412=$script:Dism412
-                Invoke-SfcDetection
-            } -WarnOnly | Out-Null
-
-            if ($script:Summary.DismCorruptionDetected -or $script:Summary.SfcIntegrityViolations) {
-                Invoke-Safely -Name 'ComponentStoreEscalation' -ScriptBlock { Invoke-ComponentStoreEscalation } -WarnOnly | Out-Null
-            }
-            else {
-                Write-Log 'COMPONENT_STORE_POST_REPAIR_VERIFY|Status=Clean|EscalationRequired=False' 'OK'
+        Invoke-DetectedComponentRepairs
+        if ($script:Summary.WmiRepositoryInconsistent -and $AllowWmiRepair) {
+            $null = Invoke-Safely -Name 'WMIRepair' -ScriptBlock {
+                if ((Get-SystemRepairDeepFreezeState).State -notin @('Thawed','NotInstalled')) { throw 'WMI repair blocked by protection state.' }
+                Invoke-WmiRepair
             }
         }
-        if ($script:Summary.WmiRepositoryInconsistent -and $AllowWmiRepair) { Invoke-Safely -Name 'WMIRepair' -ScriptBlock { Invoke-WmiRepair } -WarnOnly | Out-Null }
-
-        if ($script:Summary.DiskCorruptionSuspected -and $AllowDiskRepair) {
-            $script:RepairVolumeSpotFixResult = $false
-            Invoke-Safely -Name 'RepairVolumeSpotFix' -ScriptBlock { $script:RepairVolumeSpotFixResult = Invoke-RepairVolumeSpotFix } -WarnOnly | Out-Null
-            if ([bool]$script:RepairVolumeSpotFixResult) {
-                $script:RepairVolumePostSpotFixScan = $null
-                Invoke-Safely -Name 'RepairVolumePostSpotFixScan' -ScriptBlock { $script:RepairVolumePostSpotFixScan = Invoke-RepairVolumeScan -StepName 'RepairVolumePostSpotFixScan' -UpdateSummary:$true } -WarnOnly | Out-Null
-                if ($null -ne $script:RepairVolumePostSpotFixScan -and -not [bool]$script:RepairVolumePostSpotFixScan.CorruptionDetected) { Write-Log 'Repair-Volume post-SpotFix verification scan is clean. Offline disk repair will not be scheduled.' 'OK' }
-            }
-            if ($script:Summary.DiskCorruptionSuspected -and $AllowOfflineDiskRepair) { Invoke-Safely -Name 'OfflineDiskRepair' -ScriptBlock { Invoke-RepairVolumeOfflineFix } -WarnOnly | Out-Null }
-            elseif ($script:Summary.DiskCorruptionSuspected) {
-                Write-Log 'REPAIR_VOLUME_OFFLINE_RECOMMENDED|Reason=Repair-Volume scan still indicates possible file system corruption after SpotFix or SpotFix did not complete. Offline repair additionally requires -AllowDiskRepair -AllowOfflineDiskRepair; Deep Freeze must be verified Thawed with -ConfirmThawedMaintenanceWindow, including repair reboots and verification.' 'WARN'
-                Add-DetailedResult -Step 'OfflineDiskRepair' -Status 'Skipped' -Message 'Offline disk repair skipped because AllowOfflineDiskRepair is disabled, but post-repair scan still indicates possible corruption.'
-            }
-        }
+        # The scheduled assessment already performed its single repair decision.
+        if (!$SundayRepairDate) { Invoke-DetectedDiskRepairs }
     }
 
     if ($script:Summary.DiskCorruptionSuspected -and -not $AllowDiskRepair) {
         Test-SystemRepairDiskOperationAllowed -Operation SpotFix | Out-Null
     }
 
-    if ($AllowNetworkReset) { Invoke-Safely -Name 'NetworkReset' -ScriptBlock { Invoke-NetworkReset } -WarnOnly | Out-Null }
-    if ($AllowIconCacheRebuild) { Invoke-Safely -Name 'IconCacheRebuild' -ScriptBlock { Invoke-IconCacheRebuild } -WarnOnly | Out-Null }
+    if ($AllowNetworkReset) { Invoke-Safely -Name 'NetworkReset' -ScriptBlock { Invoke-NetworkReset } | Out-Null }
+    if ($AllowIconCacheRebuild) { Invoke-Safely -Name 'IconCacheRebuild' -ScriptBlock { Invoke-IconCacheRebuild } | Out-Null }
     if ($AllowCopilotRemoval) { Invoke-Safely -Name 'CopilotDisableAndRemoval' -ScriptBlock { Invoke-CopilotDisableAndRemoval } -WarnOnly | Out-Null }
-    if ($AllowFirewallReset) { Invoke-Safely -Name 'FirewallReset' -ScriptBlock { Invoke-FirewallReset } -WarnOnly | Out-Null }
-    if ($AllowWindowsUpdateReset) { Invoke-Safely -Name 'WindowsUpdateComponentReset' -ScriptBlock { Invoke-WindowsUpdateComponentReset } -WarnOnly | Out-Null }
+    if ($AllowFirewallReset) { Invoke-Safely -Name 'FirewallReset' -ScriptBlock { Invoke-FirewallReset } | Out-Null }
+    if ($AllowWindowsUpdateReset) { Invoke-Safely -Name 'WindowsUpdateComponentReset' -ScriptBlock { Invoke-WindowsUpdateComponentReset } | Out-Null }
     if ($ClearEventLogs) { Invoke-Safely -Name 'EventLogClear' -ScriptBlock { Invoke-EventLogClear } -WarnOnly | Out-Null }
 
     Invoke-Safely -Name 'RollbackRetentionCleanup' -ScriptBlock { Invoke-RollbackRetentionCleanup -RollbackRoot 'C:\Scripts\Rollback' -RetentionDays 7 } -WarnOnly | Out-Null
@@ -6967,46 +6151,9 @@ try {
     Invoke-Safely -Name 'LogArchiveRetention' -ScriptBlock { Invoke-LogArchiveRetention -LogDirectory $LogDirectory } -WarnOnly | Out-Null
 
     $script:DiskSpaceAfter = Get-SystemDriveTelemetry
-    Invoke-Safely -Name 'PendingRebootFinalCheck' -ScriptBlock {
-        $script:PendingRebootAfter = Get-PendingRebootState
-        foreach ($reason in @(Get-PendingRebootReasons -State $script:PendingRebootAfter)) { $script:Summary.PendingRebootReasonsAfter.Add($reason) | Out-Null }
-        if ($script:PendingRebootAfter.AnyPendingReboot) { $script:Summary.PendingRebootDetected = $true }
-    } -WarnOnly | Out-Null
-
+    Complete-RepairStatus
     Show-Summary
     Write-YamlLog
-
-    if ($script:Summary.StepsFailed -gt 0) {
-        $script:FinalStatus = 'Failed'
-        $script:FinalExitCode = 2
-    }
-    elseif ($script:Summary.RebootRequired -or $script:Summary.PendingRebootDetected) {
-        $script:FinalStatus = 'SuccessRebootRequired'
-        $script:FinalExitCode = 3010
-    }
-    elseif ($script:Summary.Warnings -gt 0) {
-        $script:FinalStatus = 'SuccessWithWarnings'
-        $script:FinalExitCode = 0
-    }
-    else {
-        $script:FinalStatus = 'Success'
-        $script:FinalExitCode = 0
-    }
-
-    if ($AutoRebootIfNeeded -and ($script:Summary.RebootRequired -or $script:Summary.PendingRebootDetected)) {
-        $rebootProtection = Get-SystemRepairDeepFreezeState
-        if ($rebootProtection.State -eq 'NotInstalled' -or
-            ($rebootProtection.State -eq 'Thawed' -and $ConfirmThawedMaintenanceWindow)) {
-            Invoke-RebootIfNeeded -DelaySeconds $AutoRebootDelaySeconds
-            $script:FinalStatus = 'SuccessRebootInitiated'
-            $script:FinalExitCode = 3010
-        }
-        else {
-            Warn-Step -Name 'DeepFreezeRebootGuard' -Reason "Script-owned automatic reboot deferred: DeepFreezeState=$($rebootProtection.State)."
-            if ($script:FinalExitCode -eq 0) { $script:FinalStatus = 'SuccessWithWarnings' }
-        }
-        Write-YamlLog
-    }
 }
 catch {
     $script:FailureMessage = $_.Exception.Message

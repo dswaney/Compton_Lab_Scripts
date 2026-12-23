@@ -1,16 +1,16 @@
-CURRENT PUBLIC PACKAGE NOTES — 2026-11-02
-Runtime Watch-RebootRecovery.ps1: 1.5.4. Read the root README first.
-Configured credentials are blank in this public package. Configure only in a
-restricted private deployment copy; never commit a DFC password/enrollment token.
-AutomaticFreezeAfterVerifiedRepair is TRUE in the supplied runtime: verified
-recovery may request one final frozen restart, in addition to the bounded thaw
-and optional repair restart. Older text below describing a mandatory thawed end
-state or a two-restart total is superseded by this note and the current code.
-Review production script hash pins explicitly; public sanitization changes bytes.
-Configure-RecoveryShare.py is referenced in supplied notes but was NOT included.
-New-RebootRecoveryShare.ps1 is the supplied Windows share setup helper.
-The root RepairScreen.psm1 carries newer version metadata than this folder copy.
-Offline tests and old validation text do not establish live Windows validation.
+PUBLIC REFERENCE | 23 December 2026
+Watch-RebootRecovery 1.5.10   Show-RecoveryNotice 1.5.5   RepairScreen 1.5.4
+
+The three runtime files here match the files at the repository root. Keep them
+together. Only the root copies are part of the managed deployment manifest.
+The watchdog checks the deployment manifest for the current script hashes.
+Treat the older hash lists and version numbers in the notes below as historical.
+The recovery share, domain and accounts are examples. The Deep Freeze credential
+is empty. Configure private settings outside Git and regenerate the manifest
+from reviewed deployment bytes before testing. Restrict writes to the share.
+AutomaticFreezeAfterVerifiedRepair is enabled in the reference settings.
+Recovery can request a thaw and a final frozen restart. Test in an isolated lab.
+The historical tests below do not establish behavior on a live workstation.
 
 --- Supplied historical instructions follow ---
 
@@ -87,15 +87,15 @@ manifest updater and tests; catalog consistency and exact 00 hash approval.
 new deployment function parses separately. No Windows/DFC/SMB live tests here.
 
 SERVER SETUP (Linux server only; no Python required on endpoints)
-Copy Configure-RecoveryShare.py to /home/dswaney on 10.2.12.4, then:
-  sudo python3 /home/dswaney/Configure-RecoveryShare.py
+Copy Configure-RecoveryShare.py to /home/ExampleOperator on 192.0.2.4, then:
+  sudo python3 /home/ExampleOperator/Configure-RecoveryShare.py
 The script finds exactly one existing share section under /etc/samba/*.conf,
 backs it up plus root/pilot ACLs under /root/recovery-share-backup-*, changes
 only that share, validates testparm and reloads Samba without a service restart.
 
 Root Domain Computers permission is write/traverse without listing. Sticky bit
 blocks deleting/renaming folders owned by other accounts. Default child ACLs
-allow creator owner plus dswaney and Domain Admins, with no broad computer
+allow creator owner plus ExampleOperator and Domain Admins, with no broad computer
 group grant. Administrators can use sudo on Linux for root-level cleanup.
 Existing child contents and permissions are not recursively rewritten.
 A name squatter can deny service by reserving another computer's folder name,

@@ -1,10 +1,13 @@
 ﻿# TechConsoleForcePatch: 1.0.0
 # =====================================================================
 # ScriptName: 06_Weekend_Windows_Updates.ps1
-# ScriptVersion: 2.3.7
+# ScriptVersion: 2.3.8
 # Deep Freeze: check live status, and protection drivers.
-# LastUpdated: 2026-12-15
-# Changes: verified module repair and structured failure diagnostics.
+# LastUpdated: 2026-12-18
+# Changes: v2.3.8 verifies Deep Freeze before work, preserves managed policies
+#          during optional cache reset, fixes installer-busy matching, and
+#          reports incomplete scans, update results and restart outcomes.
+# Previous: v2.3.7 verified module repair and structured failure diagnostics.
 # Previous: v2.3.1 targets offered KB5121794 and logs wave decisions and outcomes.
 # Previous: v2.2.0 gates 26H2 offers by hostname and Sunday rollout wave.
 # Previous: v2.1.14 waits for MSI availability, retries confirmed installer-busy
@@ -33,6 +36,12 @@
 #          -AllowReboot permits a manual restart on any day. -NoReboot suppresses it.
 #          This script performs one update pass; it does not resume itself.
 #          Keep Deep Freeze thawed through installation and restart.
+#          Neither -Force nor -NoReboot bypasses a frozen or unknown state.
+#          -ResetWUComponentsFirst requires idle servicing and no pending reboot.
+#          Exit 0 = completed (inspect remaining updates), 1 = preflight failed,
+#          2 = execution/verification failed, 3 = update failures, 4 = local
+#          reporting failure, 3010 = restart required, requested or deferred.
+#          A restart uses a separate intent event followed by one execution result.
 # =====================================================================
 
 [CmdletBinding()]
@@ -43,9 +52,8 @@ param(
     [switch]$AllowReboot,
     [switch]$NoReboot,
     [ValidateRange(30,3600)][int]$RebootDelaySeconds = 60,
-    [int]$OperationTimeoutSeconds = 1800,
-    [string]$LogFolder = "$env:SystemDrive\Logs"
-,
+    [ValidateRange(1,2147483647)][int]$OperationTimeoutSeconds = 1800,
+    [string]$LogFolder = "$env:SystemDrive\Logs",
     [switch]$Force
 )
 
@@ -53,7 +61,7 @@ $ErrorActionPreference = 'Stop'
 if ($AllowReboot -and $NoReboot) { throw '-AllowReboot and -NoReboot cannot be combined.' }
 
 $script:ScriptName       = '06_Weekend_Windows_Updates.ps1'
-$script:ScriptVersion    = '2.3.7'
+$script:ScriptVersion    = '2.3.8'
 $script:RunId            = [guid]::NewGuid().Guid
 $script:RunStart         = Get-Date
 $script:ComputerName     = $env:COMPUTERNAME
@@ -75,7 +83,13 @@ $script:FailureMessage   = $null
 $script:RebootInitiated  = $false
 $script:RebootRequested = $false
 $script:ShutdownExitCode = $null
-$requestReboot = $false
+$script:FreezeState      = 'Unchecked'
+$script:FreezeNote       = $null
+$script:InstallComplete  = $false
+$script:ReportingErrors  = @()
+$script:TextWriteFailed  = $false
+$script:QueuedScan       = ($env:COMPTON_SCAN414 -match '^[0-9a-f]{32}$')
+$script:RebootOutcome    = 'NotRequested'
 $script:RebootBefore     = $null
 $script:RebootAfter      = $null
 $script:ModuleVersion    = $null
@@ -101,23 +115,11 @@ $script:ResetResult      = [ordered]@{
     FolderFailures = @()
     RegistryKeysRemoved = @()
     RegistryFailures = @()
+    PolicyPreserved = $true
+    StagedPaths = @()
+    ResetErrors = @()
 }
 
-# Load the shared framework from the same directory as this script.
-$MaintenanceFrameworkPath = 'C:\Scripts\Maintenance.Framework.psm1'
-Import-Module -Name $MaintenanceFrameworkPath -Force -DisableNameChecking -ErrorAction Stop
-$MaintenanceConfig = Initialize-MaintenanceEnvironment -ScriptRoot 'C:\Scripts' -LogRoot $LogFolder
-
-$requiredFrameworkVersion = [version]'2.4.0'
-$currentFrameworkVersion = [version](Get-MaintenanceFrameworkVersion)
-
-if ($currentFrameworkVersion -lt $requiredFrameworkVersion) {
-    throw "Script 06 requires Maintenance.Framework.psm1 version $requiredFrameworkVersion or newer. Installed version: $currentFrameworkVersion"
-}
-
-
-# Normalizes either a PowerShell array or a generic .NET collection into a
-# plain PowerShell Object[] for Windows PowerShell 5.1 compatibility.
 # Phase 4.10. Observation only. Never schedule a repair from this function.
 function Get-CCFilesystem410 {
     param([switch]$History)
@@ -165,6 +167,7 @@ function Get-CCFilesystem410 {
     return $s
 }
 
+# Normalize generic .NET collections for Windows PowerShell 5.1.
 function ConvertTo-NormalArray {
     [CmdletBinding()]
     param(
@@ -197,7 +200,12 @@ function Write-ImmediateRuntimeLog {
             Add-Content -LiteralPath $script:RuntimeLogPath -Value $Line -Encoding UTF8
         }
     }
-    catch {}
+    catch {
+        if (-not $script:TextWriteFailed) {
+            $script:TextWriteFailed = $true
+            Write-Warning "Unable to append to the staged text log. $($_.Exception.Message)"
+        }
+    }
 }
 
 function Write-Log {
@@ -248,17 +256,9 @@ function Test-IsAdministrator {
 function ConvertTo-YamlSafeValue {
     param([AllowNull()][object]$Value)
 
+    # JSON strings are valid YAML scalars, including paths, quotes and controls.
     if ($null -eq $Value) { return 'null' }
-    if ($Value -is [bool]) { return $Value.ToString().ToLowerInvariant() }
-    if ($Value -is [int] -or $Value -is [long] -or $Value -is [double] -or $Value -is [decimal]) {
-        return [string]$Value
-    }
-
-    $text = [string]$Value
-    $text = $text -replace "`r", ' '
-    $text = $text -replace "`n", ' '
-    $text = $text -replace '"', '\"'
-    return '"' + $text + '"'
+    return (ConvertTo-Json -InputObject $Value -Compress -Depth 3 -ErrorAction Stop)
 }
 
 function Initialize-Logging {
@@ -332,51 +332,51 @@ function Get-LastSuccessfulUpdate {
 }
 
 function Get-PendingRebootState {
-    $reasons = New-Object System.Collections.Generic.List[string]
-
-    $checks = @(
+    $reasons = @()
+    $unavailable = @()
+    foreach ($check in @(
         @{ Path='HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending'; Reason='ComponentBasedServicing' },
-        @{ Path='HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired'; Reason='WindowsUpdate' },
-        @{ Path='HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager'; Name='PendingFileRenameOperations'; Reason='PendingFileRenameOperations' },
-        @{ Path='HKLM:\SOFTWARE\Microsoft\Updates'; Name='UpdateExeVolatile'; Reason='UpdateExeVolatile' }
-    )
-
-    foreach ($check in $checks) {
+        @{ Path='HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired'; Reason='WindowsUpdate' }
+    )) {
         try {
-            if ($check.ContainsKey('Name')) {
-                $value = (Get-ItemProperty -LiteralPath $check.Path -Name $check.Name -ErrorAction SilentlyContinue).($check.Name)
-                if ($null -ne $value -and "$value" -ne '' -and "$value" -ne '0') {
-                    $reasons.Add($check.Reason) | Out-Null
-                }
-            }
-            elseif (Test-Path -LiteralPath $check.Path) {
-                $reasons.Add($check.Reason) | Out-Null
-            }
-        }
-        catch {}
+            if (Test-Path -LiteralPath $check.Path -ErrorAction Stop) { $reasons += $check.Reason }
+        } catch { $unavailable += $check.Reason }
     }
-
     try {
-        if (Get-Command -Name Get-WURebootStatus -ErrorAction SilentlyContinue) {
-            if ([bool](Get-WURebootStatus -Silent -ErrorAction SilentlyContinue)) {
-                $reasons.Add('PSWindowsUpdate') | Out-Null
-            }
+        $key = Get-Item -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager' -ErrorAction Stop
+        foreach ($name in 'PendingFileRenameOperations','PendingFileRenameOperations2') {
+            $pending = @($key.GetValue($name) | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+            if ($pending.Count) { $reasons += $name }
         }
-    }
-    catch {}
-
+    } catch { $unavailable += 'SessionManager' }
     try {
-        $sysInfo = New-Object -ComObject Microsoft.Update.SystemInfo
-        if ([bool]$sysInfo.RebootRequired) {
-            $reasons.Add('Microsoft.Update.SystemInfo') | Out-Null
+        $path = 'HKLM:\SOFTWARE\Microsoft\Updates'
+        if (Test-Path -LiteralPath $path -ErrorAction Stop) {
+            $key = Get-Item -LiteralPath $path -ErrorAction Stop
+            if ([int]$key.GetValue('UpdateExeVolatile',0) -ne 0) { $reasons += 'UpdateExeVolatile' }
         }
-    }
-    catch {}
+    } catch { $unavailable += 'UpdateExeVolatile' }
 
-    $unique = @($reasons | Sort-Object -Unique)
+    # The optional module check must not autoload a module after a failed preflight.
+    if ($script:WUModulePath -and (Get-Command -Name Get-WURebootStatus -Module PSWindowsUpdate -ListImported -ErrorAction SilentlyContinue)) {
+        try {
+            $answer = Get-WURebootStatus -Silent -ErrorAction Stop
+            if ($answer -is [bool] -and $answer) { $reasons += 'PSWindowsUpdate' }
+        } catch { Write-Log "Optional module restart check failed. $($_.Exception.Message)" 'WARN' }
+    }
+    try {
+        $sysInfo = New-Object -ComObject Microsoft.Update.SystemInfo -ErrorAction Stop
+        $required = $sysInfo.RebootRequired
+        if ($required -isnot [bool]) { throw 'No valid restart flag.' }
+        if ($required) { $reasons += 'Microsoft.Update.SystemInfo' }
+    } catch { $unavailable += 'Microsoft.Update.SystemInfo' }
+
+    if ($unavailable.Count) { Write-Log ("Restart checks unavailable: " + ($unavailable -join ', ')) 'WARN' }
     return [pscustomobject]@{
-        Required = ($unique.Count -gt 0)
-        Reasons = $unique
+        Required = $(if ($reasons.Count) { $true } elseif ($unavailable.Count) { $null } else { $false })
+        Reasons = [string[]]$reasons
+        AssessmentComplete = ($unavailable.Count -eq 0)
+        UnavailableChecks = [string[]]$unavailable
     }
 }
 
@@ -389,7 +389,7 @@ $script:WUInitialError=$null
 function Get-LabWUFailure($Record) {
     $msg=$Record.Exception.Message
     $class=switch -Regex ($msg) {
-        'DFC=1\)' {'Frozen';break}
+        'Deep Freeze Frozen\b|DFC=1\)' {'Frozen';break}
         'DFC is unavailable' {'DfcMissing';break}
         'Deep Freeze|DFC=' {'FreezeCheckUnknown';break}
         'NuGet' {'NuGet';break}
@@ -403,7 +403,10 @@ function Get-LabWUFailure($Record) {
       ErrorId=$Record.FullyQualifiedErrorId;Stack=[string]$Record.ScriptStackTrace}
 }
 function Import-LabVerifiedWU {
-    $m=Get-Module -ListAvailable -Name PSWindowsUpdate | Where-Object { $_.ModuleBase -like "$env:ProgramFiles\WindowsPowerShell\Modules\PSWindowsUpdate\*" } | Sort-Object Version -Descending | Select-Object -First 1
+    $root = [IO.Path]::GetFullPath("$env:ProgramFiles\WindowsPowerShell\Modules\PSWindowsUpdate")
+    $m = Get-Module -ListAvailable -Name PSWindowsUpdate | Where-Object {
+        $_.ModuleBase -eq $root -or (Split-Path -Parent $_.ModuleBase) -eq $root
+    } | Sort-Object Version -Descending | Select-Object -First 1
     if(!$m){throw 'Machine-wide PSWindowsUpdate manifest unavailable'}
     $manifest=Join-Path $m.ModuleBase 'PSWindowsUpdate.psd1'
     $dll=Join-Path $m.ModuleBase 'PSWindowsUpdate.dll'
@@ -411,8 +414,8 @@ function Import-LabVerifiedWU {
     $null=Test-ModuleManifest -Path $manifest -ErrorAction Stop
     Import-Module -Name $manifest -Global -Force -ErrorAction Stop
     foreach($name in 'Get-WindowsUpdate','Install-WindowsUpdate'){
-        $cmd=Get-Command $name -Module PSWindowsUpdate -ErrorAction Stop | Select-Object -First 1
-        if(!$cmd){throw "Missing PSWindowsUpdate command $name"}
+        $cmd=Get-Command $name -Module PSWindowsUpdate -ListImported -ErrorAction Stop | Select-Object -First 1
+        if(!$cmd -or $cmd.Module.ModuleBase -ne $m.ModuleBase){throw "Missing PSWindowsUpdate command $name"}
     }
     $script:WUModulePath=$manifest
     $script:ModuleVersion=$m.Version.ToString()
@@ -433,6 +436,7 @@ function Ensure-PSWindowsUpdate {
     if($repo.SourceLocation.TrimEnd('/') -ne 'https://www.powershellgallery.com/api/v2'){throw 'Unexpected PSGallery source'}
     $last=Get-Module -Name PSWindowsUpdate -ListAvailable | Sort-Object Version -Descending | Select-Object -First 1
     if($last -and $last.Version -gt [version]'2.2.1.5'){throw 'Newer PSWindowsUpdate detected. Automatic downgrade refused.'}
+    Assert-UpdateWorkAllowed
     [Net.ServicePointManager]::SecurityProtocol=[Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
     $script:WURepair='NuGetValidation'
     if(!(Get-PackageProvider -Name NuGet -ListAvailable -ErrorAction SilentlyContinue | Where-Object { [version]$_.Version -ge [version]'2.8.5.201' })){
@@ -440,9 +444,11 @@ function Ensure-PSWindowsUpdate {
     }
     Import-PackageProvider -Name NuGet -MinimumVersion 2.8.5.201 -Force -ErrorAction Stop | Out-Null
     $script:WURepair='Installing'
+    Assert-UpdateWorkAllowed
     Install-Module -Repository PSGallery -Name PSWindowsUpdate -RequiredVersion 2.2.1.5 -Scope AllUsers -Force -Confirm:$false -ErrorAction Stop
     $script:WURepair='Revalidating'
     Import-LabVerifiedWU
+    if ([version]$script:ModuleVersion -ne [version]'2.2.1.5') { throw 'PSWindowsUpdate repair could not verify the requested version.' }
     $script:WURepair='Verified'
 }
 function Convert-WUItem {
@@ -573,13 +579,21 @@ function Convert-WUItem {
         $category = $null
     }
 
-    # If a KB-style property is still just a non-KB artifact, discard it.
-    if (
-        -not [string]::IsNullOrWhiteSpace($kb) -and
-        $kb -notmatch '(?i)\bKB\d+\b'
-    ) {
-        $kb = $null
+    # WUA supplies numeric KBArticleIDs. PSWindowsUpdate typically prefixes "KB".
+    $kbNumbers = @([regex]::Matches([string]$kb,'(?i)(?<![\w.])(?:KB\s*)?(\d{4,10})(?![\w.])') |
+        ForEach-Object { 'KB' + $_.Groups[1].Value } | Sort-Object -Unique)
+    if (-not $kbNumbers.Count) {
+        $kbNumbers = @([regex]::Matches([string]$title,'(?i)\bKB(\d{4,10})\b') |
+            ForEach-Object { 'KB' + $_.Groups[1].Value } | Sort-Object -Unique)
     }
+    $kb = if ($kbNumbers.Count) { $kbNumbers -join ', ' }
+    $id = $null
+    try { $id = [string]$Item.Identity.UpdateID } catch {}
+    if (-not $id) { $id = Get-FirstPropertyValue -Names @('UpdateId') }
+    $guid = [guid]::Empty
+    if ([guid]::TryParse([string]$id,[ref]$guid) -and $guid -ne [guid]::Empty) {
+        $id = $guid.ToString('D')
+    } else { $id = $null }
 
     if ([string]::IsNullOrWhiteSpace($title) -and [string]::IsNullOrWhiteSpace($kb)) {
         return $null
@@ -587,7 +601,7 @@ function Convert-WUItem {
 
     return [pscustomobject]@{
         Severity = $(try { [string]$Item.MsrcSeverity } catch { $null })
-        UpdateId = $(try { [string]$Item.Identity.UpdateID } catch { $null })
+        UpdateId = $id
         Phase = $Phase
         Title = $title
         KB = $kb
@@ -604,6 +618,7 @@ $script:P4AfterOK=$false
 function Get-AvailableUpdateSnapshot {
     param([Parameter(Mandatory)][string]$Phase)
 
+    Assert-UpdateWorkAllowed
     Write-Log "Scanning for available updates ($Phase)..." 'INFO'
     $items = @()
 
@@ -622,7 +637,7 @@ function Get-AvailableUpdateSnapshot {
             } catch {
                 $cause=$_.Exception.GetBaseException()
                 $hr=$cause.HResult.ToString('X8')
-                if ($env:EXAMPLE_SCAN414 -notmatch '^[0-9a-f]{32}$' -or $attempt414 -ge 2 -or
+                if ($env:COMPTON_SCAN414 -notmatch '^[0-9a-f]{32}$' -or $attempt414 -ge 2 -or
                     ($cause -isnot [TimeoutException] -and $hr -notin '80072EE2','80072EE7','80072EFD','80072EFE','8024402C','8024401C')) {throw}
                 $pause=$delays[$attempt414]
                 $future=(Get-Date).AddSeconds($pause)
@@ -630,30 +645,32 @@ function Get-AvailableUpdateSnapshot {
                 Write-Log "SCAN_RETRY414 $Phase $hr waiting $pause seconds" 'WARN'
                 Start-Sleep -Seconds $pause
                 $now414=Get-Date
-                if ($now414.DayOfWeek -ne 'Sunday' -or $now414.TimeOfDay -ge [timespan]'20:45:00'){throw}
-                $policy414=Get-MaintenancePolicy -Path 'C:\Scripts\Maintenance.Policy.json' -ErrorAction Stop
-                if (!(Test-MaintenanceWindow -ScriptName '06_Weekend_Windows_Updates.ps1' -Policy $policy414).Allowed){throw}
+                Assert-UpdateWorkAllowed
                 try {
-                    $path414=Join-Path ([Environment]::GetFolderPath('ProgramFiles')) ('ExampleMaintenanceQueue\'+$now414.ToString('yyyy-MM-dd')+'\'+$env:EXAMPLE_SCAN414+'.retry')
+                    $path414=Join-Path ([Environment]::GetFolderPath('ProgramFiles')) ('ComptonMaintenanceQueue\'+$now414.ToString('yyyy-MM-dd')+'\'+$env:COMPTON_SCAN414+'.retry')
                     [IO.File]::AppendAllText($path414,($Phase+' '+$hr+' '+[datetime]::UtcNow.ToString('o')+[Environment]::NewLine))
                 }catch{Write-Log 'Retry reporting unavailable' 'WARN'}
             }
         }
         if ([int]$search.ResultCode -ne 2) { throw "Microsoft Update scan result: $($search.ResultCode)" }
-        $results = @(for ($i = 0; $i -lt $search.Updates.Count; $i++) { $search.Updates.Item($i) })
-        foreach ($item in $results) {
+        if ($null -eq $search.Updates -or $null -eq $search.Updates.Count) {
+            throw "Microsoft Update returned no collection for the $Phase scan."
+        }
+        $expected = [int]$search.Updates.Count
+        if ($expected -lt 0) { throw "Invalid update count in the $Phase scan." }
+        for ($i = 0; $i -lt $expected; $i++) {
+            $item = $search.Updates.Item($i)
             $converted = Convert-WUItem -Item $item -Phase $Phase
-            if ($converted) {
-                try {
-                    $kind=switch ([int]$item.Type) {1 {'Software'} 2 {'Driver'} default {'Unknown'}}
-                    $converted | Add-Member -Force -NotePropertyName P4Kind -NotePropertyValue $kind
-                    if ($kind -eq 'Driver') {
-                        $converted | Add-Member -Force -NotePropertyName P4DriverModel -NotePropertyValue ([string]$item.DriverModel)
-                        $converted | Add-Member -Force -NotePropertyName P4DriverDate -NotePropertyValue (([datetime]$item.DriverVerDate).ToString('yyyy-MM-dd'))
-                    }
-                } catch {}
-                $items += $converted
-            }
+            if (-not $converted) { throw "Incomplete $Phase scan. Cannot identify update at position $i." }
+            try {
+                $kind=switch ([int]$item.Type) {1 {'Software'} 2 {'Driver'} default {'Unknown'}}
+                $converted | Add-Member -Force -NotePropertyName P4Kind -NotePropertyValue $kind
+                if ($kind -eq 'Driver') {
+                    $converted | Add-Member -Force -NotePropertyName P4DriverModel -NotePropertyValue ([string]$item.DriverModel)
+                    $converted | Add-Member -Force -NotePropertyName P4DriverDate -NotePropertyValue (([datetime]$item.DriverVerDate).ToString('yyyy-MM-dd'))
+                }
+            } catch {}
+            $items += $converted
         }
 
         Write-Log "Available updates found during $Phase scan: $($items.Count)" 'INFO'
@@ -666,76 +683,284 @@ function Get-AvailableUpdateSnapshot {
     return (ConvertTo-NormalArray -InputObject $items)
 }
 
-function Reset-WUComponentsSafe {
-    Write-Log 'Resetting Windows Update components...' 'INFO'
-    $services = @('wuauserv','bits','cryptsvc','msiserver')
-
-    foreach ($serviceName in $services) {
-        try {
-            $service = Get-Service -Name $serviceName -ErrorAction Stop
-            if ($service.Status -ne 'Stopped') {
-                Stop-Service -Name $serviceName -Force -ErrorAction Stop
-            }
-            $script:ResetResult.ServicesStopped += $serviceName
-        }
-        catch {
-            $script:ResetResult.ServiceFailures += "Stop ${serviceName}: $($_.Exception.Message)"
-            Write-Log "Failed to stop ${serviceName}: $($_.Exception.Message)" 'WARN'
+function Assert-PlainDirectoryTree {
+    param([Parameter(Mandatory)][string]$Path)
+    $root = Get-Item -LiteralPath $Path -Force -ErrorAction Stop
+    if (-not $root.PSIsContainer) { throw "Expected a folder at $Path." }
+    for ($dir=$root; $null -ne $dir; $dir=$dir.Parent) {
+        if ($dir.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "Blocked linked path $Path." }
+    }
+    $queue = New-Object System.Collections.Stack
+    $queue.Push($root)
+    [long]$bytes = 0
+    [long]$count = 0
+    while ($queue.Count) {
+        $dir = $queue.Pop()
+        $dir.Refresh()
+        if (-not $dir.Exists -or ($dir.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw "Folder changed at $dir." }
+        foreach ($entry in $dir.EnumerateFileSystemInfos()) {
+            if ($entry.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "Blocked link $($entry.FullName)." }
+            if ($entry -is [IO.DirectoryInfo]) { $queue.Push($entry) }
+            else { $count++; $bytes += $entry.Length }
         }
     }
+    return [pscustomobject]@{Files=$count; Bytes=$bytes}
+}
 
-    Start-Sleep -Seconds 3
+function Remove-CheckedDirectoryTree {
+    param([Parameter(Mandatory)][string]$Path)
+    # Remove only individual files and empty directories. Never descend through links.
+    $dir = Get-Item -LiteralPath $Path -Force -ErrorAction Stop
+    if (-not $dir.PSIsContainer -or ($dir.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw "Unsafe folder $Path." }
+    foreach ($entry in $dir.EnumerateFileSystemInfos()) {
+        if ($entry.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "Blocked link $($entry.FullName)." }
+        if ($entry -is [IO.DirectoryInfo]) { Remove-CheckedDirectoryTree -Path $entry.FullName }
+        else { $entry.Delete() }
+    }
+    $dir.Delete($false)
+}
 
-    $registryKeys = @(
-        'HKLM\SOFTWARE\Microsoft\WindowsUpdate\UpdatePolicy',
-        'HKLM\SOFTWARE\Microsoft\PolicyManager\current\device\Update'
+function Get-ServiceStateSafe {
+    param(
+        [Parameter(Mandatory)][string]$Name
     )
 
-    foreach ($key in $registryKeys) {
-        try {
-            $psPath = 'Registry::' + $key
-            if (Test-Path -LiteralPath $psPath) {
-                & reg.exe delete $key /f | Out-Null
-                if ($LASTEXITCODE -eq 0) {
-                    $script:ResetResult.RegistryKeysRemoved += $key
-                }
-                else {
-                    throw "reg.exe returned $LASTEXITCODE"
+    try {
+        $svc = Get-Service -Name $Name -ErrorAction Stop
+        return [PSCustomObject]@{
+            Name        = $svc.Name
+            DisplayName = $svc.DisplayName
+            Status      = [string]$svc.Status
+            StartType   = [string]$svc.StartType
+            Exists      = $true
+            Error       = $null
+        }
+    }
+    catch {
+        return [PSCustomObject]@{
+            Name        = $Name
+            DisplayName = $null
+            Status      = 'Unavailable'
+            Exists      = $false
+            Error       = $_.Exception.Message
+        }
+    }
+}
+
+function Wait-ServiceStateSafe {
+    param(
+        [Parameter(Mandatory)][string]$Name,
+        [Parameter(Mandatory)][ValidateSet('Running','Stopped')][string]$DesiredStatus,
+        [int]$TimeoutSeconds = 30
+    )
+
+    $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
+
+    do {
+        $state = Get-ServiceStateSafe -Name $Name
+        if (-not $state.Exists) {
+            return $state
+        }
+
+        if ($state.Status -eq $DesiredStatus) {
+            return $state
+        }
+
+        Start-Sleep -Seconds 1
+    } while ((Get-Date) -lt $deadline)
+
+    return Get-ServiceStateSafe -Name $Name
+}
+
+function Set-RepairServiceState {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string]$Name,
+        [ValidateSet('Stopped','Running')][string]$DesiredStatus
+    )
+    $current = Get-ServiceStateSafe -Name $Name
+    if (-not $current.Exists) { throw "Cannot read $Name. $($current.Error)" }
+    if ($current.Status -eq $DesiredStatus) { return }
+    if ($DesiredStatus -eq 'Running' -and $current.Status -eq 'StopPending') {
+        $current = Wait-ServiceStateSafe -Name $Name -DesiredStatus Stopped -TimeoutSeconds 45
+    }
+    if ($current.Status -eq 'StartPending' -and $DesiredStatus -eq 'Running') {
+        $current = Wait-ServiceStateSafe -Name $Name -DesiredStatus Running -TimeoutSeconds 45
+        if ($current.Status -eq 'Running') { return }
+    }
+    if ($current.Status -notin @('Stopped','Running')) { throw "$Name is $($current.Status)." }
+    if ($current.Status -eq $DesiredStatus) { return }
+    $verb = if ($DesiredStatus -eq 'Stopped') { 'stop' } else { 'start' }
+    # Request a normal transition. Only the sc.exe we started has a timeout.
+    $client = Start-Process -FilePath "$env:SystemRoot\System32\sc.exe" -ArgumentList @($verb,$Name) -WindowStyle Hidden -PassThru -ErrorAction Stop
+    try {
+        $null = $client.Handle
+        if (-not $client.WaitForExit(15000)) {
+            if (-not $client.HasExited) { $client.Kill() }
+            throw "Timed out requesting $verb for $Name."
+        }
+        $client.Refresh()
+        $code = $client.ExitCode
+        if ($null -eq $code -or ($code -ne 0 -and
+            -not ($verb -eq 'start' -and $code -eq 1056) -and
+            -not ($verb -eq 'stop' -and $code -eq 1062))) {
+            throw "sc.exe $verb $Name returned $code."
+        }
+    } finally { $client.Dispose() }
+    $result = Wait-ServiceStateSafe -Name $Name -DesiredStatus $DesiredStatus -TimeoutSeconds 45
+    if (-not $result.Exists -or $result.Status -ne $DesiredStatus) {
+        throw "Expected $Name to be $DesiredStatus. Observed $($result.Status)."
+    }
+}
+
+function Assert-UpdateResetSafe {
+    param([string[]]$RequireStopped)
+    Assert-UpdateWorkAllowed
+    if (Test-WindowsInstallerBusy) { throw 'The Windows Installer is busy. Reset deferred.' }
+    $busy = @(Get-Process -ErrorAction Stop | Where-Object {
+        $_.ProcessName -in @('TiWorker','dism','DismHost','msiexec','MoUsoCoreWorker','SetupHost','WUSA','sfc')
+    })
+    if ($busy.Count) { throw "Servicing processes still present. Retry later. $($busy.ProcessName -join ', ')" }
+    foreach ($svc in $RequireStopped) {
+        $observed = Get-ServiceStateSafe -Name $svc
+        if (-not $observed.Exists -or $observed.Status -ne 'Stopped') {
+            throw "Update cache left in place. Cannot confirm $svc stopped."
+        }
+    }
+}
+
+function Move-RepairCache {
+    param([string]$From,[string]$To)
+    # Same-volume directory rename. Directory.Move will never replace an existing destination.
+    $paths = $ExecutionContext.SessionState.Path
+    [IO.Directory]::Move($paths.GetUnresolvedProviderPathFromPSPath($From), $paths.GetUnresolvedProviderPathFromPSPath($To))
+}
+
+function Reset-WUComponentsSafe {
+    if (-not $ResetWUComponentsFirst) { throw 'Update reset was not requested.' }
+    Write-Log 'Preparing a guarded component reset. Managed update policies will remain in place.' 'INFO'
+    if (-not [Environment]::Is64BitProcess -or $env:SystemRoot -ine 'C:\Windows') {
+        throw 'Update reset requires native 64-bit PowerShell and the expected Windows path.'
+    }
+    $services = @('wuauserv','bits','msiserver','cryptsvc')
+    $paths = @('C:\Windows\SoftwareDistribution','C:\Windows\System32\catroot2')
+    $before = [ordered]@{}
+    $after = [ordered]@{}
+    $touched = @()
+    $staged = @()
+    $errorsFound = @()
+    $committed = $false
+    $phase = 'Preflight'
+    $result = $script:ResetResult
+    $suffix = '.reset-' + [guid]::NewGuid().ToString('N')
+    try {
+        $reboot = Get-PendingRebootState
+        if ($true -ne $reboot.AssessmentComplete -or $false -ne $reboot.Required) {
+            throw 'Reset deferred because a reboot is pending or the restart checks are incomplete.'
+        }
+        if (Test-Path -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\PackagesPending' -ErrorAction Stop) {
+            throw 'Pending servicing packages prevent a cache reset.'
+        }
+        Assert-UpdateResetSafe
+        $phase = 'Services'
+        foreach ($svc in $services) {
+            $state = Get-ServiceStateSafe -Name $svc
+            if (-not $state.Exists -or $state.Status -notin @('Running','Stopped')) { throw "Cannot establish initial state for $svc. $($state.Error)" }
+            if ($state.Status -eq 'Running' -and $state.StartType -notin @('Automatic','Manual')) {
+                throw "Unable to safely restore $svc with start type $($state.StartType)."
+            }
+            $before[$svc] = $state.Status
+        }
+        foreach ($svc in $services) {
+            if ($before[$svc] -eq 'Running') {
+                # Track before the request in case the transition succeeds after a timeout.
+                $touched = @($svc) + $touched
+                Set-RepairServiceState -Name $svc -DesiredStatus Stopped
+                $result.ServicesStopped += $svc
+            }
+        }
+        Assert-UpdateResetSafe -RequireStopped $services
+        $phase = 'Folders'
+        foreach ($path in $paths) {
+            if (Test-Path -LiteralPath $path -ErrorAction Stop) {
+                $null = Assert-PlainDirectoryTree -Path $path
+            }
+        }
+        # Rename both caches before deleting anything. If staging fails, undo earlier moves.
+        foreach ($path in $paths) {
+            if (-not (Test-Path -LiteralPath $path -ErrorAction Stop)) { continue }
+            Assert-UpdateResetSafe -RequireStopped $services
+            $newPath = $path + $suffix
+            Move-RepairCache -From $path -To $newPath
+            $staged = @($path) + $staged
+            $result.StagedPaths += $newPath
+            if (-not (Test-Path -LiteralPath $newPath -PathType Container -ErrorAction Stop)) {
+                throw "Unable to verify staging for $path."
+            }
+        }
+        Assert-UpdateResetSafe -RequireStopped $services
+        foreach ($path in $paths) {
+            if (Test-Path -LiteralPath $path -ErrorAction Stop) { throw "Cache path reappeared during reset. $path" }
+        }
+        $committed = $true
+    }
+    catch {
+        $errorsFound += $_.Exception.Message
+        if ($phase -eq 'Services') { $result.ServiceFailures += $_.Exception.Message }
+        if ($phase -eq 'Folders') { $result.FolderFailures += $_.Exception.Message }
+    }
+    finally {
+        if (-not $committed) {
+            foreach ($path in $staged) {
+                try { Move-RepairCache -From ($path + $suffix) -To $path }
+                catch {
+                    $errorsFound += "Rollback failed for $path$suffix. $($_.Exception.Message)"
+                    $result.FolderFailures += $errorsFound[-1]
                 }
             }
         }
-        catch {
-            $script:ResetResult.RegistryFailures += "${key}: $($_.Exception.Message)"
-            Write-Log "Failed to remove registry key ${key}: $($_.Exception.Message)" 'WARN'
-        }
-    }
-
-    foreach ($folder in @("$env:SystemRoot\SoftwareDistribution","$env:SystemRoot\System32\catroot2")) {
-        try {
-            if (Test-Path -LiteralPath $folder) {
-                Remove-Item -LiteralPath $folder -Recurse -Force -ErrorAction Stop
-                $script:ResetResult.FoldersCleared += $folder
+        foreach ($svc in $touched) {
+            try {
+                Set-RepairServiceState -Name $svc -DesiredStatus Running
+                $result.ServicesStarted += $svc
+            }
+            catch {
+                $errorsFound += "Cannot restore $svc. $($_.Exception.Message)"
+                $result.ServiceFailures += $errorsFound[-1]
             }
         }
-        catch {
-            $script:ResetResult.FolderFailures += "${folder}: $($_.Exception.Message)"
-            Write-Log "Failed to clear ${folder}: $($_.Exception.Message)" 'WARN'
+        foreach ($svc in $before.Keys) {
+            $after[$svc] = (Get-ServiceStateSafe -Name $svc).Status
+            if ($after[$svc] -ne $before[$svc]) {
+                $errorsFound += "$svc was $($before[$svc]) and is now $($after[$svc])."
+                $result.ServiceFailures += $errorsFound[-1]
+            }
         }
     }
-
-    foreach ($serviceName in $services) {
-        try {
-            Start-Service -Name $serviceName -ErrorAction Stop
-            $script:ResetResult.ServicesStarted += $serviceName
-        }
-        catch {
-            $script:ResetResult.ServiceFailures += "Start ${serviceName}: $($_.Exception.Message)"
-            Write-Log "Failed to start ${serviceName}: $($_.Exception.Message)" 'WARN'
+    # Only purge detached folders from this run after restoring services.
+    if ($committed -and -not $errorsFound.Count) {
+        foreach ($path in $staged) {
+            $retired = $path + $suffix
+            try {
+                Assert-UpdateWorkAllowed
+                $null = Assert-PlainDirectoryTree -Path $retired
+                Remove-CheckedDirectoryTree -Path $retired
+                if (Test-Path -LiteralPath $retired -ErrorAction Stop) { throw 'Folder still present.' }
+                $result.FoldersCleared += $path
+            }
+            catch {
+                $errorsFound += "Review retained cache $retired. $($_.Exception.Message)"
+                $result.FolderFailures += $errorsFound[-1]
+            }
         }
     }
-
-    $script:ResetResult.Completed = ($script:ResetResult.ServiceFailures.Count -eq 0)
-    Write-Log 'Windows Update component reset completed.' 'OK'
+    $result['ServicesBefore'] = $before
+    $result['ServicesAfter'] = $after
+    $result['CacheRotationCommitted'] = $committed
+    $result.ResetErrors = $errorsFound
+    if ($errorsFound.Count) { throw ($errorsFound -join ' | ') }
+    $result.Completed = $true
+    Write-Log 'Update component reset completed. Service states verified.' 'OK'
 }
 
 # Set this to 0 on the deployment copy to pause new 26H2 installations.
@@ -805,77 +1030,102 @@ function Assert-Lab26Thawed {
 
 function Invoke-WindowsUpdateInstallPass {
     param([string[]]$OnlyKB = @())
-    Write-Log 'Starting Windows Update installation job...' 'INFO'
 
-    $decision=Set-Lab26Decision
-    if ($decision.Allow) { Assert-Lab26Thawed }
-    $script:Wave26.Allowed=$decision.Allow
-    $target=($decision.Allow -and !$OnlyKB.Count -and $script:Wave26.OfferedBefore)
-    if ($target) {
-        $script:Wave26.TargetRequested=$true
-        Write-Log '26H2: requesting applicable 26H2 enablement update through Microsoft Update.' 'INFO'
+    Assert-UpdateWorkAllowed
+    $decision = Set-Lab26Decision
+    $script:Wave26.Allowed = $decision.Allow
+    Write-Log "26H2 rollout: bucket=$($decision.Bucket), eligible percent=$($decision.Percent), decision=$($decision.Reason)." 'INFO'
+    $timer = [Diagnostics.Stopwatch]::StartNew()
+    $match26 = '(?i)\bKB5121794\b|^Windows 11,? (?:version )?26H2\b|feature update.*26H2|enablement package.*26H2|26H2.*enablement package'
+    $featureKB = 'KB5121794'
+    $isRetry = ($OnlyKB.Count -gt 0)
+    if ($isRetry -and @($OnlyKB | Where-Object { $_ -notmatch '^KB\d+$' }).Count) {
+        throw 'Refusing an installer retry without an exact KB number.'
     }
-    Write-Log "26H2 rollout: bucket=$($decision.Bucket); eligible percent=$($decision.Percent); allow feature offer=$($decision.Allow)." 'INFO'
-    $byKB=(@($script:UpdatesBefore | Where-Object { $_.KB -match '\b(?:KB)?5121794\b' }).Count -gt 0)
-    $job = Start-Job -ArgumentList $OnlyKB,$decision.Allow,$target,$byKB,$script:WUModulePath -ScriptBlock {
-        param([string[]]$OnlyKB, [bool]$Allow26H2, [bool]$TargetKB, [bool]$UseKB,[string]$VerifiedPath)
-        $ErrorActionPreference = 'Stop'
-        Import-Module -Name $VerifiedPath -Force -ErrorAction Stop
-        $arguments = @{MicrosoftUpdate=$true;AcceptAll=$true;IgnoreReboot=$true;Verbose=$true}
-        if ($OnlyKB.Count -gt 0) { $arguments.KBArticleID = $OnlyKB }
-        if ($Allow26H2 -and $TargetKB) {
-            try {
-                $match26='(?i)\bKB5121794\b|^Windows 11,? (?:version )?26H2\b|feature update.*26H2|enablement package.*26H2|26H2.*enablement package'
-                $targetArgs=@{MicrosoftUpdate=$true;AcceptAll=$true;IgnoreReboot=$true;Verbose=$true}
-                if ($UseKB) { $targetArgs.KBArticleID='KB5121794' }
-                else { $targetArgs.Title=$match26 }
-                Install-WindowsUpdate @targetArgs -ErrorAction Stop *>&1
-                if ($UseKB) { $arguments.NotKBArticleID='KB5121794' }
-                else { $arguments.NotTitle=$match26 }
-            } catch {
-                Write-Warning "Targeted 26H2 request failed: $($_.Exception.Message). Continuing normal scan." 3>&1
+    $featureRetry = ($isRetry -and $OnlyKB -contains $featureKB)
+    $requestTarget = $decision.Allow -and ($featureRetry -or (-not $isRetry -and $script:Wave26.OfferedBefore))
+    if ($requestTarget) {
+        $targetArgs = @{ MicrosoftUpdate=$true; AcceptAll=$true; IgnoreReboot=$true; Verbose=$true }
+        if ($featureRetry -or @($script:UpdatesBefore | Where-Object { $_.KB -match '\bKB5121794\b' }).Count) {
+            $targetArgs.KBArticleID = @($featureKB)
+        } else { $targetArgs.Title = $match26 }
+        Write-Log 'Requesting the offered 26H2 update in its approved wave.' 'INFO'
+        Invoke-WindowsUpdateJob -Options $targetArgs -Timer $timer -Feature
+    }
+
+    # Never repeat the feature request in the general pass, even after a failure.
+    $options = @{
+        MicrosoftUpdate=$true; AcceptAll=$true; IgnoreReboot=$true; Verbose=$true
+        NotKBArticleID=@($featureKB); NotTitle=$match26
+    }
+    if ($isRetry) {
+        $options.KBArticleID = @($OnlyKB | Where-Object { $_ -ne $featureKB })
+        if (-not $options.KBArticleID.Count) { return }
+    }
+    if ($requestTarget) { Wait-WindowsInstallerAvailable }
+    Invoke-WindowsUpdateJob -Options $options -Timer $timer
+}
+
+function Invoke-WindowsUpdateJob {
+    param([hashtable]$Options,[Diagnostics.Stopwatch]$Timer,[switch]$Feature)
+    Assert-UpdateWorkAllowed
+    if ($Feature) {
+        $live = Set-Lab26Decision
+        $script:Wave26.Allowed = $live.Allow
+        if (-not $live.Allow) {
+            Write-Log '26H2 eligibility changed before launch. Feature installation deferred.' 'WARN'
+            return
+        }
+    }
+    if ($Timer.Elapsed.TotalSeconds -ge $OperationTimeoutSeconds) { throw 'Installation time budget expired before job launch.' }
+    $job = $null
+    $jobErrors = @()
+    $results = @()
+    $jobReason = $null
+    $jobState = 'Unknown'
+    $timedOut = $false
+    $first = $script:UpdateEntries.Count
+    try {
+        $job = Start-Job -ArgumentList $script:WUModulePath,$Options,([bool]$Feature),$script:QueuedScan -ErrorAction Stop -ScriptBlock {
+            param([string]$VerifiedPath,[hashtable]$InstallOptions,[bool]$FeaturePass,[bool]$Queued)
+            $ErrorActionPreference = 'Stop'
+            Import-Module -Name $VerifiedPath -Force -ErrorAction Stop
+            if ($FeaturePass -or $Queued) {
+                $now = Get-Date
+                if ($now.DayOfWeek -ne 'Sunday' -or $now.TimeOfDay -lt [timespan]'01:00:00' -or
+                    $now.TimeOfDay -ge [timespan]'20:45:00') { throw 'The installation window closed during job startup.' }
+            }
+            # Leave the error stream separate so a failed call cannot appear as a successful job.
+            Install-WindowsUpdate @InstallOptions -ErrorAction Stop 3>&1 4>&1
+        }
+        if ($Feature) { $script:Wave26.TargetRequested = $true }
+        $nextHeartbeat = $Timer.Elapsed.TotalSeconds + 60
+        while ($job.State -in @('NotStarted','Running')) {
+            $left = $OperationTimeoutSeconds - $Timer.Elapsed.TotalSeconds
+            if ($left -le 0) {
+                $timedOut = $true
+                Stop-Job -Job $job -ErrorAction SilentlyContinue | Out-Null
+                break
+            }
+            $seconds = [int][math]::Ceiling([math]::Min(5.0,[double]$left))
+            Wait-Job -Job $job -Timeout $seconds -ErrorAction Stop | Out-Null
+            if ($Timer.Elapsed.TotalSeconds -ge $nextHeartbeat) {
+                Write-Log "Windows Update job state $($job.State) after $([int]$Timer.Elapsed.TotalSeconds) seconds." 'INFO'
+                $nextHeartbeat = $Timer.Elapsed.TotalSeconds + 60
             }
         }
-        if (-not $Allow26H2) {
-            $arguments.NotKBArticleID = 'KB5121794'
-            $arguments.NotTitle = '(?i)(?:^Windows 11,? (?:version )?26H2(?:\s|$|[,(])|feature update.*26H2|enablement package.*26H2|26H2.*enablement package|KB5121794)'
-        }
-        Install-WindowsUpdate @arguments *>&1
+        $jobState = [string]$job.State
+        if ($job.ChildJobs.Count) { $jobReason = $job.ChildJobs[0].JobStateInfo.Reason }
+        $results = @(Receive-Job -Job $job -ErrorAction SilentlyContinue -ErrorVariable jobErrors)
     }
-
-    $poll = 5
-    $heartbeat = 60
-    $elapsed = 0
-    $completed = $false
-
-    while (-not $completed -and $elapsed -lt $OperationTimeoutSeconds) {
-        $state = (Get-Job -Id $job.Id).State
-        if ($state -in @('Completed','Failed','Stopped')) {
-            $completed = $true
-            break
-        }
-
-        Start-Sleep -Seconds $poll
-        $elapsed += $poll
-
-        if (($elapsed % $heartbeat) -eq 0) {
-            Write-Log "Windows Update job is still running after $elapsed seconds. State: $state" 'INFO'
+    finally {
+        if ($job) {
+            if ($job.State -notin 'Completed','Failed','Stopped') { Stop-Job -Job $job -ErrorAction SilentlyContinue | Out-Null }
+            Remove-Job -Job $job -Force -ErrorAction SilentlyContinue | Out-Null
         }
     }
-
-    if (-not $completed) {
-        Write-Log "Windows Update exceeded the timeout of $OperationTimeoutSeconds seconds." 'ERROR'
-        Stop-Job -Job $job -ErrorAction SilentlyContinue | Out-Null
-        Remove-Job -Job $job -ErrorAction SilentlyContinue | Out-Null
-        throw "Install-WindowsUpdate exceeded timeout of $OperationTimeoutSeconds seconds."
-    }
-
-    $jobState = $job.State
-    $jobReason = $job.ChildJobs[0].JobStateInfo.Reason
-    $results = @(Receive-Job -Job $job -ErrorAction SilentlyContinue)
-    Remove-Job -Job $job -ErrorAction SilentlyContinue | Out-Null
-
     foreach ($item in $results) {
+        if ($null -eq $item) { continue }
         $line = [string]$item
         if (-not [string]::IsNullOrWhiteSpace($line)) {
             $script:RawUpdateLines.Add($line) | Out-Null
@@ -892,25 +1142,29 @@ function Invoke-WindowsUpdateInstallPass {
             $result = if ([string]::IsNullOrWhiteSpace([string]$converted.Result)) { 'Unknown' } else { [string]$converted.Result }
             $size = if ([string]::IsNullOrWhiteSpace([string]$converted.Size)) { 'Unknown' } else { [string]$converted.Size }
             $category = if ([string]::IsNullOrWhiteSpace([string]$converted.Category)) { 'Unknown' } else { [string]$converted.Category }
-            $level = if ($result -match 'Failed|Error' -or $status -match 'Failed|Error') { 'ERROR' } `
-                elseif ($result -match 'Installed|Succeeded|Success' -or $status -match 'Installed|Succeeded|Success') { 'SUCCESS' } `
-                else { 'INFO' }
+            $level = switch (Get-UpdateResultClass $converted) {
+                'Failed'    { 'WARNING' }
+                'Installed' { 'SUCCESS' }
+                default     { 'INFO' }
+            }
 
             Write-Log ("Windows Update result: KB={0} | Title={1} | Status={2} | Result={3} | Size={4} | Category={5}" -f `
                 $kb, $title, $status, $result, $size, $category) $level
         }
     }
 
-    if ($jobState -eq 'Failed') {
-        $message = if ($jobReason) { $jobReason.Message } else { 'The update job failed without a detailed reason.' }
-        throw $message
+    if ($timedOut) {
+        throw "Install-WindowsUpdate exceeded $OperationTimeoutSeconds seconds. Verify servicing state before retrying."
     }
-
-    if ($results.Count -eq 0) {
-        Write-Log 'Install-WindowsUpdate returned no update objects.' 'WARN'
+    if ($jobState -ne 'Completed' -or $jobErrors.Count) {
+        $why = if ($jobReason) { $jobReason.Message } elseif ($jobErrors.Count) { [string]$jobErrors[0] } else { 'No error details.' }
+        throw "Update job ended with state $jobState. $why"
     }
-    else {
-        Write-Log "Windows Update job returned $($results.Count) output objects; installation status is reported separately." 'INFO'
+    $count = $script:UpdateEntries.Count - $first
+    if ($count -eq 0 -and ($Feature -or $Options.KBArticleID)) {
+        Write-Log 'The requested update returned no identifiable update records. Check the verification scan.' 'WARN'
+    } else {
+        Write-Log "Update job returned $count identifiable result records." 'INFO'
     }
 }
 
@@ -933,13 +1187,50 @@ function Test-WindowsInstallerBusy {
 }
 
 function Wait-WindowsInstallerAvailable {
-    $deadline = (Get-Date).AddSeconds($InstallerWaitSeconds)
+    $timer = [Diagnostics.Stopwatch]::StartNew()
     while (Test-WindowsInstallerBusy) {
-        if ((Get-Date) -ge $deadline) {
-            throw "Windows Installer remained busy for $InstallerWaitSeconds seconds; no installer was stopped."
+        $left = $InstallerWaitSeconds - $timer.Elapsed.TotalSeconds
+        if ($left -le 0) {
+            throw "Windows Installer remained busy for $InstallerWaitSeconds seconds. No installer was stopped."
         }
-        Write-Log 'Windows Installer is busy; waiting 10 seconds before checking again.' 'INFO'
-        Start-Sleep -Seconds 10
+        $pause = [int][math]::Ceiling([math]::Min(10.0,[double]$left))
+        Write-Log "Windows Installer is busy. Checking again in $pause seconds." 'INFO'
+        Start-Sleep -Seconds $pause
+    }
+}
+
+function Get-InstallerBusyKB {
+    param([string]$Path,[datetime]$Start,[datetime]$End,[object[]]$Failures)
+    $guidPattern = '[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}'
+    $kbIds = @{}
+    $busyIds = @{}
+    $minTime = $Start.AddTicks(-($Start.Ticks % [timespan]::TicksPerSecond))
+    # Correlate only within this attempt. Do not retry a KB based on a nearby error.
+    foreach ($line in [IO.File]::ReadLines($Path)) {
+        if ($line -notmatch '^\s*(\d{4}/\d{2}/\d{2} \d{2}:\d{2}:\d{2})\b') { continue }
+        $stamp = [datetime]::MinValue
+        if (-not [datetime]::TryParseExact($Matches[1],'yyyy/MM/dd HH:mm:ss',[Globalization.CultureInfo]::InvariantCulture,
+            [Globalization.DateTimeStyles]::None,[ref]$stamp)) { continue }
+        if ($stamp -lt $minTime -or $stamp -gt $End) { continue }
+        if ($line -match ("(?i)\bUpdateId\s*[:=]\s*\{?(" + $guidPattern + ')\b')) {
+            $id = $Matches[1]
+            foreach ($hit in [regex]::Matches($line,'(?i)\bKB\d+\b')) {
+                $kb = $hit.Value
+                if (-not $kbIds.ContainsKey($kb)) { $kbIds[$kb] = $id }
+                elseif ($kbIds[$kb] -ne $id) { $kbIds[$kb] = $null }
+            }
+        }
+        if ($line -match '(?i)\b(?:unmapped result|error code|hresult)\s*[:=]\s*(?:0x(?:0*652|80070652)|1618)\b') {
+            $ids = @([regex]::Matches($line,("(?i)\b" + $guidPattern + '\b')) | ForEach-Object { $_.Value } | Sort-Object -Unique)
+            if ($ids.Count -eq 1) { $busyIds[$ids[0]] = $true }
+        }
+    }
+    foreach ($failure in $Failures) {
+        $kb = [string]$failure.KB
+        if ($kb -notmatch '^KB\d+$') { continue }
+        $id = [string]$failure.UpdateId
+        if (-not $id) { $id = $kbIds[$kb] }
+        if ($id -and $busyIds[$id] -and (-not $kbIds.ContainsKey($kb) -or $kbIds[$kb] -eq $id)) { $kb }
     }
 }
 
@@ -951,64 +1242,91 @@ function Install-AvailableWindowsUpdates {
         $firstEntry = $script:UpdateEntries.Count
         Invoke-WindowsUpdateInstallPass -OnlyKB $onlyKB
         $attemptEnd = Get-Date
-        $failed = @($script:UpdateEntries | Select-Object -Skip $firstEntry |
-            Where-Object { $_.Result -match 'Failed|Error' -or $_.Status -match 'Failed|Error' })
-        if ($failed.Count -eq 0) { break }
-
-        # PSWindowsUpdate may expose only "Failed", hiding native MSI 1618.
-        # Retain WU diagnostics and correlate the native error with this attempt
-        # and the exact update ID discovered beside the failed KB title.
-        $diagnostic = Join-Path $LogFolder ("06-WU-Diagnostic-{0}-Attempt{1}.log" -f $script:RunId,($attempt + 1))
-        $retryKB = @()
-        try {
-            Get-WindowsUpdateLog -LogPath $diagnostic -ErrorAction Stop | Out-Null
-            $lines = @(Get-Content -LiteralPath $diagnostic | Where-Object {
-                if ($_ -match '^(d{4}/d{2}/d{2} d{2}:d{2}:d{2})') {
-                    $time = [datetime]::ParseExact($Matches[1],'yyyy/MM/dd HH:mm:ss',[Globalization.CultureInfo]::InvariantCulture)
-                    $time -ge $attemptStart.AddSeconds(-1) -and $time -le $attemptEnd
-                }
-            })
-            foreach ($failure in $failed) {
-                if ([string]::IsNullOrWhiteSpace($failure.KB)) { continue }
-                $ids = @($lines | Where-Object { $_ -match [regex]::Escape($failure.KB) } |
-                    ForEach-Object {
-                        if ($_ -match '(?i)UpdateIds*=s*([0-9a-f-]{36})') { $Matches[1] }
-                    } | Select-Object -Unique)
-                foreach ($id in $ids) {
-                    $busy = @($lines | Where-Object {
-                        $_ -match [regex]::Escape($id) -and
-                        $_ -match '(?i)(?:unmapped result|error code)s*=s*0x0*652'
-                    })
-                    if ($busy.Count -gt 0) {
-                        $retryKB += [string]$failure.KB
-                        Write-Log "INSTALLER_BUSY|KB=$($failure.KB)|NativeCode=1618|Attempt=$($attempt + 1)|Diagnostic=$diagnostic" 'WARN'
-                        break
-                    }
-                }
+        $attemptRows = @($script:UpdateEntries | Select-Object -Skip $firstEntry)
+        $aliases = Get-UpdateAliases -Rows (@($script:UpdatesBefore) + $attemptRows)
+        $terminal = @{}
+        foreach ($row in $attemptRows) {
+            if ((Get-UpdateResultClass $row) -in 'Failed','Installed') {
+                $terminal[(Get-UpdateIdentityKey $row $aliases)] = $row
             }
         }
-        catch { Write-Log "Failure diagnostics unavailable; no unconfirmed retry: $($_.Exception.Message)" 'WARN' }
-        $retryKB = @($retryKB | Select-Object -Unique)
-        if ($retryKB.Count -eq 0 -or $attempt -ge $InstallerBusyRetryCount) { break }
+        $failed = @($terminal.Values | Where-Object { (Get-UpdateResultClass $_) -eq 'Failed' })
+        if (-not $failed.Count) { break }
+
+        $diagnostic = Join-Path $LogFolder ("06-WU-Diagnostic-{0}-Attempt{1}.log" -f $script:RunId,($attempt + 1))
+        try {
+            Get-WindowsUpdateLog -LogPath $diagnostic -ErrorAction Stop | Out-Null
+            if ($attempt -ge $InstallerBusyRetryCount) { break }
+            $retryKB = @(Get-InstallerBusyKB -Path $diagnostic -Start $attemptStart -End $attemptEnd -Failures $failed |
+                Sort-Object -Unique)
+        }
+        catch {
+            Write-Log "Failure diagnostics unavailable. No unconfirmed retry. $($_.Exception.Message)" 'WARN'
+            break
+        }
+        # KBArticleID selects the entire KB. Refuse to broaden a retry to a
+        # second update that happens to use the same article number.
+        $retryKB = @(foreach ($kb in $retryKB) {
+            $known = @{}
+            foreach ($item in (@($script:UpdatesBefore) + $attemptRows)) {
+                if (([string]$item.KB -split ',\s*') -contains $kb) {
+                    $known[(Get-UpdateIdentityKey $item $aliases)] = $true
+                }
+            }
+            if ($known.Count -eq 1) { $kb }
+            else { Write-Log "Skipping ambiguous installer retry for $kb." 'WARN' }
+        })
+        if (-not $retryKB.Count) { break }
         $onlyKB = $retryKB
-        Write-Log ("Retrying installer-busy updates only: {0}. Retry {1}/{2}." -f ($onlyKB -join ','),($attempt + 1),$InstallerBusyRetryCount) 'WARN'
+        Write-Log ("INSTALLER_BUSY|KB={0}|NativeCode=1618|Retry={1}/{2}|Diagnostic={3}" -f ($onlyKB -join ','),($attempt + 1),$InstallerBusyRetryCount,$diagnostic) 'WARN'
         Start-Sleep -Seconds 15
     }
 }
 
-function Get-UpdateIdentityKey {
-    param([Parameter(Mandatory)][object]$Update)
-
-    $kb = [string]$Update.KB
-    $title = [string]$Update.Title
-
-    if (-not [string]::IsNullOrWhiteSpace($kb)) {
-        return ('KB:' + $kb.Trim().ToUpperInvariant())
+function Get-UpdateResultClass {
+    param($Update)
+    # Transitional states such as Accepted and Downloaded are not installation results.
+    $states = @(([string]$Update.Result).Trim(),([string]$Update.Status).Trim())
+    foreach ($value in $states) {
+        if ($value -match '(?i)fail|error|abort|cancel|unsuccessful|^0x[89A-F][0-9A-F]{7}$') { return 'Failed' }
     }
-
-    return ('TITLE:' + $title.Trim().ToUpperInvariant())
+    if ($states -match '^(?:Not\s*Installed|Uninstalled|Skipped|Deferred|Rejected|Not\s*Started)$') { return 'Deferred' }
+    if ($states -match '^(?:Installed|Succeeded|Success|Successful|Successfully Installed)(?:\s*[\(\-,:]?\s*Reboot\s*Required\)?)?$') { return 'Installed' }
+    return 'Unconfirmed'
 }
 
+function Get-UpdateIdentityKey {
+    param([Parameter(Mandatory)][object]$Update, [hashtable]$Aliases)
+    if ($Update.UpdateId) { return ('ID:' + ([string]$Update.UpdateId).Trim().ToUpperInvariant()) }
+    $title = ([string]$Update.Title).Trim().ToUpperInvariant()
+    $kb = ([string]$Update.KB).Trim().ToUpperInvariant()
+    if ($Aliases) {
+        if ($title -and $Aliases.ContainsKey("TITLE:$title")) {
+            if ($Aliases["TITLE:$title"]) { return $Aliases["TITLE:$title"] }
+            return "TITLE:$title"
+        }
+        if ($kb -and $Aliases["KB:$kb"]) { return $Aliases["KB:$kb"] }
+    }
+    if ($title) { return "TITLE:$title" }
+    return "KB:$kb"
+}
+
+function Get-UpdateAliases {
+    param([object[]]$Rows)
+    # The job can lose nested COM identities in transit. Only infer unambiguous IDs.
+    $aliases = @{}
+    foreach ($row in $Rows) {
+        if (-not $row.UpdateId) { continue }
+        $id = Get-UpdateIdentityKey $row
+        foreach ($label in @('TITLE:' + ([string]$row.Title).Trim().ToUpperInvariant()
+                              'KB:' + ([string]$row.KB).Trim().ToUpperInvariant())) {
+            if ($label.EndsWith(':')) { continue }
+            if (-not $aliases.ContainsKey($label)) { $aliases[$label] = $id }
+            elseif ($aliases[$label] -ne $id) { $aliases[$label] = $null }
+        }
+    }
+    return $aliases
+}
 function Convert-UpdateForTelemetry {
     param(
         [Parameter(Mandatory)][object]$Update,
@@ -1016,6 +1334,8 @@ function Convert-UpdateForTelemetry {
     )
 
     return [pscustomobject]@{
+        UpdateId       = $Update.UpdateId
+        Severity       = $Update.Severity
         Title          = $Update.Title
         KB             = $Update.KB
         Category       = $Update.Category
@@ -1028,88 +1348,40 @@ function Convert-UpdateForTelemetry {
 }
 
 function Get-UpdateSummary {
-    [object[]]$installEntries = @(
-        foreach ($entry in $script:UpdateEntries) {
-            if ($entry.Phase -eq 'Install') { $entry }
-        }
-    )
-
-    $terminal = @{}
-    foreach ($entry in $installEntries) {
-        if ($entry.Result -match 'Installed|Succeeded|Success|Failed|Error' -or
-            $entry.Status -match 'Installed|Succeeded|Success|Failed|Error') {
-            $terminal[(Get-UpdateIdentityKey -Update $entry)] = $entry
-        }
+    $all = @($script:UpdateEntries | Where-Object { $_.Phase -eq 'Install' })
+    $aliases = Get-UpdateAliases -Rows (@($script:UpdatesBefore) + $all + @($script:UpdatesAfter))
+    $beforeMap = [ordered]@{}
+    $afterMap = [ordered]@{}
+    $candidateMap = [ordered]@{}
+    $terminal = [ordered]@{}
+    $offered = @{}
+    foreach ($row in $script:UpdatesBefore) {
+        $key = Get-UpdateIdentityKey $row $aliases
+        $beforeMap[$key] = $row
+        $offered[$key] = $true
     }
-    $installEntries = @($terminal.Values)
-
-    [object[]]$installed = @(
-        foreach ($entry in $installEntries) {
-            if (
-                $entry.Result -match 'Installed|Succeeded|Success' -or
-                $entry.Status -match 'Installed|Succeeded|Success'
-            ) {
-                $entry
-            }
-        }
-    )
-
-    [object[]]$failed = @(
-        foreach ($entry in $installEntries) {
-            if (
-                $entry.Result -match 'Failed|Error' -or
-                $entry.Status -match 'Failed|Error'
-            ) {
-                $entry
-            }
-        }
-    )
-
-    [object[]]$before = ConvertTo-NormalArray -InputObject $script:UpdatesBefore
-    [object[]]$after = ConvertTo-NormalArray -InputObject $script:UpdatesAfter
-
-    # Install-WindowsUpdate can occasionally discover updates that the immediately
-    # preceding Get-WindowsUpdate snapshot did not return. Build a unique candidate
-    # set from the install stream so AvailableBefore never incorrectly reports 0
-    # when updates were actually accepted/downloaded/installed.
-    $installCandidateMap = @{}
-    foreach ($entry in $installEntries) {
-        $key = Get-UpdateIdentityKey -Update $entry
-        if (-not $installCandidateMap.ContainsKey($key)) {
-            $installCandidateMap[$key] = $entry
-        }
+    foreach ($row in $script:UpdatesAfter) { $afterMap[(Get-UpdateIdentityKey $row $aliases)] = $row }
+    foreach ($row in $all) {
+        $key = Get-UpdateIdentityKey $row $aliases
+        $candidateMap[$key] = $row
+        $offered[$key] = $true
+        if ((Get-UpdateResultClass $row) -in 'Failed','Installed') { $terminal[$key] = $row }
     }
-    [object[]]$installCandidates = @(
-        foreach ($key in $installCandidateMap.Keys) {
-            $installCandidateMap[$key]
+    $before = @($beforeMap.Values)
+    $after = @($afterMap.Values)
+    $installCandidates = @($candidateMap.Values)
+    $scanAvailableBefore = $before.Count
+    $effectiveAvailableBefore = $offered.Count
+    $installed = @($terminal.Values | Where-Object { (Get-UpdateResultClass $_) -eq 'Installed' })
+    $failed = @($terminal.Values | Where-Object { (Get-UpdateResultClass $_) -eq 'Failed' })
+    $unconfirmed = @(foreach ($key in $candidateMap.Keys) {
+        if (-not $terminal.Contains($key) -and (Get-UpdateResultClass $candidateMap[$key]) -eq 'Unconfirmed') {
+            $candidateMap[$key]
         }
-    )
-
-    [int]$scanAvailableBefore = $before.Count
-    [int]$effectiveAvailableBefore = [math]::Max($scanAvailableBefore, $installCandidates.Count)
-
-    $failedKeys = @{}
-    foreach ($entry in $failed) {
-        $failedKeys[(Get-UpdateIdentityKey -Update $entry)] = $true
-    }
-
-    $afterKeys = @{}
-    foreach ($entry in $after) {
-        $afterKeys[(Get-UpdateIdentityKey -Update $entry)] = $true
-    }
-
-    # "SkippedOrDeferred" means the update was available before installation and
-    # is still available afterward without an explicit failed result. This avoids
-    # falsely labeling every remaining update as a hard installation failure.
-    [object[]]$skippedOrDeferred = @(
-        foreach ($entry in $before) {
-            $key = Get-UpdateIdentityKey -Update $entry
-            if ($afterKeys.ContainsKey($key) -and -not $failedKeys.ContainsKey($key)) {
-                $entry
-            }
-        }
-    )
-
+    })
+    $skippedOrDeferred = @(foreach ($key in $beforeMap.Keys) {
+        if ($afterMap.Contains($key) -and -not $terminal.Contains($key)) { $beforeMap[$key] }
+    })
     [object[]]$installedDetails = @(
         foreach ($entry in $installed) {
             Convert-UpdateForTelemetry -Update $entry -Classification 'Installed'
@@ -1152,6 +1424,8 @@ function Get-UpdateSummary {
         Failed                       = $failed.Count
         RemainingAfter               = $after.Count
         SkippedOrDeferred            = $skippedOrDeferred.Count
+        Unconfirmed                  = $unconfirmed.Count
+        UnconfirmedUpdates           = @($unconfirmed | ForEach-Object { Convert-UpdateForTelemetry $_ 'Unconfirmed' })
 
         InstalledKBs                 = $kbs
         InstalledUpdates             = $installedDetails
@@ -1190,27 +1464,34 @@ function Write-YamlLog {
             @('reboot_required_before',$script:RebootBefore.Required),
             @('reboot_required_after',$script:RebootAfter.Required),
             @('reboot_initiated',$script:RebootInitiated),
-            @('updates_available_before',$summary.AvailableBefore),
+            @('before_scan_complete',$script:P4BeforeOK),
+            @('install_pass_complete',$script:InstallComplete),
+            @('after_scan_complete',$script:P4AfterOK),
+            @('deep_freeze_state',$script:FreezeState),
+            @('reboot_outcome',$script:RebootOutcome),
+            @('updates_available_before',$(if ($script:P4BeforeOK) { $summary.AvailableBefore })),
             @('updates_installed',$summary.Installed),
             @('updates_failed',$summary.Failed),
-            @('updates_remaining_after',$summary.RemainingAfter),
-            @('updates_skipped_or_deferred',$summary.SkippedOrDeferred)
+            @('updates_unconfirmed',$summary.Unconfirmed),
+            @('updates_remaining_after',$(if ($script:P4AfterOK) { $summary.RemainingAfter })),
+            @('updates_skipped_or_deferred',$(if ($script:P4AfterOK) { $summary.SkippedOrDeferred }))
         )) {
             $lines.Add("$($pair[0]): $(ConvertTo-YamlSafeValue $pair[1])") | Out-Null
         }
 
-        $lines.Add('installed_kbs:') | Out-Null
         if ($summary.InstalledKBs.Count) {
+            $lines.Add('installed_kbs:') | Out-Null
             foreach ($kb in $summary.InstalledKBs) { $lines.Add("  - $(ConvertTo-YamlSafeValue $kb)") | Out-Null }
-        } else { $lines.Add('  - null') | Out-Null }
+        } else { $lines.Add('installed_kbs: []') | Out-Null }
 
-        $lines.Add('reboot_reasons_after:') | Out-Null
         if ($script:RebootAfter.Reasons.Count) {
+            $lines.Add('reboot_reasons_after:') | Out-Null
             foreach ($reason in $script:RebootAfter.Reasons) { $lines.Add("  - $(ConvertTo-YamlSafeValue $reason)") | Out-Null }
-        } else { $lines.Add('  - null') | Out-Null }
+        } else { $lines.Add('reboot_reasons_after: []') | Out-Null }
 
-        $lines.Add('updates:') | Out-Null
-        foreach ($entry in @($script:UpdatesBefore + (ConvertTo-NormalArray -InputObject $script:UpdateEntries) + $script:UpdatesAfter)) {
+        $updates = @($script:UpdatesBefore) + $script:UpdateEntries.ToArray() + @($script:UpdatesAfter)
+        if ($updates.Count) { $lines.Add('updates:') } else { $lines.Add('updates: []') }
+        foreach ($entry in $updates) {
             $lines.Add("  - phase: $(ConvertTo-YamlSafeValue $entry.Phase)") | Out-Null
             $lines.Add("    title: $(ConvertTo-YamlSafeValue $entry.Title)") | Out-Null
             $lines.Add("    kb: $(ConvertTo-YamlSafeValue $entry.KB)") | Out-Null
@@ -1234,11 +1515,39 @@ function Write-YamlLog {
         Set-Content -LiteralPath $script:YamlLogPath -Value (ConvertTo-NormalArray -InputObject $lines) -Encoding UTF8
     }
     catch {
-        Write-Warning "Failed to write YAML log: $($_.Exception.Message)"
+        Add-ReportingError "YAML log failed. $($_.Exception.Message)"
+    }
+}
+
+function Add-ReportingError {
+    param([string]$Message)
+    $script:ReportingErrors += $Message
+    if ($script:ExitCode -in 0,3010) {
+        $script:ExitCode = 4
+        $script:OverallResult = 'ReportingFailed'
+        $script:FailureMessage = $Message
+    }
+    Write-Warning $Message
+}
+
+function Save-UpdateSnapshot {
+    param($Event)
+    $path = $script:LatestJsonPath
+    $tmp = $path + '.' + [guid]::NewGuid().ToString('N') + '.tmp'
+    try {
+        $json = ConvertTo-Json -InputObject $Event -Depth 12 -ErrorAction Stop
+        [IO.File]::WriteAllText($tmp,$json,[Text.UTF8Encoding]::new($true))
+        if ([IO.File]::Exists($path)) {
+            [IO.File]::Replace($tmp,$path,[System.Management.Automation.Language.NullString]::Value)
+        } else { [IO.File]::Move($tmp,$path) }
+    }
+    finally {
+        if ([IO.File]::Exists($tmp)) { [IO.File]::Delete($tmp) }
     }
 }
 
 function Write-Telemetry {
+    param([switch]$Intent)
     try {
         Ensure-Folder -Path $LogFolder
         $end = Get-Date
@@ -1254,6 +1563,13 @@ function Write-Telemetry {
         } catch { $script:Wave26.Outcome='Unknown' }
         $event = [ordered]@{
             UpdateDiagnostics=[ordered]@{Stage=$script:WUStage;Repair=$script:WURepair;InitialError=$script:WUInitialError;Failure=$script:WUError}
+            DeepFreezeState = $script:FreezeState
+            DeepFreezeDetail = $script:FreezeNote
+            InstallPassComplete = $script:InstallComplete
+            RebootOutcome = $script:RebootOutcome
+            ReportingErrors = @($script:ReportingErrors)
+            PendingRebootChecksBefore = $script:RebootBefore
+            PendingRebootChecksAfter = $script:RebootAfter
             Rollout26H2 = $script:Wave26
             EventType = 'maintenance.execution'
             Filesystem410 = (Get-Variable -Name Fs410 -Scope Script -ValueOnly -ErrorAction SilentlyContinue | ConvertTo-Json -Compress)
@@ -1278,14 +1594,15 @@ function Write-Telemetry {
             WindowsBuildAfter = $script:BuildAfter
             LastSuccessfulUpdateBefore = $script:LastUpdateBefore
             LastSuccessfulUpdateAfter = $script:LastUpdateAfter
-            UpdatesAvailableBefore = $summary.AvailableBefore
-            UpdatesAvailableBeforeScan = $summary.AvailableBeforeScan
+            UpdatesAvailableBefore = $(if ($script:P4BeforeOK) { $summary.AvailableBefore })
+            UpdatesAvailableBeforeScan = $(if ($script:P4BeforeOK) { $summary.AvailableBeforeScan })
             InstallCandidatesDetected = $summary.InstallCandidatesDetected
             UpdatesInstalled = $summary.Installed
             UpdatesFailed = $summary.Failed
-            UpdatesRemainingAfter = $summary.RemainingAfter
-            UpdatesSkippedOrDeferred = $summary.SkippedOrDeferred
-
+            UpdatesRemainingAfter = $(if ($script:P4AfterOK) { $summary.RemainingAfter })
+            UpdatesSkippedOrDeferred = $(if ($script:P4AfterOK) { $summary.SkippedOrDeferred })
+            UpdatesUnconfirmed = $summary.Unconfirmed
+            UnconfirmedUpdates = $summary.UnconfirmedUpdates
             InstalledKBs = $summary.InstalledKBs
             InstalledUpdates = $summary.InstalledUpdates
             FailedUpdates = $summary.FailedUpdates
@@ -1308,54 +1625,93 @@ function Write-Telemetry {
             TextLogPath = $script:PublishedLogPath
             InstallerWaitSeconds = $InstallerWaitSeconds
             InstallerBusyRetryCount = $InstallerBusyRetryCount
-            UpdateResults = (ConvertTo-NormalArray -InputObject $script:UpdateEntries)
+            UpdateResults = $script:UpdateEntries.ToArray()
             P4Schema = 4
             P4BeforeComplete = $script:P4BeforeOK
             P4AfterComplete = $script:P4AfterOK
-            AvailableUpdatesBefore = (ConvertTo-NormalArray -InputObject $script:UpdatesBefore)
-            RemainingUpdatesAfter = (ConvertTo-NormalArray -InputObject $script:UpdatesAfter)
+            AvailableUpdatesBefore = @($script:UpdatesBefore)
+            RemainingUpdatesAfter = @($script:UpdatesAfter)
         }
 
-        $compact = $event | ConvertTo-Json -Depth 12 -Compress
-        Write-MaintenanceTelemetryLine -Path $script:TelemetryPath -JsonLine $compact
-        $event | ConvertTo-Json -Depth 12 | Set-Content -LiteralPath $script:LatestJsonPath -Encoding UTF8
+        $saved = $false
+        try { Save-UpdateSnapshot $event; $saved = $true }
+        catch {
+            Add-ReportingError "Latest JSON failed. $($_.Exception.Message)"
+            $event.Status = $script:OverallResult
+            $event.ExitCode = $script:ExitCode
+            $event.FailureMessage = $script:FailureMessage
+            $event.ReportingErrors = @($script:ReportingErrors)
+        }
+
+        # Protect the one-execution-per-run contract used by the Endpoint Console.
+        # An intent carries no second copy of the install counts.
+        if ($Intent -and $script:ReportingErrors.Count) { return }
+        $record = $event
+        if ($Intent) {
+            $record = [ordered]@{
+                EventType='maintenance.reboot_intent'
+                ComputerName=$script:ComputerName
+                ScriptName=$script:ScriptName
+                ScriptVersion=$script:ScriptVersion
+                RunId=$script:RunId
+                Timestamp=$event.Timestamp
+                Status='RebootPlanned'
+                PendingRebootAfter=$true
+                RebootDelaySeconds=$RebootDelaySeconds
+            }
+        }
+        try {
+            $compact = ConvertTo-Json -InputObject $record -Depth 12 -Compress -ErrorAction Stop
+            $written = Write-MaintenanceTelemetryLine -Path $script:TelemetryPath -JsonLine $compact -ErrorAction Stop
+            if (($written -is [bool] -and -not $written) -or ($false -eq $written.Success)) { throw 'Framework reported a write failure.' }
+        }
+        catch {
+            Add-ReportingError "NDJSON write failed. $($_.Exception.Message)"
+            if ($saved) {
+                $event.Status = $script:OverallResult
+                $event.ExitCode = $script:ExitCode
+                $event.FailureMessage = $script:FailureMessage
+                $event.ReportingErrors = @($script:ReportingErrors)
+                try { Save-UpdateSnapshot $event }
+                catch { Add-ReportingError "Snapshot error update failed. $($_.Exception.Message)" }
+            }
+        }
     }
-    catch {
-        Write-Warning "Failed to write JSON telemetry: $($_.Exception.Message)"
-    }
+    catch { Add-ReportingError "JSON telemetry failed. $($_.Exception.Message)" }
 }
 
 function Complete-Run {
-    param(
-        [Parameter(Mandatory)][string]$Status,
-        [Parameter(Mandatory)][int]$Code
-    )
-
+    param([Parameter(Mandatory)][string]$Status,[Parameter(Mandatory)][int]$Code)
     $script:OverallResult = $Status
     $script:ExitCode = $Code
+    if ($script:TextWriteFailed) { Add-ReportingError 'One or more staged text log writes failed.' }
 
-    Write-YamlLog
-    Write-Telemetry
-
-    # This must be the final append to the text log. Once the completed file is
-    # published into C:\Logs, Elastic may open it immediately.
-    Write-Log ("Completed {0}. Status={1}; ExitCode={2}; Warnings={3}; Errors={4}" -f `
-        $script:ScriptName,
-        $Status,
-        $Code,
-        $script:WarningCount,
-        $script:ErrorCount) $(if ($Code -eq 0 -or $Code -eq 3010) { 'OK' } else { 'ERROR' })
-
-    if ($null -ne $script:LogSession) {
-        $publishResult = Publish-MaintenanceLog -LogSession $script:LogSession
-
-        if ($publishResult.Published) {
-            Write-Host ("Published completed script 06 text log for Elastic: {0}" -f $script:PublishedLogPath) -ForegroundColor Green
+    if ($script:LogSession) {
+        # Never append again once this file has been handed to the publisher.
+        $level = if ($script:ExitCode -in 0,3010) { 'OK' } else { 'ERROR' }
+        Write-Log ("Update pass completed. Status={0} ExitCode={1} Warnings={2} Errors={3} Restart={4}. See the latest JSON for the final result." -f
+            $script:OverallResult,$script:ExitCode,$script:WarningCount,$script:ErrorCount,$script:RebootOutcome) $level
+        if ($script:TextWriteFailed -and -not $script:ReportingErrors.Count) { Add-ReportingError 'Final text log write failed.' }
+        try {
+            $published = Publish-MaintenanceLog -LogSession $script:LogSession -ErrorAction Stop
+            if ($true -ne $published.Published) { throw "Staged file retained at $($script:RuntimeLogPath)" }
+            Write-Host "Published completed script 06 text log for Elastic: $script:PublishedLogPath" -ForegroundColor Green
         }
-        else {
-            Write-Warning ("Script 06 completed text log remains in staging because publication failed: {0}" -f $publishResult.Path)
-        }
+        catch { Add-ReportingError "Text log publication failed. $($_.Exception.Message)" }
+        $script:RuntimeLogPath = $null
     }
+    if ($script:YamlLogPath) { Write-YamlLog }
+    if ($script:RebootRequested -and -not $script:ReportingErrors.Count) {
+        Write-Telemetry -Intent
+        if (-not $script:ReportingErrors.Count) { return }
+    }
+    if ($script:RebootRequested) {
+        $script:RebootRequested = $false
+        $script:RebootOutcome = 'DeferredReportingFailure'
+        Write-Warning 'Automatic restart held because the run could not be recorded. Check local logs before restarting.'
+    }
+    Write-Telemetry
+    if ($script:ReportingErrors.Count -and $script:YamlLogPath) { Write-YamlLog }
 }
 
 function Test-UpdateRebootAllowed {
@@ -1425,21 +1781,85 @@ function Get-CCFreeze41 {
     } catch {$script:FreezeNote=$_.Exception.Message;return 'Unknown'}
 }
 function Assert-UpdateRebootThawed {
-    $df421=Get-CCFreeze41
-    if ($df421 -notin 'Thawed','NotInstalled') {throw "Deep Freeze $df421 ($script:FreezeNote)"}
+    $script:FreezeState = Get-CCFreeze41
+    if ($script:FreezeState -notin 'Thawed','NotInstalled') {
+        throw "Deep Freeze $($script:FreezeState) ($script:FreezeNote). Update activity is blocked."
+    }
+}
 
+function Assert-UpdateWorkAllowed {
+    # Reboot permission and update permission are independent.
+    Assert-Lab26Thawed
+    if ($script:QueuedScan) {
+        $now = Get-Date
+        if ($now.DayOfWeek -ne 'Sunday' -or $now.TimeOfDay -lt [timespan]'01:00:00' -or
+            $now.TimeOfDay -ge [timespan]'20:45:00') { throw 'Scheduled Windows Update window is closed.' }
+        $policy = Get-MaintenancePolicy -Path 'C:\Scripts\Maintenance.Policy.json' -ErrorAction Stop
+        $check = Test-MaintenanceWindow -ScriptName $script:ScriptName -Policy $policy
+        if ($true -ne $check.Allowed) { throw 'Maintenance policy does not permit this queued pass.' }
+    }
+}
+
+function Request-UpdateRestart {
+    # Called after publication. Only the native command's result confirms scheduling.
+    $script:WUStage = 'Reboot'
+    try {
+        Assert-UpdateRebootThawed
+        if (-not (Test-UpdateRebootAllowed)) {
+            $script:RebootRequested = $false
+            $script:RebootOutcome = 'DeferredOutsideMaintenance'
+            if ($script:ExitCode -ne 3) { $script:OverallResult = 'RebootDeferredOutsideMaintenance' }
+            Write-Warning 'Maintenance reboot cutoff reached during publication. Restart deferred.'
+            return
+        }
+        & "$env:WINDIR\System32\shutdown.exe" /r /f /t $RebootDelaySeconds /c 'Windows Update installation completed. Restart to finish applying pending updates.' | Out-Null
+        $script:ShutdownExitCode = $LASTEXITCODE
+        if ($null -eq $script:ShutdownExitCode -or $script:ShutdownExitCode -ne 0) {
+            throw "shutdown.exe returned exit code $($script:ShutdownExitCode)."
+        }
+        $script:RebootInitiated = $true
+        $script:RebootOutcome = 'Scheduled'
+        Write-Host "Restart scheduled in $RebootDelaySeconds seconds. Keep the computer thawed until updates finish."
+    }
+    catch {
+        $script:WUError = Get-LabWUFailure $_
+        $script:FailureMessage = $_.Exception.Message
+        $script:OverallResult = 'RebootRequestFailed'
+        $script:RebootOutcome = 'Failed'
+        $script:ExitCode = 2
+        $script:ErrorCount++
+        Write-Warning "Restart was not scheduled. $script:FailureMessage"
+    }
 }
 
 # Main
-Initialize-Logging
-
-if (-not (Test-IsAdministrator)) {
-    $script:FailureMessage = 'The script must run as Administrator or SYSTEM.'
-    Write-Log $script:FailureMessage 'ERROR'
-    Complete-Run -Status 'Failed' -Code 1
+if (-not (Test-IsAdministrator) -or -not [Environment]::Is64BitProcess) {
+    Write-Error 'Run Script 06 with 64-bit Windows PowerShell as Administrator or SYSTEM.' -ErrorAction Continue
     exit 1
 }
-
+try {
+    $script:WUStage = 'Framework'
+    $MaintenanceFrameworkPath = 'C:\Scripts\Maintenance.Framework.psm1'
+    Import-Module -Name $MaintenanceFrameworkPath -Force -DisableNameChecking -ErrorAction Stop
+    $currentFrameworkVersion = [version](Get-MaintenanceFrameworkVersion)
+    if ($currentFrameworkVersion -lt [version]'2.4.0') {
+        throw "Script 06 requires Maintenance.Framework.psm1 version 2.4.0 or newer. Found $currentFrameworkVersion."
+    }
+    $MaintenanceConfig = Initialize-MaintenanceEnvironment -ScriptRoot 'C:\Scripts' -LogRoot $LogFolder -ErrorAction Stop
+    $script:WUStage = 'Logging'
+    Initialize-Logging
+}
+catch {
+    $script:WUError = Get-LabWUFailure $_
+    $script:FailureMessage = $_.Exception.Message
+    $script:ErrorCount++
+    $script:OverallResult = 'Failed'
+    $script:ExitCode = 1
+    Write-Error "Script 06 preflight failed. $script:FailureMessage" -ErrorAction Continue
+    # The local snapshot is independent of the shared NDJSON writer.
+    Write-Telemetry
+    exit 1
+}
 try {
     Write-Log "Starting $($script:ScriptName) version $($script:ScriptVersion)." 'INFO'
     Write-Log "Active staged text log path: $($script:RuntimeLogPath)" 'INFO'
@@ -1450,23 +1870,26 @@ try {
     Write-Log ("Filesystem preflight: "+$script:Fs410.Reason) 'INFO'
     $script:BuildBefore = Get-WindowsBuildSnapshot
     if ($script:BuildBefore) { $null=Set-Lab26Decision }
-    if (Test-UpdateRebootAllowed) { Assert-Lab26Thawed }
+    Assert-UpdateWorkAllowed
+    Write-Log "Deep Freeze state verified: $script:FreezeState ($script:FreezeNote)." 'INFO'
     Ensure-PSWindowsUpdate
-    $script:WUStage='BeforeScan'
+    $script:WUStage = 'BeforeScan'
     $script:LastUpdateBefore = Get-LastSuccessfulUpdate
     $script:RebootBefore = Get-PendingRebootState
-    $script:UpdatesBefore = @(Get-AvailableUpdateSnapshot -Phase 'Before')
-    $script:P4BeforeOK=$true
-    $script:Wave26.OfferedBefore=(@($script:UpdatesBefore | Where-Object { Test-Lab26Offer $_ }).Count -gt 0)
-
     if ($ResetWUComponentsFirst) {
-    $script:WUStage='Reset'
+        $script:WUStage = 'Reset'
         Reset-WUComponentsSafe
         Import-LabVerifiedWU
     }
 
-    $script:WUStage='Install'
+    # Scan only after any requested reset. Use a fresh baseline for targeting.
+    $script:WUStage = 'BeforeScan'
+    $script:UpdatesBefore = @(Get-AvailableUpdateSnapshot -Phase 'Before')
+    $script:P4BeforeOK = $true
+    $script:Wave26.OfferedBefore = (@($script:UpdatesBefore | Where-Object { Test-Lab26Offer $_ }).Count -gt 0)
+    $script:WUStage = 'Install'
     Install-AvailableWindowsUpdates
+    $script:InstallComplete = $true
 
     $script:BuildAfter = Get-WindowsBuildSnapshot
     $script:LastUpdateAfter = Get-LastSuccessfulUpdate
@@ -1479,9 +1902,8 @@ try {
     $summary = Get-UpdateSummary
 
     if ($summary.AvailableBeforeScan -lt $summary.AvailableBefore) {
-        Write-Log ("Pre-scan reported {0} update(s), but the install stream identified {1} unique update candidate(s). Using {1} for UpdatesAvailableBefore telemetry." -f `
-            $summary.AvailableBeforeScan,
-            $summary.InstallCandidatesDetected) 'WARN'
+        Write-Log ("Pre-scan count {0}. The combined list contains {1} unique offers including install candidates." -f
+            $summary.AvailableBeforeScan,$summary.AvailableBefore) 'WARN'
     }
 
     Write-Log ("Elastic Windows Update summary: AvailableBefore={0}; Installed={1}; Failed={2}; RemainingAfter={3}; SkippedOrDeferred={4}" -f `
@@ -1501,17 +1923,24 @@ try {
         Write-Log ("Skipped/deferred update remains available: KB={0} | Title={1}" -f $update.KB, $update.Title) 'WARNING'
     }
 
+    if ($summary.Unconfirmed -gt 0) {
+        Write-Log "$($summary.Unconfirmed) update(s) have no final installation result. See UnconfirmedUpdates." 'WARN'
+    }
     if ($summary.Failed -gt 0) {
         $status = 'CompletedWithUpdateFailures'
         $code = 3
     }
+    elseif ($null -eq $script:RebootAfter.Required) {
+        throw 'The restart requirement could not be determined. Review the pending reboot checks.'
+    }
+    elseif ($script:RebootAfter.Required) {
+        # Script 15 must stop closeout even when other updates remain or a coordinator owns the restart.
+        $status = 'SuccessRebootRequired'
+        $code = 3010
+    }
     elseif ($summary.RemainingAfter -gt 0) {
         $status = 'CompletedWithRemainingUpdates'
         $code = 0
-    }
-    elseif ($script:RebootAfter.Required) {
-        $status = 'SuccessRebootRequired'
-        $code = 3010
     }
     elseif ($script:WarningCount -gt 0) {
         $status = 'SuccessWithWarnings'
@@ -1521,69 +1950,39 @@ try {
         $status = 'Success'
         $code = 0
     }
-
     if ($script:RebootAfter.Required) {
         if (Test-UpdateRebootAllowed) {
+            $script:WUStage = 'RebootCheck'
             Assert-UpdateRebootThawed
-            $requestReboot = $true
             $script:RebootRequested = $true
-            Write-Log "Update pass complete. A restart will be requested in $RebootDelaySeconds seconds after publishing this run's logs. Keep the computer thawed." 'WARNING'
+            $script:RebootOutcome = 'Planned'
+            Write-Log "A restart will be requested with a $RebootDelaySeconds second delay after recording the pass. Keep this computer thawed." 'INFO'
         }
         else {
-            Write-Log 'Windows reports that a reboot is required. Restart deferred by -NoReboot or the Sunday maintenance window; a coordinator may handle it. For manual out-of-window repair, use -AllowReboot.' 'INFO'
+            $script:RebootOutcome = if ($NoReboot) { 'DeferredByNoReboot' } else { 'DeferredOutsideMaintenance' }
+            Write-Log "Restart required and deferred. Reason: $script:RebootOutcome." 'INFO'
         }
     }
 
-    Complete-Run -Status $status -Code $code
 }
 catch {
-    $script:WUError=Get-LabWUFailure $_
+    $script:WUError = Get-LabWUFailure $_
     $script:FailureMessage = $_.Exception.Message
-    Write-Log "Script failed: $($script:FailureMessage)" 'ERROR'
-
-    if (-not $script:BuildAfter) { $script:BuildAfter = Get-WindowsBuildSnapshot }
-    if (-not $script:LastUpdateAfter) { $script:LastUpdateAfter = Get-LastSuccessfulUpdate }
-    if (-not $script:RebootAfter) { $script:RebootAfter = Get-PendingRebootState }
-
-    Complete-Run -Status 'Failed' -Code 2
-    exit 2
+    $script:RebootRequested = $false
+    Write-Log "Script failed during $($script:WUStage). $script:FailureMessage" 'ERROR'
+    if ($script:WUStage -in 'Install','AfterScan','Summary','RebootCheck' -and $script:FreezeState -in 'Thawed','NotInstalled') {
+        if (-not $script:BuildAfter) { $script:BuildAfter = Get-WindowsBuildSnapshot }
+        if (-not $script:LastUpdateAfter) { $script:LastUpdateAfter = Get-LastSuccessfulUpdate }
+        if (-not $script:RebootAfter) { $script:RebootAfter = Get-PendingRebootState }
+    }
+    $status = 'Failed'
+    $code = 2
 }
 
-# The completed text log has been published; do not append to it again.
-if ($requestReboot) {
-    try {
-    $script:WUStage='Reboot'
-        Assert-UpdateRebootThawed
-        if (-not (Test-UpdateRebootAllowed)) {
-            $script:RebootRequested = $false
-            $script:OverallResult = 'RebootDeferredOutsideMaintenance'
-            if ($code -eq 0) { $code = 3010 }
-            $script:ExitCode = $code
-            Write-YamlLog
-            Write-Telemetry
-            Write-Warning 'Maintenance reboot cutoff reached while publishing results; restart deferred.'
-            exit $code
-        }
-        & "$env:WINDIR\System32\shutdown.exe" /r /f /t $RebootDelaySeconds /c 'Windows Update installation completed; restart to finish applying pending updates.' | Out-Null
-        $script:ShutdownExitCode = $LASTEXITCODE
-        if ($script:ShutdownExitCode -ne 0) { throw "shutdown.exe returned exit code $($script:ShutdownExitCode)." }
-        $script:RebootInitiated = $true
-        if ($code -eq 0) { $code = 3010 }
-        $script:ExitCode = $code
-        Write-YamlLog
-        Write-Telemetry
-        Write-Host "Restart scheduled in $RebootDelaySeconds seconds. Keep the computer thawed until updates finish."
-    }
-    catch {
-        $script:WUError=Get-LabWUFailure $_
-    $script:FailureMessage = $_.Exception.Message
-        $script:OverallResult = 'RebootRequestFailed'
-        $script:ExitCode = 2
-        $script:ErrorCount++
-        Write-YamlLog
-        Write-Telemetry
-        Write-Warning "Update pass finished, but the restart was not scheduled: $($_.Exception.Message)"
-        exit 2
-    }
+Complete-Run -Status $status -Code $code
+if ($script:RebootRequested -and -not $script:ReportingErrors.Count) {
+    Request-UpdateRestart
+    Write-YamlLog
+    Write-Telemetry
 }
-exit $code
+exit $script:ExitCode

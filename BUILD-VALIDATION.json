@@ -1,10 +1,35 @@
 {
-  "PackageVersion": "3.0.24",
-  "PowerShellParserExecuted": false,
+  "PackageVersion": "3.0.25",
+  "PowerShellParserExecuted": true,
+  "ParserVersion": "7.6.9",
+  "ManagedFiles": 26,
+  "UpdatedManagedScriptsAndModules": 24,
+  "Standalone": 4,
+  "OptionalCandidates": 1,
+  "TechUtils": {
+    "Version": "1.16.0",
+    "VerifyOnly": "PASS",
+    "LocalChecks": 83,
+    "Rejected": [
+      "Malformed SHA-256 pin",
+      "Modified dependency",
+      "Missing dependency",
+      "Symbolic link"
+    ],
+    "ReadableDependencies": 11,
+    "StandaloneOnlyMenuOptions": [
+      13,
+      17,
+      20
+    ]
+  },
   "StructuralChecks": [
-    "Managed file inventory and SHA-256 checksums",
-    "JSON parsing",
-    "Secret setting redactions"
+    "Matched version headers and SHA-256 values",
+    "Parsed JSON and PowerShell",
+    "Checked sanitized sources and unpacked payloads",
+    "Compared watchdog runtime copies",
+    "Tested simulated installer health and cleanup decisions"
   ],
-  "RequiresWindowsPowerShellValidation": true
+  "RequiresWindowsPowerShellValidation": true,
+  "LiveDeploymentTested": false
 }

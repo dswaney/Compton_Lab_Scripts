@@ -1,4 +1,7 @@
 ﻿# TechConsoleForcePatch: 1.0.0
+# ScriptVersion: 1.19.9
+# Deep Freeze: check live status, and protection drivers.
+# LastUpdated: 2026-12-22
 #requires -Version 5.1
 #requires -RunAsAdministrator
 <#
@@ -11,22 +14,36 @@
     from a serial-bound full-run cache with its original collection timestamps.
     New selected Windows errors are emitted as endpoint.system_error events.
 
+    A requested full run falls back to lightweight reporting if Deep Freeze
+    is frozen or uncertain. -Force never bypasses these protections.
+    -VerifyPhase runs an independent Windows, Apps, Boot or Publish check.
+    A policy deferral leaves counts unknown and is not a passed verification.
+    Exit 0 covers completed runs, findings and expected deferrals. Check Status.
+    Exit 2 indicates collector failure or incomplete verification. Exit 4
+    indicates a reporting failure. Preflight exceptions terminate the script.
+
     Full inventory (the Sunday scheduled run, or a manual run without -InventoryOnly)
     also emits endpoint.storage.evidence rows for every fixed drive letter, large
     directories/files and Windows Installer package metadata/duplicate groups.
-    This is observation only. Large-object thresholds, row caps, partial scans,
+    The storage scan is read-only. Large-object thresholds, row caps, partial scans,
     hash coverage and collection timestamps are included for backend comparisons.
-    Periodic -InventoryOnly retains on-demand >75% disk diagnostics, but skips
+    Periodic -InventoryOnly runs threshold scans only in expanded mode and skips
     the weekly package metadata/hash audit and per-path evidence event stream.
 
     Collects hardware, operating system, performance, storage, security,
     networking, update, event-log, service, management-agent, and normalized
     managed-software inventory.
 
-    Writes one endpoint.health summary event, one endpoint.health.finding event
-    for every Warning or Critical finding, and one endpoint.software event for
-    every tracked package. Software removals are emitted as tombstone events so
-    an Elastic latest-state transform can accurately represent current state.
+    Full runs can configure restricted WinRM and scoped DEMO auditing and
+    write a local Autopilot CSV. BitLocker checks collect evidence only.
+    Full and refresh runs append endpoint.health with fresh findings.
+    Without a usable baseline, a refresh emits endpoint.health.refresh.
+    Full runs emit endpoint.software records. Unreadable registry sources
+    suppress removals and preserve the previous software baseline.
+    Verification phases emit maintenance.update_verification separately.
+    Deferred verification returns 0. Missing evidence returns 2.
+    The local telemetry file records publication for agent pickup.
+    Confirmation of ingestion in Elastic is a separate check.
 
     The script is fault-tolerant: individual collectors can fail without
     preventing the remaining endpoint snapshot from being written.
@@ -47,7 +64,9 @@
     C:\Logs\Maintenance-Telemetry.ndjson
     C:\Logs\14_Endpoint_Health_Inventory.latest.json
     C:\Logs\14_Endpoint_Health_Inventory.StorageEvidence.latest.json
-    C:\Logs\14_Endpoint_Health_Inventory.log
+    C:\Logs\<COMPUTERNAME>-14_Endpoint_Health_Inventory-<timestamp>.log
+    C:\Logs\14A_Operational_Health.latest.json
+    C:\Logs\14_Verify_<phase>.latest.json
     C:\ProgramData\Compton\Autopilot\<COMPUTERNAME>-Autopilot.csv
     C:\ProgramData\Compton\Inventory\SoftwareInventory.latest.json
     C:\ProgramData\Compton\Inventory\BIOSSettings.latest.json
@@ -56,12 +75,26 @@
 
 .NOTES
     ScriptName:    14_Endpoint_Health_Inventory.ps1
-    ScriptVersion: 1.15.1
-    Audit scope:   Registry Success / service SetValue auditing applies only to SSC* hosts.
+    ScriptVersion: 1.19.9
+    Audit scope:   Registry Success / service SetValue auditing applies only to DEMO* hosts.
                    Requires Administrator/SYSTEM and a thawed system for persistence.
                    Elastic System/Security event collection must be configured separately.
-    LastUpdated:   2026-11-10
-    Changes:       v1.15.1 inventories Firefox update-channel evidence for automatic software catalog matching.
+    LastUpdated:   2026-12-18
+    Changes:       v1.19.9 adds installer health and registered source checks.
+    Previous:      v1.19.8 protects frozen systems, checks phase evidence and telemetry
+                   writes, and fixes disk, software, event, time and service reporting.
+    Previous:      v1.19.2 retains publisher and WinGet match method.
+    Previous:      v1.19.1 adds BIOS SoftwareElementState and motherboard Tag.
+    Previous:      v1.19.0 measures local event log size and observed history without publishing additional event contents.
+    Previous:      v1.18.2 reports MDM enrollment task, MFA and last script 04 decision.
+    Previous:      v1.18.1 adds direct NVMe SMART health and trend counters.
+    Previous:      v1.18.0 adds Intune and recovery backup evidence with SSD hardware health.
+                   v1.17.2 includes installed driver versions and vendor scan packages.
+    Previous:      v1.17.0 adds bounded full-run missing-update scans and timestamped script 03 application evidence.
+    Previous:      v1.16.2 opens the existing global mutex with minimum rights, grants SYSTEM/admin rights on new locks, and always releases it.
+    Previous:      v1.16.1 reads uninstall values via .NET to bypass registry-provider cast failures; preserves baseline on partial inventory.
+    Previous:      v1.16.0 adds weekly local accounts, direct admins, non-special SMB shares, loaded-user software, runtimes and scoped portable executable inventory.
+    Previous:      v1.15.1 inventories Firefox update-channel evidence for automatic software catalog matching.
     Previous:      v1.15.0 combines v1.13.5 collector/task fixes with seven-day crash diagnostics and publishes crash incidents/checkpoints after normal collection.
     Previous:      v1.13.5 publishes bounded collector exception, source-line and stack evidence in findings and collector telemetry.
     Previous:      v1.13.4 suppresses WinSAT inactivity findings while preserving actual failed executions.
@@ -78,7 +111,7 @@
                    v1.10.1 queries numeric Registry audit policy with the Windows API.
                    v1.10.0 adds read-only periodic reporting, full-inventory cache,
                    bounded incremental Windows error telemetry and per-script overlap prevention.
-                   v1.9.1 adds SSC-only update-service registry auditing.
+                   v1.9.1 adds DEMO-485 update-service registry auditing.
                    v1.9.0 adds Dell TechDirect warranty collection with a serial-bound,
                    persistent local snapshot. HP and Dell now publish the same normalized
                    warranty fields, while Dell API credentials remain outside logs,
@@ -176,6 +209,7 @@
 
 [CmdletBinding()]
 param(
+    [ValidateSet('Windows','Apps','Boot','Publish')][string]$VerifyPhase,
     [switch]$InventoryOnly,
 
     [string]$InventoryRefreshCachePath = 'C:\ProgramData\Compton\Inventory\HealthRefreshCache.latest.json',
@@ -241,7 +275,7 @@ param(
     [ValidateRange(1, 365)]
     [int]$ScheduledTaskStaleDays = 14,
 
-    [string]$DnsTestName = 'compton.edu',
+    [string]$DnsTestName = 'example.invalid',
 
     [string]$HealthBaselinePath = 'C:\Scripts\EndpointHealth.Baseline.json',
 
@@ -283,6 +317,7 @@ param(
     [ValidateRange(1, 730)]
     [int]$HPWarrantyExpirationWarningDays = 90,
 
+    [string[]]$PortableInventoryRoots = @('C:\Tools','C:\PortableApps'),
     [string]$SoftwareInventoryPolicyPath = 'C:\Scripts\SoftwareInventory.Policy.json',
 
     [string]$SoftwareInventorySnapshotPath = 'C:\ProgramData\Compton\Inventory\SoftwareInventory.latest.json',
@@ -309,23 +344,451 @@ param(
 
     [string]$HpBiosConfigShare = '\\SERVER\DeploymentShare\HP_Bios_Config',
 
-    [string]$DellCommandConfigureShare = '\\SERVER\DeploymentShare\Dell\Command Configure'
-,
+    [string]$DellCommandConfigureShare = '\\SERVER\DeploymentShare\Dell\Command Configure',
+
     [switch]$Force
 )
 
 Set-StrictMode -Version 2.0
 $ErrorActionPreference = 'Stop'
+if (-not [Environment]::Is64BitProcess) { throw 'Run Script 14 in 64-bit Windows PowerShell to read both registry views.' }
+$script:LogWriteFailure=$null
+$script:RequestedFull=(-not $InventoryOnly)
+$script:FullDeferred=$false
 
 $script:ScriptName       = '14_Endpoint_Health_Inventory.ps1'
-$script:ScriptVersion    = '1.15.1'
+$script:ScriptVersion    = '1.19.9'
+$script:RegistryInventoryReadIssues = New-Object System.Collections.Generic.List[object]
 $script:RunId            = [guid]::NewGuid().Guid
 $script:StartTime        = Get-Date
-# One per-script mutex also protects direct/manual runs from overlapping the scheduled run.
-$script:InventoryMutex = New-Object Threading.Mutex($false, 'Global\Compton_EndpointHealthInventory')
-try { $inventoryMutexAcquired = $script:InventoryMutex.WaitOne(0) }
-catch [Threading.AbandonedMutexException] { $inventoryMutexAcquired = $true }
-if (-not $inventoryMutexAcquired) { $script:InventoryMutex.Dispose(); exit 0 }
+
+function ConvertTo-InventoryUtc {
+    param($Value)
+    if ($Value -is [datetimeoffset]) { return $Value.UtcDateTime }
+    if ($Value -is [datetime]) { return $Value.ToUniversalTime() }
+    if ([string]::IsNullOrWhiteSpace([string]$Value)) { throw 'Missing timestamp.' }
+    return [datetimeoffset]::Parse([string]$Value,[Globalization.CultureInfo]::InvariantCulture,[Globalization.DateTimeStyles]::AssumeLocal).UtcDateTime
+}
+
+function Write-JsonAtomically {
+    param([Parameter(Mandatory)][string]$Path,[Parameter(Mandatory)][string]$Json)
+    # Prepare a complete file on the same volume. Do not delete a good snapshot before replacement.
+    $file = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path)
+    $tmp = $file + '.' + [guid]::NewGuid().ToString('N') + '.tmp'
+    try {
+        $bytes = [Text.Encoding]::UTF8.GetBytes($Json)
+        $stream = [IO.File]::Open($tmp,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None)
+        try { $stream.Write($bytes,0,$bytes.Length); $stream.Flush($true) }
+        finally { $stream.Dispose() }
+        if ([IO.File]::ReadAllText($tmp) -cne $Json) { throw "Snapshot read-back failed for $Path." }
+        if ([IO.File]::Exists($file)) {
+            [IO.File]::Replace($tmp,$file,[System.Management.Automation.Language.NullString]::Value)
+        } else { [IO.File]::Move($tmp,$file) }
+    } finally { if ([IO.File]::Exists($tmp)) { [IO.File]::Delete($tmp) } }
+}
+
+function Write-InventoryLine {
+    param([Parameter(Mandatory)][string]$Path,[Parameter(Mandatory)][string]$JsonLine)
+    # A void-returning framework is valid. Explicit rejection must stop the associated checkpoint.
+    $responses = @(Write-MaintenanceTelemetryLine -Path $Path -JsonLine $JsonLine -ErrorAction Stop)
+    foreach ($response in $responses) {
+        if ($null -eq $response) { continue }
+        if ($response -is [bool] -and -not $response) { throw 'The maintenance framework rejected the telemetry append.' }
+        if ($response -is [Collections.IDictionary]) {
+            if ($response.Contains('Success') -and $false -eq $response['Success']) { throw 'Telemetry append failed.' }
+        } elseif ($response.PSObject.Properties['Success'] -and $false -eq $response.Success) {
+            throw 'Telemetry append failed.'
+        }
+    }
+}
+
+function Save-InventorySummary {
+    param([Parameter(Mandatory)]$Record,[string]$Path,[string]$Stream)
+    # A reporting failure must remain visible locally even if the append fails.
+    $saved=$false
+    try {
+        Write-JsonAtomically -Path $Path -Json (ConvertTo-Json -InputObject $Record -Depth 16)
+        $saved=$true
+    } catch {
+        $Record.Status='ReportingFailed'
+        $Record['ExitCode']=4
+        $Record['FailureMessage']="Local snapshot failed. $($_.Exception.Message)"
+        Write-Warning $Record.FailureMessage
+    }
+    try {
+        Write-InventoryLine -Path $Stream -JsonLine (ConvertTo-Json -InputObject $Record -Depth 16 -Compress)
+    } catch {
+        $Record.Status='ReportingFailed'
+        $Record['ExitCode']=4
+        $Record['FailureMessage']="Telemetry append failed. $($_.Exception.Message)"
+        Write-Warning $Record.FailureMessage
+        if ($saved) {
+            try { Write-JsonAtomically -Path $Path -Json (ConvertTo-Json -InputObject $Record -Depth 16) }
+            catch { Write-Warning "Could not mark local snapshot failed. $($_.Exception.Message)" }
+        }
+    }
+}
+
+function Get-UpdateAccess {
+    param([string]$Freeze,[switch]$Applications)
+    if ($Freeze -notin 'Thawed','NotInstalled') {
+        return [pscustomobject]@{Allowed=$false;Status=$(if ($Freeze -eq 'Frozen') {'Deferred'} else {'Unknown'});Reason="Deep Freeze state $Freeze. Live query withheld."}
+    }
+    if (-not $Applications) {
+        try {
+            $service=Get-CimInstance -ClassName Win32_Service -Filter "Name='wuauserv'" -OperationTimeoutSec 15 -ErrorAction Stop
+            if (-not $service -or $service.StartMode -notin 'Auto','Manual','Disabled') { throw 'Could not verify Windows Update startup mode.' }
+            if ($service.StartMode -eq 'Disabled') {
+                return [pscustomobject]@{Allowed=$false;Status='Deferred';Reason='Windows Update is disabled. Service settings left unchanged.'}
+            }
+        } catch { return [pscustomobject]@{Allowed=$false;Status='Unknown';Reason=$_.Exception.Message} }
+    }
+    return [pscustomobject]@{Allowed=$true;Status='Allowed';Reason=$null}
+}
+
+function Get-CCFreeze41 {
+    $script:FreezeNote='DFC unavailable'
+    $script:Dfc421=$null
+    $script:Exit421=$null
+    $found=$false
+    try {
+        if (![Environment]::Is64BitProcess) {throw 'Use 64-bit Windows PowerShell'}
+        $dirs=@("$env:ProgramFiles\Faronics\Deep Freeze","$env:SystemDrive\Program Files (x86)\Faronics\Deep Freeze")
+        $files=@("$env:WINDIR\SysWOW64\DFC.exe","$env:WINDIR\System32\DFC.exe") + @($dirs | ForEach-Object {"$_\Install C-0\DFC.exe";"$_\DFC.exe"})
+        foreach ($file in $files) {
+            if (!(Test-Path -LiteralPath $file -PathType Leaf -ErrorAction Stop)) {continue}
+            $script:Dfc421=$file
+            $found=$true
+            try {
+                $p=Start-Process -FilePath $file -ArgumentList 'get /ISFROZEN' -PassThru -WindowStyle Hidden -ErrorAction Stop
+                try {
+                    $null=$p.Handle
+                    if (!$p.WaitForExit(8000)) {throw 'DFC timed out'}
+                    $p.Refresh()
+                    $code=$p.ExitCode
+                    $script:Exit421=$code
+                    if ($null -eq $code) {throw 'No DFC exit code'}
+                    $script:FreezeNote="DFC exit $code"
+                    if ($code -eq 0) {return 'Thawed'}
+                    if ($code -eq 1) {return 'Frozen'}
+                } finally {$p.Dispose()}
+            } catch {$script:FreezeNote=$_.Exception.Message}
+            break
+        }
+        $full=$false
+        $reason='Protection components detected without a usable DFC status'
+        $pattern='DeepFrz|DfDisk|FarDisk|DFVol'
+        $drivers=@(Get-CimInstance -ClassName Win32_SystemDriver -OperationTimeoutSec 15 -ErrorAction Stop)
+        if (!$drivers.Count) {throw 'Driver inventory returned no records'}
+        foreach ($driver in $drivers) {
+            if ($driver.Name -match "^($pattern)" -or "$($driver.DisplayName) $($driver.PathName)" -match "Deep\s*Freez|$pattern") {
+                $full=$true
+                $reason="Protection driver $($driver.Name) detected without a usable DFC status"
+            }
+        }
+        foreach ($file in (Get-ChildItem -LiteralPath "$env:WINDIR\System32\drivers" -Filter '*.sys' -ErrorAction Stop)) {
+            if ($file.Name -match "^($pattern)") {$full=$true;$reason="Protection driver file $($file.Name) found"}
+        }
+        foreach ($entry in (Get-ChildItem -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Services' -ErrorAction Stop)) {
+            if ($entry.PSChildName -match "^($pattern)") {$full=$true;$reason="Protection driver registration $($entry.PSChildName) found"}
+        }
+        foreach ($dir in $dirs) {
+            if (Test-Path -LiteralPath "$dir\Install C-0\FrzState2k.exe" -PathType Leaf -ErrorAction Stop) {$full=$true;$reason='FrzState2k.exe present without a usable DFC status'}
+        }
+        if ($found) {return 'Unknown'}
+        $services=@(Get-CimInstance -ClassName Win32_Service -OperationTimeoutSec 15 -ErrorAction Stop)
+        if (-not $services.Count) { throw 'Service inventory returned no records.' }
+        foreach ($service in $services) {
+            if ($service.Name -in 'DFServ','DeepFrz' -or $service.DisplayName -match 'Deep\s*Freeze') {
+                $full=$true
+                $reason="Protection service $($service.Name) found without usable DFC status"
+            }
+        }
+        if ($full) {$script:FreezeNote=$reason;return 'Unknown'}
+        $script:FreezeNote='No DFC or Deep Freeze protection markers detected'
+        return 'NotInstalled'
+    } catch {$script:FreezeNote=$_.Exception.Message;return 'Unknown'}
+}
+
+function Get-UpdateBootEvidence {
+    param([bool]$ReadAgent=$false)
+    $data=[ordered]@{BootUtc=$null; State='NoRecentRun'; AfterRun=$null; RunId=$null; MatchedKBs=@(); UnconfirmedKBs=@(); PendingNow=$null}
+    try {
+        $os=Get-CimInstance -ClassName Win32_OperatingSystem -OperationTimeoutSec 15 -ErrorAction Stop
+        $boot=ConvertTo-InventoryUtc $os.LastBootUpTime
+        $now=[datetime]::UtcNow
+        if ($boot.Year -lt 2000 -or $boot -gt $now) { throw 'OS boot time is invalid.' }
+        $data.BootUtc=$boot.ToString('o')
+        if ($ReadAgent) {
+            try {
+                $pending=(New-Object -ComObject Microsoft.Update.SystemInfo -ErrorAction Stop).RebootRequired
+                if ($pending -is [bool]) { $data.PendingNow=$pending }
+            } catch { $data['PendingReadError']=$_.Exception.Message }
+        }
+        $file=Join-Path $LogDirectory '06_Weekend_Windows_Updates.latest.json'
+        if (!(Test-Path -LiteralPath $file -PathType Leaf -ErrorAction Stop)) { return $data }
+        $r=Get-Content -LiteralPath $file -Raw -Encoding UTF8 -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
+        $t=ConvertTo-InventoryUtc $r.EndTime
+        if ($r.ComputerName -ne $env:COMPUTERNAME -or $t -lt $now.AddDays(-7) -or $t -gt $now -or
+            ($r.PSObject.Properties['ScriptName'] -and $r.ScriptName -ne '06_Weekend_Windows_Updates.ps1')) { return $data }
+        if (-not $r.RunId) { throw 'Script 06 report lacks a run ID.' }
+        $data.RunId=[string]$r.RunId
+        $data.AfterRun=($boot -gt $t)
+        $data['RebootInitiated']=$r.RebootInitiated
+        $data['RunEndUtc']=$t.ToString('o')
+        $data['PendingAfterRun']=$null
+        if ($r.PSObject.Properties['PendingRebootAfter'] -and $r.PendingRebootAfter -is [bool]) {
+            $data.PendingAfterRun=$r.PendingRebootAfter
+        }
+        if ($r.PSObject.Properties['Status']) {
+            $data['UpdateRunStatus']=[string]$r.Status
+            if ($r.Status -in 'Failed','ReportingFailed','Initializing') {
+                $data.State='UpdateRunIncomplete'
+                return $data
+            }
+        }
+        $data.State='NoLaterBoot'
+        if ($data.AfterRun) {
+            $data.State='LaterBoot'
+            $want=@([regex]::Matches(($r.InstalledKBs -join ' '),'(?i)\b(?:KB)?(\d{6,9})\b') | ForEach-Object { 'KB'+$_.Groups[1].Value } | Sort-Object -Unique)
+            if ($want.Count) {
+                $data.State='HotfixQueryUnavailable'
+                $data.UnconfirmedKBs=$want
+                try {
+                    $have=@(Get-HotFix -ErrorAction Stop | Select-Object -ExpandProperty HotFixID)
+                    $data.MatchedKBs=@($want | Where-Object { $_ -in $have })
+                    $data.UnconfirmedKBs=@($want | Where-Object { $_ -notin $have })
+                    $data.State=if ($data.UnconfirmedKBs.Count) {'IncompleteHotfixEvidence'} else {'AllListedHotfixesObserved'}
+                } catch { $data['Reason']=$_.Exception.Message }
+            }
+        }
+    } catch { $data.State='Unavailable'; $data['Reason']=$_.Exception.Message }
+    return $data
+}
+
+$script:InventoryWindowsScan = {
+    $ErrorActionPreference='Stop'
+    $service=Get-CimInstance -ClassName Win32_Service -Filter "Name='wuauserv'" -OperationTimeoutSec 15 -ErrorAction Stop
+    if (!$service -or $service.StartMode -notin 'Auto','Manual') { throw 'Windows Update startup mode changed. No search started.' }
+    $session=New-Object -ComObject Microsoft.Update.Session
+    $session.ClientApplicationID='Compton Endpoint Compliance Inventory'
+    $searcher=$session.CreateUpdateSearcher()
+    $searcher.Online=$true
+    $result=$searcher.Search("(IsInstalled=0 and IsHidden=0 and Type='Software') or (IsInstalled=0 and IsHidden=1 and Type='Software')")
+    if ([int]$result.ResultCode -ne 2) { throw "Incomplete WUA search: result code $($result.ResultCode)" }
+
+    $items=@()
+    $critical=0; $security=0
+    for($i=0;$i -lt $result.Updates.Count;$i++) {
+        $u=$result.Updates.Item($i)
+        $ids=@(for($j=0;$j -lt $u.Categories.Count;$j++) { [string]$u.Categories.Item($j).CategoryID })
+        $c=$ids -contains 'E6CF1350-C01B-414D-A61F-263D14D133B4'
+        $sec=$ids -contains '0FA1201D-4330-4FA8-8AE9-B877473B6441'
+        if($c){$critical++}
+        if($sec){$security++}
+        if($c -or $sec){
+            $kb=@(for($j=0;$j -lt $u.KBArticleIDs.Count;$j++){[string]$u.KBArticleIDs.Item($j)})
+            $items += [pscustomobject]@{Title=[string]$u.Title;KBs=$kb;UpdateId=[string]$u.Identity.UpdateID;Security=$sec;Critical=$c;Hidden=[bool]$u.IsHidden;Severity=[string]$u.MsrcSeverity}
+        }
+    }
+    $info=New-Object -ComObject Microsoft.Update.SystemInfo
+    [pscustomobject]@{Status='Completed';CollectedUtc=[datetime]::UtcNow.ToString('o');CriticalMissing=$critical;SecurityMissing=$security;MissingItems=$items;RebootRequired=[bool]$info.RebootRequired;Source='Configured Windows Update source';Error=$null}
+}
+
+$script:InventoryAppScan = {
+    $ErrorActionPreference='Stop'
+    $pkg=Get-AppxPackage -AllUsers -Name Microsoft.DesktopAppInstaller | Where-Object { $_.InstallLocation -and (Test-Path -LiteralPath (Join-Path $_.InstallLocation "winget.exe") -PathType Leaf) } | Sort-Object { [version]$_.Version } -Descending | Select-Object -First 1
+    if (!$pkg) { throw 'No installed WinGet executable was found.' }
+    $exe=Join-Path $pkg.InstallLocation 'winget.exe'
+    $raw=@(& $exe list --upgrade-available --source winget --disable-interactivity 2>&1)
+    $rc=$LASTEXITCODE
+    $text=$raw -join [Environment]::NewLine
+    if($rc -ne 0){throw "WinGet list exit $rc"}
+    $matchesFound=[regex]::Matches($text,'(?im)^\s*(\d+)\s+upgrades? available\.?\s*$')
+    if($matchesFound.Count -eq 1){$n=[int]$matchesFound[0].Groups[1].Value}
+    elseif($text -match '(?im)^\s*No available upgrade found\.?\s*$'){$n=0}
+    elseif($text -match '(?im)^\s*Name\s+Id\s+Version\s+Available'){
+        $tableRows=@($raw | Where-Object { $_ -match '^.+?\s+\S+\s+\S+\s+\S+\s+winget\s*$' })
+        if(!$tableRows.Count){throw 'Could not verify WinGet rows'}
+        $n=$tableRows.Count
+    }
+    else{throw 'WinGet did not provide an unambiguous upgrade count.'}
+    [pscustomobject]@{CollectedUtc=[datetime]::UtcNow.ToString('o');Offers=$n;Scope='SYSTEM winget source'}
+}
+
+
+# Use the SAME global name as scheduled runs; never fall back to a per-session lock.
+function Open-InventoryMutexHandle {
+    param([string]$Name)
+    $rights = [Security.AccessControl.MutexRights]::Synchronize -bor [Security.AccessControl.MutexRights]::Modify
+    try { return [Threading.Mutex]::OpenExisting($Name,$rights) }
+    catch [Threading.WaitHandleCannotBeOpenedException] { }
+    # A newly created lock explicitly permits both SYSTEM and elevated local admins.
+    $security = New-Object Security.AccessControl.MutexSecurity
+    foreach ($sidText in @('S-1-5-18','S-1-5-32-544')) {
+        $sid = New-Object Security.Principal.SecurityIdentifier($sidText)
+        $rule = New-Object Security.AccessControl.MutexAccessRule($sid,[Security.AccessControl.MutexRights]::FullControl,[Security.AccessControl.AccessControlType]::Allow)
+        $security.AddAccessRule($rule)
+    }
+    $created = $false
+    try {
+        return New-Object Threading.Mutex($false,$Name,[ref]$created,$security)
+    } catch [UnauthorizedAccessException] {
+        # Another process may have created it between OpenExisting and creation.
+        return [Threading.Mutex]::OpenExisting($Name,$rights)
+    }
+}
+
+function Enter-InventoryRunLock {
+    param([string]$Name='Global\Compton_EndpointHealthInventory')
+    $handle = $null
+    try {
+        $handle = Open-InventoryMutexHandle -Name $Name
+        try { $acquired = $handle.WaitOne(0) }
+        catch [Threading.AbandonedMutexException] { $acquired = $true }
+        if (-not $acquired) {
+            $handle.Dispose()
+            return [pscustomobject]@{Handle=$null;Acquired=$false}
+        }
+        return [pscustomobject]@{Handle=$handle;Acquired=$true}
+    } catch {
+        if ($null -ne $handle) { $handle.Dispose() }
+        throw "Cannot open inventory lock '$Name': $($_.Exception.Message). Run in elevated Windows PowerShell. If an older scheduled inventory still owns a restrictive lock, let it finish and retry. Inventory was not started; concurrency protection was not bypassed."
+    }
+}
+
+function Get-VerificationPhaseStatus {
+    param([string]$Phase,[datetime]$AsOf)
+    $status='NotObserved'
+    $reason='No phase report for this workstation today.'
+    $file=Join-Path $LogDirectory "14_Verify_$Phase.latest.json"
+    try {
+        if (Test-Path -LiteralPath $file -PathType Leaf -ErrorAction Stop) {
+            $prev=Get-Content -LiteralPath $file -Raw -Encoding UTF8 -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
+            $end=ConvertTo-InventoryUtc $prev.EndTime
+            if ($prev.EventType -eq 'maintenance.update_verification' -and $prev.ScriptName -eq $script:ScriptName -and
+                $prev.ComputerName -eq $env:COMPUTERNAME -and $prev.Phase -eq $Phase -and $prev.RunId -and
+                $end.ToLocalTime().Date -eq $AsOf.ToLocalTime().Date -and $end -le $AsOf.ToUniversalTime()) {
+                $status=[string]$prev.Status
+                $reason=if ($prev.PSObject.Properties['FailureMessage']) { $prev.FailureMessage } else { $null }
+                if ($status -eq 'Completed') {
+                    if ($prev.PSObject.Properties['ExitCode'] -and $prev.ExitCode -ne 0) { throw 'Phase returned an error.' }
+                    switch ($Phase) {
+                        'Windows' {
+                            if ($prev.VerificationResult.Status -ne 'Completed' -or $null -eq $prev.VerificationResult.CriticalMissing -or
+                                $null -eq $prev.VerificationResult.SecurityMissing) { throw 'Missing Windows update results.' }
+                        }
+                        'Apps' { if ($null -eq $prev.VerificationResult.Offers) { throw 'Missing application update results.' } }
+                        'Boot' { if (-not (Test-BootObservation $prev.BootEvidence)) { throw 'Insufficient boot evidence.' } }
+                    }
+                }
+            }
+        }
+    } catch { $status='Unknown'; $reason=$_.Exception.Message }
+    [pscustomobject]@{Phase=$Phase;Status=$status;Reason=$reason}
+}
+
+function Test-BootObservation {
+    param($Evidence)
+    if (-not $Evidence -or $Evidence.State -notin 'AllListedHotfixesObserved','LaterBoot','NoLaterBoot') { return $false }
+    if (-not $Evidence.RunId -or -not $Evidence.BootUtc -or -not $Evidence.RunEndUtc) { return $false }
+    if ($Evidence.State -eq 'NoLaterBoot') {
+        # A restart may have been deferred even though Script 06 did not initiate one.
+        return ($Evidence.RebootInitiated -is [bool] -and !$Evidence.RebootInitiated -and
+            $Evidence.PendingAfterRun -is [bool] -and !$Evidence.PendingAfterRun -and
+            $false -eq $Evidence.AfterRun -and $true -ne $Evidence.PendingNow)
+    }
+    return ($true -eq $Evidence.AfterRun)
+}
+
+function Invoke-InventoryVerification {
+    $v=[ordered]@{
+        EventType='maintenance.update_verification';ComputerName=$env:COMPUTERNAME;ScriptName=$script:ScriptName
+        ScriptVersion=$script:ScriptVersion;RunId=$script:RunId;Phase=$VerifyPhase;Status='Unknown'
+        StartTime=$script:StartTime.ToUniversalTime().ToString('o');ExitCode=2;FailureMessage=$null
+    }
+    $job=$null
+    try {
+        if ($VerifyPhase -in 'Windows','Apps') {
+            Start-Sleep -Seconds (Get-Random -Minimum 0 -Maximum 181)
+            $v['DeepFreezeState']=Get-CCFreeze41
+            $access=Get-UpdateAccess -Freeze $v.DeepFreezeState -Applications:($VerifyPhase -eq 'Apps')
+            if (-not $access.Allowed) {
+                $v.Status=$access.Status
+                $v.FailureMessage=$access.Reason
+            } else {
+                $job=if ($VerifyPhase -eq 'Windows') { Start-Job -ScriptBlock $script:InventoryWindowsScan }
+                     else { Start-Job -ScriptBlock $script:InventoryAppScan }
+                if (!(Wait-Job -Job $job -Timeout 240)) { throw 'Verification timeout.' }
+                $r=@(Receive-Job -Job $job -ErrorAction Stop)
+                if ($job.State -ne 'Completed' -or $r.Count -ne 1) { throw 'Incomplete verification.' }
+                if ($VerifyPhase -eq 'Windows' -and ($r[0].Status -ne 'Completed' -or $null -eq $r[0].CriticalMissing -or $null -eq $r[0].SecurityMissing)) {
+                    throw 'Incomplete Windows verification.'
+                }
+                if ($VerifyPhase -eq 'Apps' -and $null -eq $r[0].Offers) { throw 'Incomplete application verification.' }
+                $v['VerificationResult']=$r[0] | Select-Object -Property * -ExcludeProperty RunspaceId,PSComputerName,PSShowComputerName
+                $v.Status='Completed'
+            }
+        } elseif ($VerifyPhase -eq 'Boot') {
+            $v['DeepFreezeState']=Get-CCFreeze41
+            $access=Get-UpdateAccess -Freeze $v.DeepFreezeState
+            $v['BootEvidence']=Get-UpdateBootEvidence -ReadAgent $access.Allowed
+            if (Test-BootObservation $v.BootEvidence) { $v.Status='Completed' }
+            else {
+                $v.Status='Incomplete'
+                $v.FailureMessage="Boot verification incomplete. Evidence state $($v.BootEvidence.State)."
+            }
+        } else {
+            $v['PhaseStatus']=@(foreach ($k in 'Windows','Apps','Boot') { Get-VerificationPhaseStatus -Phase $k -AsOf $script:StartTime })
+            $gaps=@($v.PhaseStatus | Where-Object Status -ne 'Completed')
+            if (!$gaps.Count) { $v.Status='Completed' }
+            else {
+                $v.Status=if (@($gaps | Where-Object Status -ne 'Deferred').Count) {'Incomplete'} else {'Deferred'}
+                $v.FailureMessage=(@($gaps | ForEach-Object { "$($_.Phase)=$($_.Status)" }) -join ', ')
+            }
+        }
+    } catch { $v.Status='Unknown'; $v.FailureMessage=$_.Exception.Message }
+    finally {
+        if ($job) { Stop-Job -Job $job -ErrorAction SilentlyContinue; Remove-Job -Job $job -Force -ErrorAction SilentlyContinue }
+    }
+    $v['EndTime']=[datetime]::UtcNow.ToString('o')
+    $v['Timestamp']=$v.EndTime
+    if ($v.Status -in 'Completed','Deferred') { $v.ExitCode=0 }
+    if ($v.FailureMessage) { Write-Warning $v.FailureMessage }
+    Save-InventorySummary -Record $v -Path (Join-Path $LogDirectory "14_Verify_$VerifyPhase.latest.json") -Stream (Join-Path $LogDirectory 'Maintenance-Telemetry.ndjson')
+    return [int]$v.ExitCode
+}
+
+if ($VerifyPhase) {
+    if ($InventoryOnly) { throw 'Use -VerifyPhase or -InventoryOnly separately.' }
+    # Boot verification shares the 04:00 slot with 14A. Serialize 14V writers independently.
+    $verifyLock=Enter-InventoryRunLock -Name 'Global\Compton_EndpointHealthVerification'
+    if (-not $verifyLock.Acquired) { Write-Warning 'Another verification is active.'; exit 2 }
+    try {
+        Import-Module 'C:\Scripts\Maintenance.Framework.psm1' -Force -DisableNameChecking -ErrorAction Stop
+        if ([version](Get-MaintenanceFrameworkVersion) -lt [version]'2.4.0') { throw 'Script 14 requires Maintenance.Framework version 2.4.0 or newer.' }
+        $null=Initialize-MaintenanceEnvironment -ScriptRoot 'C:\Scripts' -LogRoot $LogDirectory
+        $phaseExit=Invoke-InventoryVerification
+    } finally {
+        try { $verifyLock.Handle.ReleaseMutex() } finally { $verifyLock.Handle.Dispose() }
+    }
+    exit $phaseExit
+}
+
+
+$inventoryLock = Enter-InventoryRunLock
+if (-not $inventoryLock.Acquired) {
+    Write-Host 'Another endpoint inventory is running; this invocation was skipped.'
+    exit 0
+}
+$script:InventoryMutex = $inventoryLock.Handle
+try {
+$script:FreezeState14=Get-CCFreeze41
+if ($script:RequestedFull -and $script:FreezeState14 -notin 'Thawed','NotInstalled') {
+    $InventoryOnly=$true
+    $script:FullDeferred=$true
+    Write-Warning "Full inventory deferred. Deep Freeze state $script:FreezeState14. Collecting lightweight observations only."
+}
 if ($InventoryOnly -and -not $PSBoundParameters.ContainsKey('EventLookbackHours')) { $EventLookbackHours = 4 }
 if ($InventoryOnly) { $ShowCollectorProgress = $false }
 $script:InventoryRefreshCache = $null
@@ -336,7 +799,8 @@ $script:PendingErrorReportingState = $null
 $script:PendingCrashIncidents = [object[]]@()
 $script:PendingCrashCheckpoint = $null
 $script:WeeklyOnlyCollectors = @('UpdateServiceRegistryAuditing','RestrictedWinRM','LocalAutopilotHardwareHash',
-    'BIOSSettingsInventory','BIOSUpdateEvidence','VendorWarranty','HardwareInventory','DriverCurrency','BiosCurrency','InstalledSoftware')
+    'BIOSSettingsInventory','BIOSUpdateEvidence','VendorWarranty','HardwareInventory','DriverCurrency','BiosCurrency','InstalledSoftware','P4Inventory',
+    'UpdateCompliance','LocalAccounts','DirectAdministrators','WorkstationShares','AdditionalRegistrySoftware','PortableExecutables','WorkstationInventoryChanges')
 $script:WarningCount     = 0
 $script:ErrorCount       = 0
 $script:Findings         = New-Object System.Collections.Generic.List[object]
@@ -361,7 +825,7 @@ $script:LogPath          = $null
 $script:PublishedLogPath = $null
 $script:LogSession       = $null
 
-# Load the shared framework from the same directory as this script.
+# Use the same local maintenance framework as the other scheduled scripts.
 $MaintenanceFrameworkPath = 'C:\Scripts\Maintenance.Framework.psm1'
 Import-Module -Name $MaintenanceFrameworkPath -Force -DisableNameChecking -ErrorAction Stop
 $MaintenanceConfig = Initialize-MaintenanceEnvironment -ScriptRoot 'C:\Scripts' -LogRoot $LogDirectory
@@ -415,7 +879,8 @@ function Write-Log {
         Ensure-Directory -Path $activeLogDirectory
         Add-Content -LiteralPath $script:LogPath -Value $line -Encoding UTF8
     } catch {
-        Write-Verbose "Unable to write runtime log: $($_.Exception.Message)"
+        if (-not $script:LogWriteFailure) { $script:LogWriteFailure=$_.Exception.Message; Write-Warning "Script 14 log write failed. $script:LogWriteFailure" }
+        Write-Verbose "Unable to write runtime log. $($_.Exception.Message)"
     }
 
     switch ($Level) {
@@ -697,8 +1162,13 @@ function Invoke-Collector {
 
     if ($InventoryOnly -and $Name -in $script:WeeklyOnlyCollectors) {
         $cached = Get-ObjectPropertyValueSafe -InputObject $script:InventoryRefreshCache.Sections -Name $Name
+        if (!$cached -and $Name -in $script:ExtraCache14) {
+            $script:CollectorResults.Add([pscustomobject]@{Name=$Name;Status='NotCollected';StartTime=$null;EndTime=$null;DurationSeconds=0;Error='Awaiting next full run'})
+            return $null
+        }
         if ($cached) {
             foreach ($finding in @($cached.Findings)) {
+                if ($null -eq $finding) { continue }
                 $copy = $finding | ConvertTo-Json -Depth 12 | ConvertFrom-Json
                 $copy | Add-Member -NotePropertyName SourceObservedAt -NotePropertyValue $cached.CollectedUtc -Force
                 $copy | Add-Member -NotePropertyName SourceCollectionMode -NotePropertyValue 'CachedFullInventory' -Force
@@ -709,6 +1179,7 @@ function Invoke-Collector {
             return $cached.Data
         }
         $script:CollectorResults.Add([pscustomobject]@{Name=$Name;Status='NotCollected';StartTime=$null;EndTime=$null;DurationSeconds=0;Error='No successful full inventory data for this collector.'})
+        if ($script:Incomplete14 -and $Name -ne 'HardwareInventory') { return $null }
         Add-Finding -Severity Warning -Category Collection -Check $Name -Message ("Full inventory data is unavailable for {0}; it was not rechecked during this reporting run." -f $Name)
         return $null
     }
@@ -798,14 +1269,30 @@ function Get-ObjectPropertyValueSafe {
 
     if ($null -eq $InputObject) { return $null }
 
+    if ($InputObject -is [Collections.IDictionary]) {
+        if ($InputObject.Contains($Name)) { return $InputObject[$Name] }
+        return $null
+    }
     $property = $InputObject.PSObject.Properties[$Name]
     if ($null -eq $property) { return $null }
 
     return $property.Value
 }
 
+function Read-RebootRegistryValue {
+    param([string]$Path,[string]$Name,[switch]$OptionalKey)
+    $key=$null
+    try {
+        if ($OptionalKey -and !(Test-Path -LiteralPath $Path -ErrorAction Stop)) { return $null }
+        $key=Get-Item -LiteralPath $Path -ErrorAction Stop
+        if (!$key) { throw 'Missing registry key.' }
+        return $key.GetValue($Name,$null,[Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+    } finally { if ($null -ne $key) { $key.Dispose() } }
+}
+
 function Test-PendingReboot {
     $reasons = New-Object System.Collections.Generic.List[string]
+    $unreadable=New-Object System.Collections.Generic.List[string]
     $indicators = [ordered]@{}
     $operations = New-Object System.Collections.Generic.List[object]
 
@@ -816,7 +1303,12 @@ function Test-PendingReboot {
     }
 
     foreach ($entry in $paths.GetEnumerator()) {
-        $indicators[$entry.Key] = [bool](Test-Path -LiteralPath $entry.Value)
+        try { $indicators[$entry.Key]=[bool](Test-Path -LiteralPath $entry.Value -ErrorAction Stop) }
+        catch {
+            $indicators[$entry.Key]=$null
+            $unreadable.Add($entry.Key)
+            continue
+        }
         if ($indicators[$entry.Key]) {
             $reasons.Add($entry.Key)
         }
@@ -824,7 +1316,12 @@ function Test-PendingReboot {
 
     $sessionPath = 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager'
     foreach ($valueName in @('PendingFileRenameOperations','PendingFileRenameOperations2')) {
-        $raw = Get-RegistryValueSafe -Path $sessionPath -Name $valueName
+        try { $raw=Read-RebootRegistryValue -Path $sessionPath -Name $valueName }
+        catch {
+            $indicators[$valueName]=$null
+            $unreadable.Add($valueName)
+            continue
+        }
         $items = @($raw)
         $present = @($items | Where-Object { -not [string]::IsNullOrEmpty($_) }).Count -gt 0
         $indicators[$valueName] = $present
@@ -853,12 +1350,14 @@ function Test-PendingReboot {
         }
     }
 
-    $updateExe = Get-RegistryValueSafe -Path 'HKLM:\SOFTWARE\Microsoft\Updates' -Name 'UpdateExeVolatile'
-    if ($null -ne $updateExe -and [int]$updateExe -ne 0) {
-        $reasons.Add('UpdateExeVolatile')
+    try {
+        $updateExe=Read-RebootRegistryValue -Path 'HKLM:\SOFTWARE\Microsoft\Updates' -Name 'UpdateExeVolatile' -OptionalKey
+        $indicators['UpdateExeVolatile']=($null -ne $updateExe -and [int]$updateExe -ne 0)
+        if ($indicators['UpdateExeVolatile']) { $reasons.Add('UpdateExeVolatile') }
+    } catch {
+        $indicators['UpdateExeVolatile']=$null
+        $unreadable.Add('UpdateExeVolatile')
     }
-
-    $indicators['UpdateExeVolatile'] = ($null -ne $updateExe -and [int]$updateExe -ne 0)
     $indicators['ConfigurationManager'] = $null
     try {
         $sccm = Invoke-CimMethod -Namespace 'root\ccm\ClientSDK' `
@@ -874,7 +1373,7 @@ function Test-PendingReboot {
     }
 
     $otherReasons = @($reasons | Where-Object { $_ -notin @('PendingFileRenameOperations','PendingFileRenameOperations2') })
-    $traceOnly = ($operations.Count -gt 0 -and $otherReasons.Count -eq 0 -and
+    $traceOnly = (!$unreadable.Count -and $operations.Count -gt 0 -and $otherReasons.Count -eq 0 -and
         @($operations | Where-Object { $_.Classification -ne 'DefenderForEndpointTraceCleanup' }).Count -eq 0)
     [pscustomobject]@{
         CheckedUtc = [datetime]::UtcNow.ToString('o')
@@ -882,7 +1381,8 @@ function Test-PendingReboot {
         FileOperations = [object[]]$operations.ToArray()
         DefenderTraceCleanupOnly = $traceOnly
         Interpretation = if ($traceOnly) { 'Only Defender for Endpoint trace deletions were identified. These entries do not identify Windows update installation or system-file replacement. Other reboot indicators are reported separately; classification does not prove no restart is needed.' } else { 'Review reboot indicators and file operations. Pending rename entries alone do not establish that Windows Update requires a restart.' }
-        Pending = ($reasons.Count -gt 0)
+        Pending = if ($reasons.Count) { $true } elseif (!$unreadable.Count) { $false } else { $null }
+        UnreadableIndicators = $unreadable.ToArray()
         ReasonNames = New-StringArrayForJson -InputObject @($reasons | Select-Object -Unique)
     }
 }
@@ -898,9 +1398,9 @@ function Get-ComputerLocationIdentity {
     $derived = $false
 
     # Standard lab names such as:
-    #   IB1-103-06
-    #   IB1-103-AV
-    #   SSB-122-01
+    #   DEMO-233
+    #   DEMO-407
+    #   DEMO-505
     #
     # The first two hyphen-delimited components define the lab.
     if ($ComputerName -match '^(?<Building>[^-]+)-(?<Room>[^-]+)(?:-(?<Device>.+))?$') {
@@ -993,7 +1493,7 @@ function Get-SoftwareInventoryPolicy {
     param([Parameter(Mandatory)][string]$Path)
 
     if (Test-Path -LiteralPath $Path) {
-        $raw = Get-Content -LiteralPath $Path -Raw -ErrorAction Stop
+        $raw = Get-Content -LiteralPath $Path -Raw -Encoding UTF8 -ErrorAction Stop
         $policy = $raw | ConvertFrom-Json -ErrorAction Stop
         if (-not (Get-ObjectPropertyValueSafe -InputObject $policy -Name 'PolicyVersion')) {
             throw "Software inventory policy '$Path' does not contain PolicyVersion."
@@ -1227,6 +1727,275 @@ function Get-FirefoxChannelEvidence {
     return [pscustomobject]$result
 }
 
+function Get-WorkstationInventoryChanges {
+    param($Previous,$Current,[string[]]$Fields,[string]$Collection)
+    if ($null -eq $Current) { return [pscustomobject]@{Status='CollectionUnavailable'} }
+    if ($null -eq $Previous) { return [pscustomobject]@{Status='Baseline';ObservedUtc=$Current.ObservedUtc} }
+    $maps = @(foreach ($snapshot in @($Previous,$Current)) {
+        $map=@{}
+        foreach ($row in $snapshot.$Collection) {
+            $values = @(foreach ($field in $Fields) { [string]$row.$field })
+            $key = ConvertTo-Json -InputObject $values -Compress
+            $map[$key]=$row
+        }
+        $map
+    })
+    [pscustomobject]@{
+        Status='Compared';PreviousUtc=$Previous.ObservedUtc;ObservedUtc=$Current.ObservedUtc
+        Added=@(foreach ($key in $maps[1].Keys) { if (-not $maps[0].ContainsKey($key)) { $maps[1][$key] } })
+        Removed=@(foreach ($key in $maps[0].Keys) { if (-not $maps[1].ContainsKey($key)) { $maps[0][$key] } })
+    }
+}
+
+function Get-LocalAccountSnapshot {
+    $accounts = @(Get-CimInstance Win32_UserAccount -Filter 'LocalAccount=True' -ErrorAction Stop |
+        Sort-Object SID | Select-Object Name,SID,Disabled,Lockout)
+    [pscustomobject]@{ObservedUtc=[datetime]::UtcNow.ToString('o'); Accounts=$accounts}
+}
+
+function Get-DirectAdminSnapshot {
+    # The built-in SID works with renamed or localized Administrators groups.
+    $members = @(Get-LocalGroupMember -SID 'S-1-5-32-544' -ErrorAction Stop |
+        Sort-Object SID | Select-Object Name,@{n='SID';e={$_.SID.Value}},ObjectClass,
+            @{n='PrincipalSource';e={[string]$_.PrincipalSource}})
+    [pscustomobject]@{ObservedUtc=[datetime]::UtcNow.ToString('o'); Members=$members}
+}
+
+function Get-WorkstationShareSnapshot {
+    $shares = @(Get-SmbShare -ErrorAction Stop | Where-Object { -not $_.Special } |
+        Sort-Object ScopeName,Name | Select-Object Name,Path,ScopeName)
+    [pscustomobject]@{ObservedUtc=[datetime]::UtcNow.ToString('o'); Shares=$shares}
+}
+
+function Get-AdditionalRegistrySoftware {
+    $profiles = @(Get-CimInstance Win32_UserProfile -Filter 'Special=False' -ErrorAction Stop | Sort-Object SID)
+    $rows = New-Object 'System.Collections.Generic.List[object]'
+    $coverage = New-Object 'System.Collections.Generic.List[object]'
+    $uninstallPaths = @('Software\Microsoft\Windows\CurrentVersion\Uninstall',
+                         'Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall')
+    $sources = @([pscustomobject]@{Sid=$null;Root='Registry::HKEY_LOCAL_MACHINE';Loaded=$true})
+    $sources += @(foreach ($profile in $profiles) {
+        [pscustomobject]@{Sid=$profile.SID;Root=("Registry::HKEY_USERS\" + $profile.SID);Loaded=$profile.Loaded}
+    })
+    foreach ($source in $sources) {
+        $status = 'Scanned'
+        $issues = New-Object 'System.Collections.Generic.List[string]'
+        if (-not $source.Loaded) { $status = 'HiveNotLoaded' }
+        else {
+            foreach ($subkey in $uninstallPaths) {
+                $path = Join-Path $source.Root $subkey
+                try {
+                    if (-not (Test-Path -LiteralPath $path -ErrorAction Stop)) { continue }
+                    foreach ($key in Get-ChildItem -LiteralPath $path -ErrorAction Stop) {
+                        $name = [string]$key.GetValue('DisplayName')
+                        if (-not $name) { continue }
+                        $runtime = $name -match '(?i)^Microsoft (Visual C\+\+ .*Redistributable|Edge WebView2 Runtime|Windows Desktop Runtime|ASP\.NET Core .*Shared Framework|\.NET (Runtime|Host|SDK|Targeting Pack))'
+                        if (-not $runtime -and -not $source.Sid) { continue }
+                        $rows.Add([pscustomobject]@{
+                            Category=$(if ($runtime) {'Runtime'} else {'PerUserApplication'})
+                            ProfileSid=$source.Sid; RegistryKey=$key.Name; Name=$name
+                            Version=[string]$key.GetValue('DisplayVersion'); Publisher=[string]$key.GetValue('Publisher')
+                        })
+                    }
+                } catch { $status='Partial'; $issues.Add($_.Exception.Message) }
+            }
+        }
+        $coverage.Add([pscustomobject]@{ProfileSid=$source.Sid;Root=$source.Root;Status=$status;Errors=$issues.ToArray()})
+    }
+    [pscustomobject]@{ObservedUtc=[datetime]::UtcNow.ToString('o'); Sources=$coverage.ToArray(); Packages=$rows.ToArray()}
+}
+
+function Get-PortableExecutableSnapshot {
+    param([string[]]$Roots)
+    $rows = New-Object 'System.Collections.Generic.List[object]'
+    $coverage = New-Object 'System.Collections.Generic.List[object]'
+    foreach ($root in $Roots | Select-Object -Unique) {
+        $state='Complete'; $detail=$null; $visited=0; $found=0
+        $watch=[Diagnostics.Stopwatch]::StartNew()
+        try {
+            $first = Get-Item -LiteralPath $root -Force -ErrorAction Stop
+            if (-not $first.PSIsContainer -or $first.FullName -notmatch '^[A-Za-z]:\\' -or
+                $first.FullName.TrimEnd('\') -eq $first.Root.FullName.TrimEnd('\')) {
+                throw 'Specify a local subdirectory.'
+            }
+            $mappedDrive = New-Object IO.DriveInfo($first.Root.FullName)
+            if ($mappedDrive.DriveType -ne [IO.DriveType]::Fixed) { throw 'A fixed local disk is required.' }
+            for ($ancestor=$first; $null -ne $ancestor; $ancestor=$ancestor.Parent) {
+                if ($ancestor.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Root traverses a reparse point.' }
+            }
+            $queue=New-Object 'System.Collections.Generic.Queue[System.IO.DirectoryInfo]'
+            $queue.Enqueue($first)
+            while ($queue.Count -gt 0 -and $state -eq 'Complete') {
+                $directory=$queue.Dequeue()
+                foreach ($entry in $directory.EnumerateFileSystemInfos()) {
+                    if (++$visited -gt 5000 -or $found -ge 250 -or $watch.Elapsed.TotalSeconds -ge 20) {
+                        $state='LimitReached'; break
+                    }
+                    if ($entry.Attributes -band [IO.FileAttributes]::ReparsePoint) { continue }
+                    if ($entry -is [IO.DirectoryInfo]) { $queue.Enqueue($entry); continue }
+                    if ($entry.Extension -ine '.exe') { continue }
+                    $version=$entry.VersionInfo
+                    $rows.Add([pscustomobject]@{Path=$entry.FullName;Name=$entry.Name;FileVersion=$version.FileVersion;
+                        Product=$version.ProductName;Publisher=$version.CompanyName})
+                    $found++
+                }
+            }
+        } catch [System.Management.Automation.ItemNotFoundException] { $state='Missing' }
+        catch { $state='Partial'; $detail=$_.Exception.Message }
+        $coverage.Add([pscustomobject]@{Root=$root;Status=$state;EntriesVisited=$visited;Executables=$found;Error=$detail})
+    }
+    [pscustomobject]@{ObservedUtc=[datetime]::UtcNow.ToString('o');Roots=$coverage.ToArray(); Files=$rows.ToArray()}
+}
+
+# Read only inventory fields, without Get-ItemProperty's automatic unsigned casts.
+# One unreadable value must not discard unrelated fields or all other products.
+function Add-RegistryInventoryReadIssue {
+    param([string]$Path,[string]$ValueName,[string]$Message)
+    $issue = [pscustomobject]@{Path=$Path;ValueName=$ValueName;Error=$Message}
+    $script:RegistryInventoryReadIssues.Add($issue) | Out-Null
+    Write-Log -Level WARN -Message ("Registry inventory read issue: {0}; Value={1}; Error={2}" -f $Path,$ValueName,$Message)
+    Add-Finding -Severity Warning -Category Collection -Check RegistryInventoryRead `
+        -Message ("A software registry field could not be read: {0} [{1}]." -f $Path,$ValueName) -Details $issue
+}
+
+function Get-SafeUninstallRegistryEntries {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][string]$Path)
+    $rootPath = $Path -replace '\\\*$',''
+    $root = $null
+    try {
+        $root = Get-Item -LiteralPath $rootPath -ErrorAction Stop
+        $names = @($root.GetSubKeyNames())
+        foreach ($name in $names) {
+            $key = $null
+            try {
+                $key = $root.OpenSubKey($name,$false)
+                if ($null -eq $key) { throw 'Registry subkey could not be opened.' }
+                $values = [ordered]@{}
+                $fields = @('DisplayName','DisplayVersion','Publisher','SystemComponent','ReleaseType',
+                    'ParentKeyName','InstallDate','InstallLocation','EstimatedSize','HelpLink','URLInfoAbout','WindowsInstaller')
+                foreach ($field in $fields) {
+                    $value = $null
+                    try {
+                        $value = $key.GetValue($field,$null,[Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+                        if ($value -is [string]) { $value = $value.TrimEnd([char]0) }
+                        elseif ($null -ne $value -and $value -isnot [int] -and $value -isnot [long]) {
+                            throw "Unexpected inventory field type: $($value.GetType().FullName)"
+                        }
+                    } catch {
+                        Add-RegistryInventoryReadIssue -Path $key.Name -ValueName $field -Message $_.Exception.Message
+                        $value = $null
+                    }
+                    $values[$field] = $value
+                }
+                $values.PSChildName = $name
+                $values.PSPath = 'Microsoft.PowerShell.Core\Registry::' + $key.Name
+                [pscustomobject]$values
+            } catch {
+                Add-RegistryInventoryReadIssue -Path ($rootPath + '\' + $name) -ValueName '(key)' -Message $_.Exception.Message
+            } finally { if ($null -ne $key) { $key.Dispose() } }
+        }
+    } catch {
+        # Some systems have no 32-bit or loaded-user uninstall root.
+        if ($_.CategoryInfo.Category -ne 'ObjectNotFound' -or $rootPath -match '^Registry::HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\') {
+            Add-RegistryInventoryReadIssue -Path $rootPath -ValueName '(root)' -Message $_.Exception.Message
+        }
+    } finally { if ($null -ne $root) { $root.Dispose() } }
+}
+
+function Get-CCBrowsers41 {
+    $roots=@($env:ProgramW6432,$env:ProgramFiles,${env:ProgramFiles(x86)}) | Where-Object {$_} | Sort-Object -Unique
+    foreach ($root in $roots) {
+        foreach ($rel in @('Mozilla Firefox\firefox.exe','Mozilla Firefox ESR\firefox.exe','Google\Chrome\Application\chrome.exe','Microsoft\Edge\Application\msedge.exe')) {
+            $path=Join-Path $root $rel
+            if (!(Test-Path -LiteralPath $path -PathType Leaf)) {continue}
+            $arch='Unknown';$ver='';$dir=Split-Path $path
+            $family=if ($rel -like 'Google*') {'Chrome'} elseif ($rel -like 'Microsoft*') {'Edge'} else {'Firefox'}
+            $channel=$family
+            try {
+                $info=[Diagnostics.FileVersionInfo]::GetVersionInfo($path)
+                if ($info.ProductVersion -match '^(\d+(?:\.\d+){1,3})(?:esr|\s.*)?$') {$ver=$Matches[1]}
+                $reader=[IO.BinaryReader]::new([IO.File]::OpenRead($path))
+                try {
+                    $reader.BaseStream.Position=60
+                    $reader.BaseStream.Position=$reader.ReadInt32()+4
+                    $arch=switch ($reader.ReadUInt16()) {34404 {'x64'} 332 {'x86'} 43620 {'ARM64'} default {'Unknown'}}
+                } finally {$reader.Dispose()}
+            } catch {}
+            if ($family -eq 'Firefox') {
+                $channel='Firefox unknown'
+                try {
+                    $pref=Get-Content -LiteralPath (Join-Path $dir 'defaults\pref\channel-prefs.js') -Raw -ErrorAction Stop
+                    if ($pref -match '(?m)^\s*pref\("app\.update\.channel",\s*"(release|esr)"\)') {
+                        $channel=if ($Matches[1] -eq 'esr') {'Firefox ESR'} else {'Firefox'}
+                    }
+                } catch {}
+            }
+            $pkg=switch ($channel) {'Firefox' {'Mozilla.Firefox'} 'Firefox ESR' {'Mozilla.Firefox.ESR'} 'Chrome' {'Google.Chrome'} 'Edge' {'Microsoft.Edge'} default {''}}
+            [pscustomobject]@{Browser=$channel;Id=$pkg;Architecture=$arch;Version=$ver;File=$path;Slot=($root.Split('\')[-1]+'\'+$rel)}
+        }
+    }
+}
+function Get-CCObservation41 {
+    $boot=$null
+    try {$boot=(Get-CimInstance Win32_OperatingSystem -ErrorAction Stop).LastBootUpTime.ToUniversalTime().ToString('o')} catch {}
+    [pscustomobject]@{BootUtc=$boot;Freeze=$script:FreezeState14;Items=@(Get-CCBrowsers41 | Select-Object Browser,Id,Architecture,Version,Slot);ObservedUtc=[datetime]::UtcNow.ToString('o')}
+}
+
+function Get-P4Inventory {
+    param($Inventory)
+    $ErrorActionPreference='Stop'
+    $state=[ordered]@{Registry='Unavailable';Store='Unavailable';Office='Not observed'}
+    $items=New-Object 'System.Collections.Generic.List[object]'
+    try {
+        if ($null -ne $Inventory) {
+            foreach ($p in $Inventory.Snapshot.Packages) {
+                if ($null -eq $p -or $p.Scope -ne 'Machine') {continue}
+                $code=''
+                if ($p.P4Msi -and $p.ProductCode) {$code=[string]$p.ProductCode}
+                $items.Add(@('Registry',[string]$p.Name,[string]$p.Version,[string]$p.Publisher,$code,[string]$p.Architecture))
+            }
+            $state.Registry=if ($Inventory.Summary.Complete) {'Collected'} else {'Partial'}
+        }
+    } catch {$state.Registry='Partial'}
+    try {
+        $apps=Get-AppxPackage -AllUsers -PackageTypeFilter Main -ErrorAction Stop | Where-Object { [string]$_.SignatureKind -eq 'Store' } | Sort-Object PackageFullName -Unique
+        foreach ($p in $apps) {
+            if ($null -eq $p) {continue}
+            $items.Add(@('Store',[string]$p.Name,[string]$p.Version,[string]$p.PublisherId,[string]$p.PackageFamilyName,[string]$p.Architecture))
+        }
+        $state.Store='Collected'
+    } catch {$state.Store='Unavailable'}
+    try {
+        foreach ($key in @('HKLM:\SOFTWARE\Microsoft\Office\ClickToRun\Configuration','HKLM:\SOFTWARE\WOW6432Node\Microsoft\Office\ClickToRun\Configuration')) {
+            if (!(Test-Path -LiteralPath $key)) {continue}
+            $cfg=Get-ItemProperty -LiteralPath $key
+            $guid='';$origin='Channel unknown'
+            foreach ($field in @('UpdateChannel','CDNBaseUrl')) {
+                $prop=$cfg.PSObject.Properties[$field]
+                if ($prop -and [string]$prop.Value -match '(?i)(?:^|/)([0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12})/?$') {
+                    $guid=$Matches[1].ToLowerInvariant();$origin=$field;break
+                }
+            }
+            $ids=$cfg.PSObject.Properties['ProductReleaseIds'];$ver=$cfg.PSObject.Properties['VersionToReport']
+            $label=if ($ids) {[string]$ids.Value} else {'Office Click-to-Run'}
+            $version=if ($ver) {[string]$ver.Value} else {''}
+            $items.Add(@('Office',$label,$version,'Microsoft',$guid,$origin))
+            $state.Office=$origin
+        }
+    } catch {$state.Office='Unavailable'}
+    try {
+        $doc=@{Schema=4;State=$state;Items=$items.ToArray();CollectedUtc=[datetime]::UtcNow.ToString('o')}
+        $bytes=[Text.Encoding]::UTF8.GetBytes((ConvertTo-Json -InputObject $doc -Depth 6 -Compress))
+        $stream=New-Object IO.MemoryStream
+        $zip=[IO.Compression.GzipStream]::new($stream,[IO.Compression.CompressionMode]::Compress,$true)
+        try {$zip.Write($bytes,0,$bytes.Length)} finally {$zip.Dispose()}
+        $value=[Convert]::ToBase64String($stream.ToArray());$stream.Dispose()
+        if ($value.Length -gt 262144) {return 'Oversize'}
+        return $value
+    } catch {return 'Unavailable'}
+}
+
 function Get-InstalledSoftwareInventory {
     [CmdletBinding()]
     param(
@@ -1234,6 +2003,7 @@ function Get-InstalledSoftwareInventory {
         [Parameter(Mandatory)][string]$SnapshotPath
     )
 
+    $registryIssueStart = $script:RegistryInventoryReadIssues.Count
     $policyResult = Get-SoftwareInventoryPolicy -Path $PolicyPath
     $policy = $policyResult.Policy
     $registrySources = New-Object System.Collections.Generic.List[object]
@@ -1248,7 +2018,7 @@ function Get-InstalledSoftwareInventory {
 
     $includePerUser = [bool](Get-ObjectPropertyValueSafe -InputObject $policy -Name 'IncludePerUserRegistryForLoadedProfiles')
     if ($includePerUser) {
-        foreach ($hive in @(Get-ChildItem -Path 'Registry::HKEY_USERS' -ErrorAction SilentlyContinue)) {
+        foreach ($hive in @(Get-ChildItem -Path 'Registry::HKEY_USERS' -ErrorAction Stop)) {
             $sid = [string](Get-ObjectPropertyValueSafe -InputObject $hive -Name 'PSChildName')
             if ($sid -notmatch '^S-1-5-21-(?:\d+-){3}\d+$') { continue }
             $registrySources.Add([pscustomobject]@{
@@ -1261,10 +2031,14 @@ function Get-InstalledSoftwareInventory {
     $officeEvidence = Get-ComptonOfficeSuiteEvidence
     $suppressedOfficeEntries = New-Object System.Collections.Generic.List[string]
     $packageById = @{}
-    $sourceReadCount = 0
+    $observedUserScopes=@{}
     foreach ($source in $registrySources) {
-        $entries = @(Get-ItemProperty -Path $source.Path -ErrorAction SilentlyContinue)
-        if ($entries.Count -gt 0) { $sourceReadCount++ }
+        $entries = @(Get-SafeUninstallRegistryEntries -Path $source.Path)
+        if ($source.Scope -ne 'Machine' -and $entries.Count -gt 0) { $observedUserScopes[$source.Scope]=$true }
+        if ($source.Scope -eq 'Machine' -and $source.Architecture -eq 'x64' -and !$entries.Count -and
+            $script:RegistryInventoryReadIssues.Count -eq $registryIssueStart) {
+            Add-RegistryInventoryReadIssue -Path $source.Path -ValueName '(root)' -Message 'Native machine software inventory returned no entries.'
+        }
         if ($source.Scope -eq 'Machine' -and $officeEvidence.Verified2024Without365 -and
             $source.Architecture -eq $officeEvidence.Platform) {
             # Keep existing inventory identity/delta rules; synthesize the suite
@@ -1344,6 +2118,7 @@ function Get-InstalledSoftwareInventory {
                 InstallDate      = Convert-SoftwareInstallDate -Value (Get-ObjectPropertyValueSafe -InputObject $entry -Name 'InstallDate')
                 InstallLocation  = [string](Get-ObjectPropertyValueSafe -InputObject $entry -Name 'InstallLocation')
                 EstimatedSizeMB  = $estimatedSizeMB
+                P4Msi = ([string](Get-ObjectPropertyValueSafe -InputObject $entry -Name 'WindowsInstaller') -eq '1')
                 ProductCode      = if ($registryKeyName -match '^\{[0-9A-Fa-f-]{36}\}$') { $registryKeyName } else { $null }
                 RegistryPath     = [string](Get-ObjectPropertyValueSafe -InputObject $entry -Name 'PSPath')
                 HelpLink         = [string](Get-ObjectPropertyValueSafe -InputObject $entry -Name 'HelpLink')
@@ -1375,15 +2150,20 @@ function Get-InstalledSoftwareInventory {
     $comparisonResetReason = $null
     if (Test-Path -LiteralPath $SnapshotPath) {
         try {
-            $previousSnapshot = Get-Content -LiteralPath $SnapshotPath -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
-            $previousPackages = @((Get-ObjectPropertyValueSafe -InputObject $previousSnapshot -Name 'Packages'))
+            $previousSnapshot = Get-Content -LiteralPath $SnapshotPath -Raw -Encoding UTF8 -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
+            $previousPackages = @($previousSnapshot.Packages | Where-Object { $null -ne $_ })
+            if ($previousSnapshot.PSObject.Properties['UnobservedUserPackages']) {
+                $previousPackages+=@($previousSnapshot.UnobservedUserPackages | Where-Object { $null -ne $_ })
+            }
             $previousRunId = [string](Get-ObjectPropertyValueSafe -InputObject $previousSnapshot -Name 'InventoryRunId')
             $previousPolicyVersion = [string](Get-ObjectPropertyValueSafe -InputObject $previousSnapshot -Name 'PolicyVersion')
             $previousComputerName = [string](Get-ObjectPropertyValueSafe -InputObject $previousSnapshot -Name 'ComputerName')
             $comparisonStatus = 'Comparable'
 
-            if (-not [string]::IsNullOrWhiteSpace($previousComputerName) -and
-                $previousComputerName -ine [string]$env:COMPUTERNAME) {
+            if (-not $previousComputerName -or -not $previousRunId -or -not $previousPolicyVersion) {
+                $comparisonResetReason='MissingSnapshotIdentity'
+            }
+            elseif ($previousComputerName -ine [string]$env:COMPUTERNAME) {
                 $comparisonResetReason = "SnapshotComputerMismatch:$previousComputerName"
             }
             elseif (-not [string]::IsNullOrWhiteSpace($previousPolicyVersion) -and
@@ -1410,10 +2190,16 @@ function Get-InstalledSoftwareInventory {
     if ($currentPackages.Count -eq 0 -and $previousPackages.Count -gt 0) {
         throw ("Software collection returned zero packages while the previous snapshot contained {0}; snapshot and tombstone generation were stopped." -f $previousPackages.Count)
     }
-    if ($sourceReadCount -eq 0 -and $currentPackages.Count -eq 0) {
-        throw 'No software uninstall registry source returned data; snapshot and tombstone generation were stopped.'
+    if ($currentPackages.Count -eq 0) {
+        throw 'No eligible software records were collected. The prior inventory was preserved.'
     }
 
+    $registryComplete = ($script:RegistryInventoryReadIssues.Count -eq $registryIssueStart)
+    if (-not $registryComplete) {
+        $comparisonStatus = 'IncompleteRegistryRead'
+        $comparisonResetReason = 'UnreadableRegistryFields_BaselinePreserved'
+        $previousPackages = @()
+    }
     $previousById = @{}
     foreach ($previous in $previousPackages) {
         $previousId = [string](Get-ObjectPropertyValueSafe -InputObject $previous -Name 'SoftwareId')
@@ -1427,7 +2213,7 @@ function Get-InstalledSoftwareInventory {
         if ($comparisonStatus -eq 'Comparable') {
             $package.PreviousInventoryRunId = $previousRunId
         }
-        if ($comparisonStatus -in @('BaselineReset','PreviousSnapshotUnreadable')) {
+        if ($comparisonStatus -in @('BaselineReset','PreviousSnapshotUnreadable','IncompleteRegistryRead')) {
             $package.ChangeType = 'Present'; $presentCount++
         }
         elseif (-not $previousById.ContainsKey($package.SoftwareId)) {
@@ -1443,9 +2229,16 @@ function Get-InstalledSoftwareInventory {
         $events.Add($package)
     }
 
+    $unobservedUserPackages=New-Object 'System.Collections.Generic.List[object]'
     foreach ($previous in $previousPackages) {
         $previousId = [string](Get-ObjectPropertyValueSafe -InputObject $previous -Name 'SoftwareId')
         if ([string]::IsNullOrWhiteSpace($previousId) -or $packageById.ContainsKey($previousId)) { continue }
+        $previousScope=[string](Get-ObjectPropertyValueSafe $previous 'Scope')
+        if ($previousScope -ne 'Machine' -and -not $observedUserScopes.ContainsKey($previousScope)) {
+            # An unloaded user hive supplies no evidence of an uninstall.
+            if ($previousScope -and $includePerUser) { $unobservedUserPackages.Add($previous) }
+            continue
+        }
         $events.Add([pscustomobject][ordered]@{
             SoftwareId = $previousId; Present = $false; ChangeType = 'Removed'
             RemovalDetectedAt = $collectedAt
@@ -1494,7 +2287,9 @@ function Get-InstalledSoftwareInventory {
         MachineRegistrySourceCount = @($registrySources | Where-Object Scope -eq 'Machine').Count
         LoadedUserRegistrySourceCount = @($registrySources | Where-Object Scope -ne 'Machine').Count
         PerUserRegistryEnabled = $includePerUser
-        Complete = $true
+        UnobservedUserPackageCount=$unobservedUserPackages.Count
+        Complete = $registryComplete
+        RegistryReadIssueCount = $script:RegistryInventoryReadIssues.Count - $registryIssueStart
     }
 
     [pscustomobject]@{
@@ -1507,6 +2302,7 @@ function Get-InstalledSoftwareInventory {
             CollectedAt = $collectedAt
             PolicyVersion = $summary.PolicyVersion
             Packages = New-ObjectArrayForJson -InputObject $currentPackages
+            UnobservedUserPackages=$unobservedUserPackages.ToArray()
         }
     }
 }
@@ -1771,6 +2567,7 @@ function Get-ComputerIdentity {
             Name = $bios.Name
             Caption = $bios.Caption
             SMBIOSBIOSVersion = $bios.SMBIOSBIOSVersion
+            SoftwareElementState = Get-ObjectPropertyValueSafe -InputObject $bios -Name 'SoftwareElementState'
             Version = $bios.Version
             ReleaseDate = if ($bios.ReleaseDate) { (Convert-CimDate $bios.ReleaseDate).ToUniversalTime().ToString('o') } else { $null }
             SerialNumber = $bios.SerialNumber
@@ -1784,6 +2581,7 @@ function Get-ComputerIdentity {
             [ordered]@{
                 Manufacturer = $baseboard.Manufacturer
                 Product = $baseboard.Product
+                Tag = Get-ObjectPropertyValueSafe -InputObject $baseboard -Name 'Tag'
                 Version = $baseboard.Version
                 SerialNumber = $baseboard.SerialNumber
                 HostingBoard = Get-ObjectPropertyValueSafe -InputObject $baseboard -Name 'HostingBoard'
@@ -1821,11 +2619,14 @@ function Get-OperatingSystemHealth {
         -Name 'EditionID'
 
     $pending = Test-PendingReboot
+    if ($pending.UnreadableIndicators.Count) {
+        Add-Finding -Severity Warning -Category Collection -Check RebootAssessment -Message ("Incomplete reboot check. Could not read {0}." -f ($pending.UnreadableIndicators -join ', '))
+    }
     if ($pending.Pending) {
         Add-Finding -Severity 'Warning' -Category 'OperatingSystem' `
             -Check 'PendingReboot' -Message ('Pending reboot: {0}' -f ($pending.ReasonNames -join ', ')) `
             -Value $pending.ReasonNames -Details $pending
-    } else {
+    } elseif ($false -eq $pending.Pending) {
         Add-Finding -Severity 'Healthy' -Category 'OperatingSystem' `
             -Check 'PendingReboot' -Message 'No pending reboot indicators were found.'
     }
@@ -1985,6 +2786,110 @@ function New-StorageEvidenceRecord {
     }
 }
 
+# Installer health. No package execution, hash pass, or per-file telemetry here.
+function Get-CCCacheTier([long]$Bytes) {
+    if ($Bytes -ge 50GB) { return 'Severe' }
+    if ($Bytes -ge 20GB) { return 'Critical' }
+    if ($Bytes -ge 10GB) { return 'Warning' }
+    return 'Normal'
+}
+function Get-CCInstallerHealth {
+    $r=[ordered]@{ObservedUtc=[datetime]::UtcNow.ToString('o');Bytes=0L;GiB=0.0;MspBytes=0L;MspCount=0;MsiCount=0
+        Scan='Complete';Tier='Unknown';Events='Complete';Days=30;AdobeFailures=0;SourceErrors=0;AdobeSourceErrors=0
+        CoreCabErrors=0;AdobeX64='Unknown';PatchCleanFlag='Unknown';Review=$false}
+    $watch=[Diagnostics.Stopwatch]::StartNew()
+    try {
+        $root=[IO.DirectoryInfo]::new((Join-Path $env:SystemRoot 'Installer'))
+        if (!$root.Exists -or ($root.Parent.Attributes -band [IO.FileAttributes]::ReparsePoint)) {throw 'Missing or redirected root'}
+        $todo=[Collections.Generic.Stack[IO.DirectoryInfo]]::new()
+        $todo.Push($root)
+        $n=0
+        while ($todo.Count) {
+            if ($watch.Elapsed.TotalSeconds -gt 6) {throw 'Scan limit'}
+            $d=$todo.Pop()
+            try {
+                $d.Refresh()
+                if (!$d.Exists -or ($d.Attributes -band [IO.FileAttributes]::ReparsePoint)) { $r.Scan='Partial';continue }
+                foreach ($f in $d.EnumerateFileSystemInfos()) {
+                    $n++
+                    if ($n -gt 60000 -or $watch.Elapsed.TotalSeconds -gt 6) { $todo.Clear(); $r.Scan='Partial'; break }
+                    if ($f.Attributes -band [IO.FileAttributes]::ReparsePoint) { $r.Scan='Partial';continue }
+                    if ($f.Attributes -band [IO.FileAttributes]::Directory) { $todo.Push($f);continue }
+                    $r.Bytes+=$f.Length
+                    if ($f.Extension -eq '.msp') { $r.MspBytes+=$f.Length; $r.MspCount++ }
+                    if ($f.Extension -eq '.msi') { $r.MsiCount++ }
+                }
+            } catch { $r.Scan='Partial' }
+        }
+    } catch { $r.Scan='Partial' }
+    $r.GiB=[math]::Round($r.Bytes/1GB,3)
+    $r.Tier=Get-CCCacheTier $r.Bytes
+    if ($r.Scan -ne 'Complete' -and $r.Tier -eq 'Normal') { $r.Tier='Unknown' }
+    try {
+        $q=@{LogName='Application';ProviderName='MsiInstaller';Id=1036,11311;StartTime=(Get-Date).AddDays(-30)}
+        $evs=@(Get-WinEvent -FilterHashtable $q -MaxEvents 600 -ErrorAction Stop)
+        if ($evs.Count -eq 600) { $r.Events='Capped' }
+        foreach ($e in $evs) {
+            $v=$e.Properties
+            if ($e.Id -eq 11311) {
+                $r.SourceErrors++
+                $s=($v | ForEach-Object { [string]$_.Value }) -join ' '
+                if ($s -match '\bAdobe (Acrobat|Reader)\b') {
+                    $r.AdobeSourceErrors++
+                    if ($s -match '\bCore\.cab\b') { $r.CoreCabErrors++ }
+                }
+            } elseif ($v.Count -lt 5) { $r.Events='Partial' }
+            elseif ([string]$v[0].Value -match '^Adobe (Acrobat|Reader)\b') {
+                $status=0
+                if (![int]::TryParse([string]$v[4].Value,[ref]$status)) { $r.Events='Partial' }
+                elseif ($status -notin 0,1641,3010) { $r.AdobeFailures++ }
+            }
+        }
+    } catch {
+        if ($_.FullyQualifiedErrorId -notlike 'NoMatchingEventsFound*') { $r.Events='Unavailable' }
+    }
+    try {
+        if (![Environment]::Is64BitProcess) { throw 'Native x64 required' }
+        $uninstall='HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall'
+        $found=@(Get-ChildItem -LiteralPath $uninstall -ErrorAction Stop | Where-Object {
+            $_.PSChildName -match '^\{AC76BA86-[0-9A-F]{4}-(FFFF|FF00)-7760-BC15014EA700\}$' -and
+            [string]$_.GetValue('DisplayName','') -match '^Adobe (Acrobat|Reader)\b'
+        })
+        $r.AdobeX64=if ($found.Count) {'Installed'} else {'NoMatch'}
+        $path='HKLM:\SOFTWARE\Policies\Adobe\Adobe Acrobat\DC\FeatureLockDown'
+        if (Test-Path -LiteralPath $path -ErrorAction Stop) {
+            $key=Get-Item -LiteralPath $path -ErrorAction Stop
+            $r.PatchCleanFlag=if ($key.GetValueNames() -notcontains 'PatchCleanFlag') {'Absent'}
+                elseif ($key.GetValueKind('PatchCleanFlag') -eq 'DWord' -and $key.GetValue('PatchCleanFlag') -eq 1) {'Enabled'}
+                else {'ExplicitOther'}
+        } else { $r.PatchCleanFlag='Absent' }
+    } catch { $r.PatchCleanFlag='Unknown' }
+    $r.Review=($r.Tier -ne 'Normal' -or $r.SourceErrors -gt 0 -or $r.AdobeFailures -ge 3 -or $r.Events -ne 'Complete' -or $r.Scan -ne 'Complete')
+    [pscustomobject]$r
+}
+
+function Get-CCInstallerFindings {
+    $r=Get-CCInstallerHealth
+    if ($r.Tier -in 'Warning','Critical','Severe') {
+        $severity=if ($r.Tier -eq 'Warning') {'Warning'} else {'Critical'}
+        Add-Finding -Severity $severity -Category Storage -Check InstallerCacheSize -Value $r.GiB -Message (
+            "Installer cache $($r.Tier) | $($r.GiB) GiB logical | $($r.MspCount) MSP files | scan $($r.Scan). Check update history.")
+    }
+    if ($r.AdobeFailures -ge 3) {
+        Add-Finding -Severity Warning -Category Storage -Check AdobePatchFailures -Value $r.AdobeFailures -Message (
+            "$($r.AdobeFailures) Adobe patch failure events in 30 days. Review the updater and installer source.")
+    }
+    if ($r.SourceErrors) {
+        Add-Finding -Severity Warning -Category Storage -Check InstallerSource1311 -Value $r.SourceErrors -Message (
+            "Installer 1311 source cabinet errors in 30 days: $($r.SourceErrors). Adobe Core.cab events: $($r.CoreCabErrors). Check the original installation source.")
+    }
+    if ($r.Scan -ne 'Complete' -or $r.Events -ne 'Complete') {
+        Add-Finding -Severity Warning -Category Collection -Check InstallerCacheCoverage -Message (
+            "Installer scan $($r.Scan), event query $($r.Events). Counts may be incomplete.")
+    }
+    return $r
+}
+
 function Get-InstallerStorageEvidence {
     # Observation only: no MSI product enumeration that triggers repairs, no deletes.
     $root=Join-Path $env:SystemRoot 'Installer'
@@ -2120,6 +3025,15 @@ function Get-InstallerStorageEvidence {
         $script:StorageEvidenceRecords.Add($row)
     }
     foreach ($row in $records) { $script:StorageEvidenceRecords.Add($row) }
+    $seenPackages=@{}
+    foreach ($pkg in $packages) { $seenPackages[$pkg.FullName]=$true }
+    $missing=0
+    foreach ($ref in $refs.Keys) {
+        if ([IO.Path]::GetDirectoryName($ref) -eq $root -and [IO.Path]::GetExtension($ref) -in '.msi','.msp' -and !$seenPackages.ContainsKey($ref)) { $missing++ }
+    }
+    if ($missing) {
+        Add-Finding -Severity Warning -Category Storage -Check InstallerRegisteredFilesUnseen -Value $missing -Message "$missing registered package paths were absent from the root scan. Verify cache integrity and read access before servicing."
+    }
     $hashed=@($records | Where-Object { $_.SHA256 }).Count
     $partial=@($records | Where-Object ObservationStatus -eq 'Partial').Count
     $status=if ($truncated) { 'Truncated' } elseif ($issues.Count -or -not $registryComplete -or $apiStatus -ne 'Collected' -or $partial) { 'Partial' } else { 'Completed' }
@@ -2127,7 +3041,7 @@ function Get-InstallerStorageEvidence {
         Path=$root;CollectedUtc=$observed;Status=$status;Truncated=$truncated;TimeoutSeconds=$InstallerEvidenceTimeoutSeconds
         DurationSeconds=[math]::Round($timer.Elapsed.TotalSeconds,2);PackagesDiscovered=$packages.Count;PackagesReported=$records.Count
         PackageLogicalBytes=[long](($packages | Measure-Object Length -Sum).Sum);PackagesHashed=$hashed
-        RegisteredPackagePaths=$refs.Count;RegistryInspectionComplete=$registryComplete;PatchApiStatus=$apiStatus;RegisteredPatchRecords=$apiCount
+        RegisteredPathsNotObserved=$missing;RegisteredPackagePaths=$refs.Count;RegistryInspectionComplete=$registryComplete;PatchApiStatus=$apiStatus;RegisteredPatchRecords=$apiCount
         DuplicateGroups=$duplicateGroups;DuplicateLogicalBytes=$duplicateBytes;Issues=[string[]]@($issues | Select-Object -First 30)
         HashCoverage='SHA256 computed only for packages sharing a file length, within the time/package limits; unique lengths cannot be exact duplicates in this scan. Hashes recomputed every full run.'
         Notes='Logical sizes may count hard links more than once. Duplicate bytes are evidence, not guaranteed recoverable allocated space or safe-to-delete files. No files changed.'
@@ -2193,7 +3107,7 @@ function Write-StorageEvidenceTelemetry {
             Policy=[ordered]@{LargeDirectoryThresholdBytes=[long]($LargeDirectoryGB*1GB);LargeFileThresholdBytes=[long]($LargeFileMB*1MB);MaxLargeItemsPerKind=$StorageEvidenceMaxItemsPerKind;WeeklyDiskScanTimeoutSeconds=$WeeklyDiskScanTimeoutSeconds;InstallerTimeoutSeconds=$InstallerEvidenceTimeoutSeconds;InstallerMaxPackages=$InstallerEvidenceMaxPackages}
             StorageEvidence=$row
         }
-        Write-MaintenanceTelemetryLine -Path $script:NdjsonPath -JsonLine ($event | ConvertTo-Json -Depth 8 -Compress)
+        Write-InventoryLine -Path $script:NdjsonPath -JsonLine ($event | ConvertTo-Json -Depth 8 -Compress)
     }
     Write-Log -Message ("Published {0} endpoint.storage.evidence events to maintenance telemetry." -f $number)
 }
@@ -2331,13 +3245,258 @@ function Save-DiskUsageDiagnostic {
     $safeDrive = $Diagnostic.Drive.Replace(':','')
     $prefix = [IO.Path]::GetFileNameWithoutExtension($script:ScriptName)
     $target = Join-Path $LogDirectory ("{0}.DiskUsage.{1}.latest.json" -f $prefix,$safeDrive)
-    $temporary = $target + '.' + $script:RunId + '.tmp'
+    Write-JsonAtomically -Path $target -Json (ConvertTo-Json -InputObject $Diagnostic -Depth 8)
+    return $target
+}
+
+function Get-StorageHardwareEvents {
+    $until = [datetime]::UtcNow
+    $days14 = if ($script:Light14) { 1 } else { 7 }
+    $since = $until.AddDays(-$days14)
+    $groups = @(
+        @{Name='Disk'; Providers=@('disk'); Ids=@(7,11,51,153,157)},
+        @{Name='Controller'; Providers=@('storahci','stornvme','iaStorA','iaStorAC','iaStorAVC','iaStorVD','iaStorV','Microsoft-Windows-StorPort'); Ids=@(129)},
+        @{Name='FileSystem'; Providers=@('Ntfs','Microsoft-Windows-Ntfs'); Ids=@(50,55,98,140)},
+        @{Name='WHEA'; Providers=@('Microsoft-Windows-WHEA-Logger'); Ids=@(1,17,18,19,20,46,47)}
+    )
+    $results = @()
+    foreach ($group in $groups) {
+        $items = @(); $status = 'Collected'; $errorText = $null
+        try {
+            $providers=(@($group.Providers | ForEach-Object { "Provider[@Name='$_']" }) -join ' or ')
+            $ids=(@($group.Ids | ForEach-Object { "EventID=$_" }) -join ' or ')
+            $xpath="*[System[($providers) and ($ids) and TimeCreated[@SystemTime >= '$($since.ToString('o'))' and @SystemTime <= '$($until.ToString('o'))']]]"
+            $items = @(Get-WinEvent -LogName System -FilterXPath $xpath -MaxEvents 2000 -ErrorAction Stop)
+        } catch {
+            if ($_.FullyQualifiedErrorId -notmatch 'NoMatchingEventsFound') { $status='Unavailable'; $errorText=$_.Exception.Message }
+        }
+        $recent = @(foreach ($event in ($items | Select-Object -First 12)) {
+            $text = [string]$event.Message
+            if ($text.Length -gt 1800) { $text=$text.Substring(0,1800)+' [truncated]' }
+            [pscustomobject]@{Id=$event.Id; Provider=$event.ProviderName; TimeUtc=$event.TimeCreated.ToUniversalTime().ToString('o'); Level=$event.LevelDisplayName; Message=$text}
+        })
+        $results += [pscustomobject]@{Category=$group.Name; Status=$status; Error=$errorText; Count=$(if ($status -eq 'Collected') {$items.Count} else {$null}); Count24Hours=$(if ($status -eq 'Collected') {@($items | Where-Object {$_.TimeCreated.ToUniversalTime() -ge $until.AddDays(-1)}).Count} else {$null}); Capped=($items.Count -ge 2000); Events=$recent}
+    }
+    [pscustomobject]@{CollectedUtc=$until.ToString('o'); SinceUtc=$since.ToString('o'); UntilUtc=$until.ToString('o'); LookbackDays=$days14; Scope='System-wide; not attributed to C: or a particular disk. Counts cover retained System log records only.'; Groups=$results}
+}
+
+# Compton direct NVMe SMART v1.1.0 - installed smartctl, read-only bounded queries.
+function Get-ComptonSmartValue {
+    param($Object,[string]$Name)
+    if ($null -eq $Object) { return $null }
+    $property=$Object.PSObject.Properties[$Name]
+    if ($null -ne $property) { return $property.Value }
+    return $null
+}
+function Invoke-ComptonSmartJson {
+    param([string]$Executable,[string[]]$Arguments,[int]$Seconds=15)
+    # Callers pass only fixed flags and validated device paths. No shell is used.
+    $p=New-Object Diagnostics.Process
+    $p.StartInfo=New-Object Diagnostics.ProcessStartInfo
+    $p.StartInfo.FileName=$Executable; $p.StartInfo.Arguments=$Arguments -join ' '
+    $p.StartInfo.UseShellExecute=$false; $p.StartInfo.CreateNoWindow=$true
+    $p.StartInfo.RedirectStandardOutput=$true; $p.StartInfo.RedirectStandardError=$true
     try {
-        $json = $Diagnostic | ConvertTo-Json -Depth 8
-        [IO.File]::WriteAllText($temporary,$json,(New-Object Text.UTF8Encoding($false)))
-        Move-Item -LiteralPath $temporary -Destination $target -Force -ErrorAction Stop
-        return $target
-    } finally { if (Test-Path -LiteralPath $temporary) { Remove-Item -LiteralPath $temporary -Force -ErrorAction SilentlyContinue } }
+        if (-not $p.Start()) { throw 'smartctl did not start.' }
+        $stdout=$p.StandardOutput.ReadToEndAsync(); $stderr=$p.StandardError.ReadToEndAsync()
+        if (-not $p.WaitForExit($Seconds*1000)) { try {$p.Kill()} catch {}; throw 'smartctl read-only query timed out.' }
+        if (-not $stdout.Wait(2000) -or -not $stderr.Wait(2000)) { throw 'smartctl output streams did not complete.' }
+        $document=$stdout.Result | ConvertFrom-Json -ErrorAction Stop
+        # Exit status is a bit mask. Health/error-log flags must not discard good observations.
+        if ($p.ExitCode -lt 0 -or ($p.ExitCode -band 3) -ne 0) { throw ('smartctl command/device error; exit mask '+$p.ExitCode) }
+        [pscustomobject]@{Data=$document; ExitStatus=$p.ExitCode; Partial=(($p.ExitCode -band 4) -ne 0)}
+    } finally { $p.Dispose() }
+}
+function Get-ComptonNvmeMatch {
+    param($Document,[object[]]$PhysicalDisks)
+    $serial=([string](Get-ComptonSmartValue $Document 'serial_number')).Trim()
+    $model=([string](Get-ComptonSmartValue $Document 'model_name')).Trim()
+    if ([string]::IsNullOrWhiteSpace($serial) -or [string]::IsNullOrWhiteSpace($model)) { return $null }
+    $sameSerial=@($PhysicalDisks | Where-Object { ([string]$_.SerialNumber).Trim() -eq $serial -and ([string]$_.Model).Trim() -eq $model })
+    if ($sameSerial.Count -eq 1) { return [pscustomobject]@{Disk=$sameSerial[0]; Method='ManufacturerSerialAndModel'} }
+    if ($sameSerial.Count -gt 1) { return $null }
+    # Namespace EUI mapping is allowed only for a single namespace, matching model/capacity,
+    # and exact EUI or the exact suffix of Windows' 128-bit hex namespace identifier.
+    if ((Get-ComptonSmartValue $Document 'nvme_number_of_namespaces') -ne 1) { return $null }
+    $namespaces=@(Get-ComptonSmartValue $Document 'nvme_namespaces')
+    if ($namespaces.Count -ne 1) { return $null }
+    $eui=Get-ComptonSmartValue $namespaces[0] 'eui64'
+    $oui=Get-ComptonSmartValue $eui 'oui'; $ext=Get-ComptonSmartValue $eui 'ext_id'
+    if ($null -eq $oui -or $null -eq $ext) { return $null }
+    if ([decimal]$oui -lt 0 -or [decimal]$oui -gt 16777215 -or [decimal]$ext -lt 0 -or [decimal]$ext -gt 1099511627775) { return $null }
+    $key=('{0:X6}{1:X10}' -f [uint64]$oui,[uint64]$ext).ToUpperInvariant()
+    if ($key -eq '0000000000000000') { return $null }
+    $size=Get-ComptonSmartValue $namespaces[0] 'size'; $bytes=Get-ComptonSmartValue $size 'bytes'
+    if ($null -eq $bytes -or [decimal]$bytes -le 0) { return $null }
+    $matches=@($PhysicalDisks | Where-Object {
+        $windowsSerial=([string]$_.SerialNumber).Trim().TrimEnd('.')
+        if ($windowsSerial -notmatch '^[0-9A-Fa-f_]+$') { return $false }
+        $normalized=$windowsSerial.Replace('_','').ToUpperInvariant()
+        $identity=($normalized.Length -eq 16 -and $normalized -eq $key) -or ($normalized.Length -eq 32 -and $normalized.EndsWith($key))
+        $sizeMatches=([math]::Abs(([double]$_.SizeGB * 1073741824)-[double]$bytes) -le 16777216)
+        $identity -and $sizeMatches -and ([string]$_.Model).Trim() -eq $model -and [string]$_.BusType -eq 'NVMe'
+    })
+    if ($matches.Count -eq 1) { return [pscustomobject]@{Disk=$matches[0]; Method='SingleNamespaceEUI64_Model_Capacity'} }
+    return $null
+}
+function Update-ComptonNvmeSmart {
+    param([object[]]$PhysicalDisks)
+    $candidates=@(foreach ($dir in 'ProgramFiles','ProgramFilesX86') {
+        $base=[Environment]::GetFolderPath($dir)
+        if ($base) { Join-Path $base 'smartmontools\bin\smartctl.exe' }
+    })
+    $exe=$candidates | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
+    $nvmeDisks=@($PhysicalDisks | Where-Object { [string]$_.BusType -eq 'NVMe' })
+    foreach ($disk in $nvmeDisks) {
+        $disk | Add-Member -NotePropertyName NvmeSmart -NotePropertyValue ([pscustomobject]@{Status=$(if ($exe) {'NotMatched'} else {'SmartctlNotInstalled'}); CollectedUtc=[datetime]::UtcNow.ToString('o')}) -Force
+    }
+    if (-not $exe -or $nvmeDisks.Count -eq 0) { return }
+    $timer=[Diagnostics.Stopwatch]::StartNew(); $reports=@(); $scanFailure=$null
+    try {
+        $scan=Invoke-ComptonSmartJson -Executable $exe -Arguments @('--scan-open','-j')
+        $devices=@(Get-ComptonSmartValue $scan.Data 'devices' | Where-Object { (Get-ComptonSmartValue $_ 'type') -eq 'nvme' })
+        foreach ($device in ($devices | Select-Object -First 8)) {
+            if ($timer.Elapsed.TotalSeconds -ge 110) { break }
+            $name=[string](Get-ComptonSmartValue $device 'name')
+            if ($name -notmatch '^/dev/(sd[a-z]+|pd[0-9]+|nvme[0-9]+(?:n[0-9]+)?)$') { continue }
+            try {
+                $seconds=[math]::Min(15,[math]::Max(1,[math]::Floor(110-$timer.Elapsed.TotalSeconds)))
+                $query=Invoke-ComptonSmartJson -Executable $exe -Arguments @('-x','-j','-d','nvme',$name) -Seconds $seconds
+                $log=Get-ComptonSmartValue $query.Data 'nvme_smart_health_information_log'
+                if ($null -eq $log) { throw 'No NVMe health log in smartctl JSON.' }
+                $match=Get-ComptonNvmeMatch -Document $query.Data -PhysicalDisks $nvmeDisks
+                if ($null -ne $match) { $reports += [pscustomobject]@{Match=$match; Query=$query; Name=$name} }
+            } catch { Write-Log -Level 'WARN' -Message ('NVMe SMART read '+$name+': '+$_.Exception.Message) }
+        }
+        foreach ($disk in $nvmeDisks) {
+            $mapped=@($reports | Where-Object { [object]::ReferenceEquals($_.Match.Disk,$disk) })
+            if ($mapped.Count -ne 1) {
+                $disk.NvmeSmart.Status=if ($mapped.Count -gt 1) {'AmbiguousDeviceReports'} else {'NoUniqueDeviceReport'}
+                continue
+            }
+            $r=$mapped[0]; $doc=$r.Query.Data; $log=Get-ComptonSmartValue $doc 'nvme_smart_health_information_log'
+            $threshold=Get-ComptonSmartValue $doc 'nvme_composite_temperature_threshold'
+            $selfTest=Get-ComptonSmartValue $doc 'nvme_self_test_log'
+            $lastTest=@(Get-ComptonSmartValue $selfTest 'table') | Select-Object -First 1
+            $health=Get-ComptonSmartValue $doc 'smart_status'
+            $record=[ordered]@{Status=$(if ($r.Query.Partial) {'ReportedWithCommandErrors'} else {'Reported'}); Source='smartctl NVMe SMART'; CollectedUtc=[datetime]::UtcNow.ToString('o'); Device=$r.Name; ExitStatus=$r.Query.ExitStatus; IdentityMatch=$r.Match.Method; ManufacturerSerial=(Get-ComptonSmartValue $doc 'serial_number'); SmartPassed=(Get-ComptonSmartValue $health 'passed'); LastSelfTest=$lastTest}
+            $fields=@{CriticalWarning='critical_warning'; AvailableSparePercent='available_spare'; SpareThresholdPercent='available_spare_threshold'; EnduranceUsedPercent='percentage_used'; TemperatureC='temperature'; PowerOnHours='power_on_hours'; PowerCycles='power_cycles'; UnsafeShutdowns='unsafe_shutdowns'; MediaErrors='media_errors'; ErrorLogEntries='num_err_log_entries'; WarningTemperatureMinutes='warning_temp_time'; CriticalTemperatureMinutes='critical_comp_time'; DataUnitsRead='data_units_read'; DataUnitsWritten='data_units_written'; ControllerBusyMinutes='controller_busy_time'}
+            foreach ($name in $fields.Keys) { $record[$name]=Get-ComptonSmartValue $log $fields[$name] }
+            $record.WarningTemperatureC=Get-ComptonSmartValue $threshold 'warning'
+            $record.CriticalTemperatureC=Get-ComptonSmartValue $threshold 'critical'
+            # A Data Unit represents 1000*512 bytes. Decimal math avoids 64-bit overflow.
+            foreach ($direction in @('Read','Written')) {
+                $units=$record['DataUnits'+$direction]
+                $record['Host'+$direction+'TB']=if ($null -ne $units) {[math]::Round(([decimal]$units*512000/1000000000000),3)} else {$null}
+            }
+            # Preserve Windows metrics and their identity; never relabel media errors as read errors.
+            $original=[ordered]@{}
+            foreach ($field in @('Wear','TemperatureC','PowerOnHours')) { $original[$field]=Get-ComptonSmartValue $disk $field }
+            $disk | Add-Member -NotePropertyName WindowsReliability -NotePropertyValue ([pscustomobject]$original) -Force
+            foreach ($pair in @(@('Wear','EnduranceUsedPercent'),@('TemperatureC','TemperatureC'),@('PowerOnHours','PowerOnHours'))) {
+                $value=$record[$pair[1]]
+                if ($null -ne $value) { $disk | Add-Member -NotePropertyName $pair[0] -NotePropertyValue $value -Force }
+            }
+            $disk.NvmeSmart=[pscustomobject]$record
+            $critical=$record.CriticalWarning; $media=$record.MediaErrors
+            if (($null -ne $critical -and [decimal]$critical -ne 0) -or $record.SmartPassed -eq $false -or ($null -ne $media -and [decimal]$media -gt 0)) {
+                Add-Finding -Severity 'Critical' -Category 'Storage' -Check 'NvmeSmartHealth' -Message ('NVMe SMART reports a warning, failed assessment, or historical media errors on '+$disk.FriendlyName+'. Review current status and changes.') -Details $disk.NvmeSmart
+            }
+        }
+    } catch {
+        $scanFailure=$_.Exception.Message
+        foreach ($disk in $nvmeDisks) { $disk.NvmeSmart.Status='ScanFailed'; $disk.NvmeSmart | Add-Member -NotePropertyName Error -NotePropertyValue $scanFailure -Force }
+        Write-Log -Level 'WARN' -Message ('NVMe SMART collection unavailable: '+$scanFailure)
+    }
+}
+
+function Get-SystemVolumePhysicalDisk {
+    param([object[]]$PhysicalDisks)
+    $result = [ordered]@{Drive=$env:SystemDrive; Status='Unresolved'; DiskNumber=$null; PhysicalSerialNumber=$null; Method=$null; Reason=$null}
+    try {
+        if ($env:SystemDrive -notmatch '^[A-Za-z]:$') { throw 'Cannot resolve the Windows drive letter.' }
+        $osDisks = @(Get-Partition -DriveLetter $env:SystemDrive[0] -ErrorAction Stop | Get-Disk -ErrorAction Stop)
+        if ($osDisks.Count -ne 1) { throw 'The Windows volume does not resolve to exactly one OS disk.' }
+        $disk=$osDisks[0]; $result.DiskNumber=$disk.Number
+        $serial=([string]$disk.SerialNumber).Trim()
+        # Never identify a physical drive by array order, model name, or DeviceId alone.
+        if ([string]::IsNullOrWhiteSpace($serial)) { throw 'The Windows disk did not report a serial number.' }
+        if ([string]$disk.BusType -match 'RAID|Spaces|Virtual|iSCSI') { throw 'The Windows volume is presented through RAID, storage spaces or virtual storage; physical association is not verified.' }
+        $matched=@($PhysicalDisks | Where-Object { ([string]$_.SerialNumber).Trim() -eq $serial })
+        if ($matched.Count -ne 1) { throw 'No unique serial-number match between the Windows volume and the physical disk inventory.' }
+        $result.Status='Matched'; $result.PhysicalSerialNumber=$serial; $result.Method='Get-Partition (Windows volume) -> Get-Disk -> unique physical serial'
+    } catch { $result.Reason=$_.Exception.Message }
+    [pscustomobject]$result
+}
+
+function Add-StorageHardwareObservations {
+    param([object[]]$PhysicalDisks)
+    $now=[datetime]::UtcNow
+    $snapshotPath=Join-Path $LogDirectory '14_StorageHardwareHealth.previous.json'
+    $previous=$null
+    if (!$PhysicalDisks -or -not $PhysicalDisks.Count) { return }
+    try {
+        if (Test-Path -LiteralPath $snapshotPath) {
+            $candidate=Get-Content -LiteralPath $snapshotPath -Encoding UTF8 -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
+            if ((Get-ObjectPropertyValueSafe $candidate 'ComputerName') -eq $env:COMPUTERNAME) { $previous=$candidate }
+        }
+    } catch { Write-Log -Level WARN -Message 'Prior storage observation unreadable. No deltas calculated.' }
+    foreach ($disk in $PhysicalDisks) {
+        $disk | Add-Member -NotePropertyName HealthCollectedUtc -NotePropertyValue $now.ToString('o') -Force
+        $trend=[ordered]@{Status='NoComparablePriorObservation'; PreviousUtc=$null; ElapsedHours=$null; Deltas=@(); Notes='Two retained local observations, not a lifetime trend or failure prediction. Deep Freeze can roll back the baseline.'}
+        $serial=([string]$disk.SerialNumber).Trim()
+        if ($previous -and $serial) {
+            try {
+                $oldRows=@($previous.Disks | Where-Object { ([string]$_.SerialNumber).Trim() -eq $serial -and $_.Model -eq $disk.Model })
+                $sameNow=@($PhysicalDisks | Where-Object { ([string]$_.SerialNumber).Trim() -eq $serial })
+                $oldTime=ConvertTo-InventoryUtc $previous.CollectedUtc
+                if ($oldRows.Count -eq 1 -and $sameNow.Count -eq 1 -and $oldTime -lt $now -and $oldTime -ge $now.AddDays(-45)) {
+                    $trend.PreviousUtc=$oldTime.ToString('o'); $trend.ElapsedHours=[math]::Round(($now-$oldTime).TotalHours,2)
+                    $deltas=@()
+                    foreach ($field in @('Wear','ReadErrorsUncorrected','WriteErrorsUncorrected','ReadErrorsTotal','WriteErrorsTotal')) {
+                        if ($field -eq 'Wear') {
+                            $oldSmart=Get-ComptonSmartValue $oldRows[0] 'NvmeSmart'
+                            $newSmart=Get-ComptonSmartValue $disk 'NvmeSmart'
+                            $oldDirect=([string](Get-ComptonSmartValue $oldSmart 'Status') -match '^Reported' -and $null -ne (Get-ComptonSmartValue $oldSmart 'EnduranceUsedPercent'))
+                            $newDirect=([string](Get-ComptonSmartValue $newSmart 'Status') -match '^Reported' -and $null -ne (Get-ComptonSmartValue $newSmart 'EnduranceUsedPercent'))
+                            if ($oldDirect -ne $newDirect) { continue }
+                            if ($oldDirect -and (!$oldSmart.ManufacturerSerial -or $oldSmart.ManufacturerSerial -ne $newSmart.ManufacturerSerial)) { continue }
+                        }
+                        $before=Get-ObjectPropertyValueSafe -InputObject $oldRows[0] -Name $field
+                        $after=Get-ObjectPropertyValueSafe -InputObject $disk -Name $field
+                        if ($null -ne $before -and $null -ne $after) {
+                            $change=[decimal]$after-[decimal]$before
+                            $deltas += [pscustomobject]@{Metric=$field; Delta=$(if ($change -ge 0) {$change} else {$null}); Status=$(if ($change -ge 0) {'Compared'} else {'CounterDecreasedOrReset'})}
+                        }
+                    }
+                    $oldSmart=Get-ComptonSmartValue $oldRows[0] 'NvmeSmart'
+                    $newSmart=Get-ComptonSmartValue $disk 'NvmeSmart'
+                    if ((Get-ComptonSmartValue $oldSmart 'ManufacturerSerial') -and [string](Get-ComptonSmartValue $oldSmart 'Status') -match '^Reported' -and [string](Get-ComptonSmartValue $newSmart 'Status') -match '^Reported' -and (Get-ComptonSmartValue $oldSmart 'ManufacturerSerial') -eq (Get-ComptonSmartValue $newSmart 'ManufacturerSerial')) {
+                        foreach ($metric in @('MediaErrors','ErrorLogEntries','UnsafeShutdowns','DataUnitsWritten')) {
+                            $oldValue=Get-ComptonSmartValue $oldSmart $metric; $newValue=Get-ComptonSmartValue $newSmart $metric
+                            if ($null -ne $oldValue -and $null -ne $newValue) {
+                                $delta=[decimal]$newValue-[decimal]$oldValue
+                                $deltas += [pscustomobject]@{Metric=('NVMe'+$metric); Delta=$(if ($delta -ge 0) {$delta} else {$null}); Status=$(if ($delta -ge 0) {'Compared'} else {'CounterDecreasedOrReset'})}
+                            }
+                        }
+                    }
+                    $trend.Deltas=$deltas
+                    if (@($deltas | Where-Object Status -eq 'Compared').Count) { $trend.Status='Compared' }
+                    elseif ($deltas.Count) { $trend.Status='CounterDecreasedOrReset' }
+                }
+            } catch { $trend.Status='PriorObservationInvalid' }
+        }
+        $disk | Add-Member -NotePropertyName ReliabilityTrend -NotePropertyValue ([pscustomobject]$trend) -Force
+        $disk | Add-Member -NotePropertyName WearInterpretation -NotePropertyValue 'Reported endurance used (%); 100 reaches the estimated endurance limit. Not a prediction of remaining time.' -Force
+        $uncorrected=@('ReadErrorsUncorrected','WriteErrorsUncorrected') | Where-Object { $value=Get-ObjectPropertyValueSafe -InputObject $disk -Name $_; $null -ne $value -and [decimal]$value -gt 0 }
+        if (@($uncorrected).Count -gt 0) {
+            Add-Finding -Severity 'Critical' -Category 'Storage' -Check 'DiskUncorrectedErrors' -Message ("Disk {0} reports lifetime uncorrected errors; inspect current evidence and trend. Historical errors alone do not date a failure." -f $disk.FriendlyName) -Details $disk
+        }
+    }
+    try {
+        $snapshot=[ordered]@{ComputerName=$env:COMPUTERNAME;CollectedUtc=$now.ToString('o');Disks=$PhysicalDisks}
+        Write-JsonAtomically -Path $snapshotPath -Json ($snapshot | ConvertTo-Json -Depth 8)
+    } catch { Write-Log -Level 'WARN' -Message ('Storage trend baseline not saved: '+$_.Exception.Message) }
 }
 
 function Get-DiskHealth {
@@ -2347,12 +3506,16 @@ function Get-DiskHealth {
     $logicalDisks = Get-CimInstance Win32_LogicalDisk -Filter 'DriveType=3'
 
     foreach ($disk in $logicalDisks) {
-        $used = [double]$disk.Size - [double]$disk.FreeSpace
-        $usedPercent = if ($disk.Size -gt 0) {
-            ($used / [double]$disk.Size) * 100
-        } else { $null }
-
-        $severity = 'Healthy'
+        $usageKnown=($null -ne $disk.Size -and $disk.Size -gt 0 -and $null -ne $disk.FreeSpace -and
+            $disk.FreeSpace -ge 0 -and $disk.FreeSpace -le $disk.Size)
+        if (-not $usageKnown) {
+            Add-Finding -Severity Warning -Category Collection -Check DiskCapacity -Message "Space usage unavailable for $($disk.DeviceID)."
+            $volumes += [pscustomobject]@{DriveLetter=$disk.DeviceID;VolumeName=$disk.VolumeName;FileSystem=$disk.FileSystem;SizeGB=$null;UsedGB=$null;FreeGB=$null;UsedPercent=$null;Compressed=$null}
+            continue
+        }
+        $used=[double]$disk.Size - [double]$disk.FreeSpace
+        $usedPercent=($used / [double]$disk.Size) * 100
+        $severity='Healthy'
         if ($usedPercent -ge $DiskCriticalPercent) {
             $severity = 'Critical'
         } elseif ($null -ne $usedPercent -and $usedPercent -gt $DiskWarningPercent) {
@@ -2365,7 +3528,7 @@ function Get-DiskHealth {
             ThresholdExceeded=[bool]($null -ne $usedPercent -and $usedPercent -gt $DiskWarningPercent)
             Diagnostic=$null; DiagnosticPath=$null; DiagnosticError=$null
         }
-        if (-not $InventoryOnly -or $diskDetails.ThresholdExceeded -or $severity -eq 'Critical') {
+        if (!$script:Light14 -and (!$InventoryOnly -or $diskDetails.ThresholdExceeded -or $severity -eq 'Critical')) {
             try {
                 $diskDetails.Diagnostic = Get-DiskUsageDiagnostic -DeviceId $disk.DeviceID -TimeoutSeconds $(if ($InventoryOnly) { $DiskDiagnosticTimeoutSeconds } else { $WeeklyDiskScanTimeoutSeconds }) -Top 20 -VolumeSizeBytes $disk.Size -VolumeFreeBytes $disk.FreeSpace -WarningThresholdPercent $DiskWarningPercent
                 $diskUsageDiagnostics.Add($diskDetails.Diagnostic)
@@ -2399,35 +3562,28 @@ function Get-DiskHealth {
     }
 
     $physical = @()
-    if (Get-Command Get-PhysicalDisk -ErrorAction SilentlyContinue) {
-        foreach ($pd in Get-PhysicalDisk -ErrorAction SilentlyContinue) {
+    $physicalCandidates = @()
+    if (Get-Command Get-PhysicalDisk -ErrorAction SilentlyContinue) { $physicalCandidates = @(Get-PhysicalDisk -ErrorAction SilentlyContinue) }
+    if ($physicalCandidates.Count -gt 0) {
+        foreach ($pd in $physicalCandidates) {
             $reliability = $null
+            $reliabilityError = $null
             try {
                 $reliability = Get-StorageReliabilityCounter -PhysicalDisk $pd -ErrorAction Stop
-            } catch {}
+            } catch { $reliabilityError = $_.Exception.Message }
 
-            $healthSeverity = if ($pd.HealthStatus -eq 'Healthy') { 'Healthy' } else { 'Critical' }
+            $healthSeverity = if ($pd.HealthStatus -eq 'Healthy') { 'Healthy' } elseif ([string]$pd.HealthStatus -match 'Unhealthy') { 'Critical' } else { 'Warning' }
             Add-Finding -Severity $healthSeverity -Category 'Storage' `
                 -Check ('PhysicalDisk:{0}' -f $pd.FriendlyName) `
                 -Message ("Physical disk {0} health is {1}." -f $pd.FriendlyName, $pd.HealthStatus) `
                 -Value $pd.HealthStatus
 
-            $matchingWmi = $null
-            if ($pd.SerialNumber) {
-                $matchingWmi = $diskDriveMetadata | Where-Object {
-                    $_.SerialNumber -and
+            $matchingWmi=$null
+            if (-not [string]::IsNullOrWhiteSpace([string]$pd.SerialNumber)) {
+                $matchedRows=@($diskDriveMetadata | Where-Object {
                     ([string]$_.SerialNumber).Trim() -eq ([string]$pd.SerialNumber).Trim()
-                } | Select-Object -First 1
-            }
-
-            if (-not $matchingWmi) {
-                $matchingWmi = $diskDriveMetadata | Where-Object {
-                    $_.Model -and $pd.FriendlyName -and
-                    (
-                        ([string]$_.Model).Trim() -eq ([string]$pd.FriendlyName).Trim() -or
-                        ([string]$pd.FriendlyName).Trim() -like ('*{0}*' -f ([string]$_.Model).Trim())
-                    )
-                } | Select-Object -First 1
+                })
+                if ($matchedRows.Count -eq 1) { $matchingWmi=$matchedRows[0] }
             }
 
             $pdManufacturer = Get-ObjectPropertyValueSafe -InputObject $pd -Name 'Manufacturer'
@@ -2469,11 +3625,22 @@ function Get-DiskHealth {
                 IsOffline              = if ($diskObject) { [bool]$diskObject.IsOffline } else { $null }
                 IsReadOnly             = if ($diskObject) { [bool]$diskObject.IsReadOnly } else { $null }
                 NumberOfPartitions     = if ($matchingWmi) { $matchingWmi.Partitions } elseif ($diskObject) { $diskObject.NumberOfPartitions } else { $null }
-                Wear                   = if ($reliability) { $reliability.Wear } else { $null }
-                TemperatureC           = if ($reliability) { $reliability.Temperature } else { $null }
-                ReadErrorsTotal        = if ($reliability) { $reliability.ReadErrorsTotal } else { $null }
-                WriteErrorsTotal       = if ($reliability) { $reliability.WriteErrorsTotal } else { $null }
-                PowerOnHours           = if ($reliability) { $reliability.PowerOnHours } else { $null }
+                ReliabilityStatus      = if ($reliability) { 'Reported' } else { 'Unavailable' }
+                ReliabilityError       = $reliabilityError
+                ReliabilitySource      = 'Get-StorageReliabilityCounter'
+                TemperatureLimitC      = if ($reliability) { Get-ObjectPropertyValueSafe -InputObject $reliability -Name 'TemperatureMax' } else { $null }
+                ReadErrorsCorrected    = if ($reliability) { Get-ObjectPropertyValueSafe -InputObject $reliability -Name 'ReadErrorsCorrected' } else { $null }
+                ReadErrorsUncorrected  = if ($reliability) { Get-ObjectPropertyValueSafe -InputObject $reliability -Name 'ReadErrorsUncorrected' } else { $null }
+                WriteErrorsCorrected   = if ($reliability) { Get-ObjectPropertyValueSafe -InputObject $reliability -Name 'WriteErrorsCorrected' } else { $null }
+                WriteErrorsUncorrected = if ($reliability) { Get-ObjectPropertyValueSafe -InputObject $reliability -Name 'WriteErrorsUncorrected' } else { $null }
+                ReadLatencyMaxMs       = if ($reliability) { Get-ObjectPropertyValueSafe -InputObject $reliability -Name 'ReadLatencyMax' } else { $null }
+                WriteLatencyMaxMs      = if ($reliability) { Get-ObjectPropertyValueSafe -InputObject $reliability -Name 'WriteLatencyMax' } else { $null }
+                FlushLatencyMaxMs      = if ($reliability) { Get-ObjectPropertyValueSafe -InputObject $reliability -Name 'FlushLatencyMax' } else { $null }
+                Wear                   = if ($reliability) { Get-ObjectPropertyValueSafe $reliability 'Wear' } else { $null }
+                TemperatureC           = if ($reliability) { Get-ObjectPropertyValueSafe $reliability 'Temperature' } else { $null }
+                ReadErrorsTotal        = if ($reliability) { Get-ObjectPropertyValueSafe $reliability 'ReadErrorsTotal' } else { $null }
+                WriteErrorsTotal       = if ($reliability) { Get-ObjectPropertyValueSafe $reliability 'WriteErrorsTotal' } else { $null }
+                PowerOnHours           = if ($reliability) { Get-ObjectPropertyValueSafe $reliability 'PowerOnHours' } else { $null }
             }
         }
     } else {
@@ -2512,6 +3679,9 @@ function Get-DiskHealth {
                 IsOffline           = if ($diskObject) { [bool]$diskObject.IsOffline } else { $null }
                 IsReadOnly          = if ($diskObject) { [bool]$diskObject.IsReadOnly } else { $null }
                 NumberOfPartitions  = $drive.Partitions
+                ReliabilityStatus   = 'Unavailable'
+                ReliabilityError    = 'WMI fallback: Windows physical disk reliability counters unavailable.'
+                ReliabilitySource   = 'Win32_DiskDrive fallback'
                 Wear                = $null
                 TemperatureC        = $null
                 ReadErrorsTotal     = $null
@@ -2521,12 +3691,16 @@ function Get-DiskHealth {
         }
     }
 
+    Update-ComptonNvmeSmart -PhysicalDisks $physical
+    if (-not $physical.Count) {
+        Add-Finding -Severity Warning -Category Collection -Check PhysicalDiskInventory -Message 'No physical disks were returned. Previous storage observations retained.'
+    }
     foreach ($physicalDisk in $physical) {
         $reliabilityProblems = @()
         if ($null -ne $physicalDisk.Wear -and [double]$physicalDisk.Wear -ge 90) { $reliabilityProblems += ('wear={0}%' -f $physicalDisk.Wear) }
         if ($null -ne $physicalDisk.TemperatureC -and [double]$physicalDisk.TemperatureC -ge 60) { $reliabilityProblems += ('temperature={0}C' -f $physicalDisk.TemperatureC) }
-        if ($null -ne $physicalDisk.ReadErrorsTotal -and [double]$physicalDisk.ReadErrorsTotal -gt 0) { $reliabilityProblems += ('readErrors={0}' -f $physicalDisk.ReadErrorsTotal) }
-        if ($null -ne $physicalDisk.WriteErrorsTotal -and [double]$physicalDisk.WriteErrorsTotal -gt 0) { $reliabilityProblems += ('writeErrors={0}' -f $physicalDisk.WriteErrorsTotal) }
+        # Total/corrected errors remain inventory data; uncorrected errors are assessed separately.
+        
         if ($reliabilityProblems.Count -gt 0) {
             Add-Finding -Severity 'Warning' -Category 'Storage' -Check 'DiskReliability' `
                 -Message ("Disk {0} reliability warning: {1}." -f $physicalDisk.FriendlyName,($reliabilityProblems -join '; ')) `
@@ -2534,17 +3708,33 @@ function Get-DiskHealth {
         }
     }
 
+    Add-StorageHardwareObservations -PhysicalDisks $physical
+    $hardwareEvents = Get-StorageHardwareEvents
+    foreach ($group in @($hardwareEvents.Groups)) {
+        if ($group.Status -eq 'Collected' -and $group.Count -gt 0) {
+            Add-Finding -Severity 'Warning' -Category 'Storage' -Check ('HardwareEvents:'+ $group.Category) -Message ('Recent system-wide '+$group.Category+' evidence; not attributed to an individual drive.') -Value $group.Count -Details $group
+        }
+    }
+    $systemAssociation = Get-SystemVolumePhysicalDisk -PhysicalDisks $physical
+    $primaryDisk=$null
+    if ($systemAssociation.Status -eq 'Matched') {
+        $primaryDisk=$physical | Where-Object { ([string]$_.SerialNumber).Trim() -eq $systemAssociation.PhysicalSerialNumber } | Select-Object -First 1
+    }
     $camWal = Get-CapabilityAccessManagerHealth
 
     [pscustomobject]@{
+        HealthCollectedUtc      = [datetime]::UtcNow.ToString('o')
+        HardwareHealthVersion   = '1.0.0'
+        SystemVolumeAssociation = $systemAssociation
+        HardwareEvents          = $hardwareEvents
         DiskUsageDiagnostics    = New-ObjectArrayForJson -InputObject @($diskUsageDiagnostics.ToArray())
         Volumes                 = New-ObjectArrayForJson -InputObject $volumes
         PhysicalDisks           = New-ObjectArrayForJson -InputObject $physical
         PhysicalDiskCount       = $physical.Count
-        PrimaryDiskManufacturer = if ($physical.Count -gt 0) { $physical[0].Manufacturer } else { $null }
-        PrimaryDiskModel        = if ($physical.Count -gt 0) { $physical[0].Model } else { $null }
-        PrimaryDiskBusType      = if ($physical.Count -gt 0) { $physical[0].BusType } else { $null }
-        PrimaryDiskSizeGB       = if ($physical.Count -gt 0) { $physical[0].SizeGB } else { $null }
+        PrimaryDiskManufacturer = if ($primaryDisk) { $primaryDisk.Manufacturer } else { $null }
+        PrimaryDiskModel        = if ($primaryDisk) { $primaryDisk.Model } else { $null }
+        PrimaryDiskBusType      = if ($primaryDisk) { $primaryDisk.BusType } else { $null }
+        PrimaryDiskSizeGB       = if ($primaryDisk) { $primaryDisk.SizeGB } else { $null }
         CapabilityAccessManager = $camWal
     }
 }
@@ -2987,6 +4177,282 @@ function Get-FirewallHealth {
     }
 }
 
+# Read-only checks shared by maintenance and inventory. Never serialize a volume or protector object.
+# Read-only evidence. Never used to authorize enrollment, escrow or encryption.
+function Get-LabEnrollmentDiagnostics {
+    param($Identity)
+    $now=[datetime]::UtcNow
+    $d=[ordered]@{
+        ObservedUtc=$now.ToString('o'); Assessment='Unknown'; EvidenceWindowDays=7
+        AutoEnrollMDM=$null; CredentialType=$null; TaskState='Unknown'
+        LastAttemptUtc=$null; TaskResult=$null; LastSuccessUtc=$null
+        LastFailureUtc=$null; FailureCode=$null; LastAuthErrorUtc=$null
+        AuthError=$null; CorrelationId=$null; LastMfaRequiredUtc=$null
+        CloudMdmSignalUtc=$null; PossibleManagementMismatch=$false
+        ReadIssues=@(); CappedQueries=@()
+    }
+    try {
+        $policy='HKLM:\SOFTWARE\Policies\Microsoft\Windows\CurrentVersion\MDM'
+        if (Test-Path $policy -ErrorAction Stop) {
+            $key=Get-Item $policy -ErrorAction Stop
+            $d.AutoEnrollMDM=$key.GetValue('AutoEnrollMDM')
+            $d.CredentialType=$key.GetValue('UseAADCredentialType')
+        }
+    } catch { $d.ReadIssues+='Policy' }
+    $attempt=$null
+    try {
+        $jobs=@(Get-ScheduledTask -TaskPath '\Microsoft\Windows\EnterpriseMgmt\' -ErrorAction Stop |
+            Where-Object { $_.Actions | Where-Object {
+                $_.Execute -match '(?i)deviceenroller\.exe$' -and $_.Arguments -match '(?i)/AutoEnrollMDM\b'
+            } })
+        $d.TaskState='NotFound'
+        foreach ($job in $jobs) {
+            $info=$job | Get-ScheduledTaskInfo -ErrorAction Stop
+            if ($info.LastRunTime.Year -lt 2000) {
+                if (!$attempt) { $d.TaskState='NeverRun' }
+                continue
+            }
+            $when=$info.LastRunTime.ToUniversalTime()
+            if ($attempt -and $when -le $attempt) { continue }
+            $attempt=$when
+            $d.LastAttemptUtc=$when.ToString('o')
+            $d.TaskState=[string]$job.State
+            $d.TaskResult='0x{0:X8}' -f ([long]$info.LastTaskResult -band ([long]4294967295))
+        }
+    } catch { $d.ReadIssues+='Task' }
+    $success=$null
+    $failure=$null
+    $auth=$null
+    $mfa=$null
+    $cloud=$null
+    $queries=[ordered]@{
+        Enrollment=@{LogName='Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin';Id=@(75,76)}
+        Authentication=@{LogName='Microsoft-Windows-AAD/Operational';Id=1098}
+        Registration=@{LogName='Microsoft-Windows-User Device Registration/Admin';Id=252}
+    }
+    foreach ($name in $queries.Keys) {
+        $filter=$queries[$name]
+        $filter['StartTime']=$now.AddDays(-7)
+        $filter['EndTime']=$now
+        try {
+            $rows=@(Get-WinEvent -FilterHashtable $filter -MaxEvents 128 -ErrorAction Stop)
+            if ($rows.Count -eq 128) { $d.CappedQueries+=$name }
+            foreach ($row in $rows) {
+                $stamp=$row.TimeCreated.ToUniversalTime()
+                if ($row.Id -eq 75) {
+                    if (!$success) { $success=$stamp; $d.LastSuccessUtc=$stamp.ToString('o') }
+                    continue
+                }
+                $msg=[string]$row.Message
+                if (!$msg) { $msg=$row.ToXml() }
+                if ($row.Id -eq 76 -and !$failure) {
+                    $failure=$stamp
+                    $d.LastFailureUtc=$stamp.ToString('o')
+                    if ($msg -match '\b0x[89a-f][0-9a-f]{7}\b') { $d.FailureCode=$Matches[0] }
+                }
+                if ($row.Id -eq 1098 -and $msg -match 'https://enrollment\.manage\.microsoft\.com(?:/|\s|,|$)') {
+                    if (!$auth) {
+                        $auth=$stamp
+                        $d.LastAuthErrorUtc=$stamp.ToString('o')
+                        $d.AuthError='Event1098'
+                        if ($msg -match 'AADSTS\d{4,10}') { $d.AuthError=$Matches[0] }
+                        elseif ($msg -match '0x[89a-f][0-9a-f]{7}') { $d.AuthError=$Matches[0] }
+                        if ($msg -match 'Correlation ID(?: \(request\))?:\s*([a-f0-9-]{36})') { $d.CorrelationId=$Matches[1] }
+                    }
+                    if (!$mfa -and $msg -match '\bAADSTS50076\b') {
+                        $mfa=$stamp
+                        $d.LastMfaRequiredUtc=$stamp.ToString('o')
+                    }
+                }
+                if ($row.Id -eq 252 -and !$cloud -and $Identity.DeviceId -and
+                    $msg -match 'error_deviceprotected_fromupdate_mdmmanaged' -and
+                    $msg -match [regex]::Escape([string]$Identity.DeviceId)) {
+                    $cloud=$stamp
+                    $d.CloudMdmSignalUtc=$stamp.ToString('o')
+                }
+            }
+        } catch {
+            if ($_.FullyQualifiedErrorId -notlike 'NoMatchingEventsFound*') { $d.ReadIssues+=$name }
+        }
+    }
+    $d.PossibleManagementMismatch=[bool]($cloud -and $Identity.MdmRegistered -eq $false -and $Identity.IntuneCertificateValid -eq $false)
+    $taskFailed=$attempt -and $attempt -ge $now.AddDays(-7) -and $attempt -le $now -and
+        $d.TaskState -ne 'Running' -and $d.TaskResult -match '^0x[89A-F]'
+    if ($Identity.IntuneEnrollment -eq 'LikelyEnrolled') { $d.Assessment='LikelyEnrolled' }
+    elseif ($success -and (!$failure -or $success -ge $failure) -and (!$auth -or $success -ge $auth) -and (!$taskFailed -or $success -ge $attempt)) {
+        $d.Assessment='ReviewSuccessWithoutLocalConfirmation'
+    }
+    elseif ($auth -and $mfa -eq $auth -and (!$success -or $auth -gt $success) -and (!$failure -or $auth -ge $failure.AddMinutes(-5))) {
+        $d.Assessment='RecentEnrollmentMfaRequired'
+    }
+    elseif ($auth -and (!$success -or $auth -gt $success) -and (!$failure -or $auth -ge $failure)) { $d.Assessment='RecentEnrollmentAuthError' }
+    elseif ($failure -or $taskFailed) { $d.Assessment='RecentEnrollmentFailure' }
+    elseif ($Identity.IntuneEnrollment -eq 'NoEvidence') { $d.Assessment='NoLocalEnrollmentEvidence' }
+    else { $d.Assessment='ReviewEnrollment' }
+    return [pscustomobject]$d
+}
+
+function Get-LabEncryptionIdentity {
+    $info = [ordered]@{
+        DeviceId=$null; EntraJoined=$null; DomainJoined=$null; HybridJoined=$null; DeviceAuthSuccess=$null
+        MdmRegistered=$null; IntuneCertificateValid=$null; CertificateExpiresUtc=$null
+        IntuneEnrollment='Unknown'; TpmReady=$null; ManagementExtension='Unknown'
+    }
+    try {
+        $lines = @(& "$env:SystemRoot\System32\dsregcmd.exe" /status 2>$null)
+        if ($LASTEXITCODE -eq 0) {
+            foreach ($line in $lines) {
+                if ($line -match '^\s*DeviceId\s*:\s*([0-9a-f-]{36})\s*$') { $info.DeviceId=([guid]$Matches[1]).ToString() }
+                if ($line -match '^\s*AzureAdJoined\s*:\s*(YES|NO)\s*$') { $info.EntraJoined = $Matches[1] -eq 'YES' }
+                if ($line -match '^\s*DomainJoined\s*:\s*(YES|NO)\s*$') { $info.DomainJoined = $Matches[1] -eq 'YES' }
+                if ($line -match '^\s*DeviceAuthStatus\s*:\s*(\S+)') { $info.DeviceAuthSuccess = $Matches[1] -eq 'SUCCESS' }
+            }
+            if ($null -ne $info.EntraJoined -and $null -ne $info.DomainJoined) {
+                $info.HybridJoined = $info.EntraJoined -and $info.DomainJoined
+            }
+        }
+    } catch { $info.DeviceAuthSuccess = $null }
+    try {
+        if (-not ('Compton.MdmRegistration' -as [type])) {
+            Add-Type -ErrorAction Stop -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+namespace Compton {
+    public static class MdmRegistration {
+        [DllImport("mdmregistration.dll", ExactSpelling=true)]
+        public static extern int IsDeviceRegisteredWithManagement(out bool registered, uint size, IntPtr user);
+    }
+}
+'@
+        }
+        $registered = $false
+        if ([Compton.MdmRegistration]::IsDeviceRegisteredWithManagement([ref]$registered,0,[IntPtr]::Zero) -eq 0) {
+            $info.MdmRegistered = $registered
+        }
+    } catch { $info.MdmRegistered = $null }
+    try {
+        $agent = Get-Service -Name IntuneManagementExtension -ErrorAction SilentlyContinue
+        $info.ManagementExtension = if ($agent) { [string]$agent.Status } else { 'Absent' }
+    } catch { $info.ManagementExtension = 'Unknown' }
+    try {
+        $now = Get-Date
+        $certs = @(Get-ChildItem Cert:\LocalMachine\My -ErrorAction Stop |
+            Where-Object { $_.Issuer -match '(?:^|,\s*)CN=Microsoft Intune MDM Device CA(?:,|$)' } |
+            Sort-Object NotAfter -Descending)
+        $valid = @($certs | Where-Object { $_.HasPrivateKey -and $_.NotBefore -le $now -and $_.NotAfter -gt $now })
+        $info.IntuneCertificateValid = $valid.Count -gt 0
+        if ($valid.Count) { $info.CertificateExpiresUtc = $valid[0].NotAfter.ToUniversalTime().ToString('o') }
+        elseif ($certs.Count) { $info.CertificateExpiresUtc = $certs[0].NotAfter.ToUniversalTime().ToString('o') }
+        if ($info.MdmRegistered -and $valid.Count) { $info.IntuneEnrollment='LikelyEnrolled' }
+        elseif ($info.MdmRegistered -eq $false -and !$certs.Count -and $info.ManagementExtension -eq 'Absent') {
+            $info.IntuneEnrollment='NoEvidence'
+        } elseif ($null -ne $info.MdmRegistered) { $info.IntuneEnrollment='Review' }
+    } catch { $info.IntuneEnrollment='Unknown' }
+    try {
+        $tpm = Get-Tpm -ErrorAction Stop
+        $info.TpmReady = $tpm.TpmPresent -and $tpm.TpmEnabled -and $tpm.TpmReady -and !$tpm.RestartPending
+    } catch { $info.TpmReady=$null }
+    return [pscustomobject]$info
+}
+
+function Get-LabEncryptionVolume {
+    $drive = $env:SystemDrive
+    $volumes = @(Get-BitLockerVolume -MountPoint $drive -ErrorAction Stop)
+    if ($volumes.Count -ne 1 -or $volumes[0].VolumeType -ne 'OperatingSystem' -or $volumes[0].MountPoint -ne $drive) {
+        throw 'Unable to identify the Windows volume.'
+    }
+    $v = $volumes[0]
+    $protectors = @($v.KeyProtector | Where-Object { $null -ne $_ })
+    $ids = @($protectors | Where-Object { $_.KeyProtectorType -eq 'RecoveryPassword' } |
+        ForEach-Object { ([guid]$_.KeyProtectorId).ToString('B') } | Sort-Object -Unique)
+    [pscustomobject]@{
+        MountPoint=$drive; VolumeStatus=[string]$v.VolumeStatus; ProtectionStatus=[string]$v.ProtectionStatus
+        EncryptionPercentage=[int]$v.EncryptionPercentage; EncryptionMethod=[string]$v.EncryptionMethod
+        Types=@($protectors | ForEach-Object { [string]$_.KeyProtectorType })
+        RecoveryIds=$ids; RecoveryProtectorPresent=($ids.Count -gt 0)
+    }
+}
+
+function Get-LabBackupState {
+    param($Volume, $DeviceId)
+    $state = [ordered]@{Status='Unconfirmed';LastSuccessUtc=$null;LastFailureUtc=$null;LastFailureCode=$null;TenantVerification='NotChecked'}
+    if (!$Volume.RecoveryProtectorPresent) { $state.Status='MissingProtector'; return [pscustomobject]$state }
+    $failed=0; $newestSuccess=$null; $newestFailure=$null
+    $confirmed = 0
+    foreach ($id in $Volume.RecoveryIds) {
+        $key = "HKLM:\SOFTWARE\Compton\BitLocker\$id"
+        if (!(Test-Path -LiteralPath $key -ErrorAction Stop)) { continue }
+        $record = Get-ItemProperty -LiteralPath $key -ErrorAction Stop
+        if (-not $DeviceId -or (Get-ObjectPropertyValueSafe $record 'DeviceId') -ne $DeviceId) { continue }
+        $ok=Get-ObjectPropertyValueSafe $record 'SuccessUtc'
+        $bad=Get-ObjectPropertyValueSafe $record 'FailureUtc'
+        if ($ok) { $ok=ConvertTo-InventoryUtc $ok }
+        if ($bad) { $bad=ConvertTo-InventoryUtc $bad }
+        if ($ok -gt [datetime]::UtcNow -or $bad -gt [datetime]::UtcNow) { continue }
+        if ($ok -and (!$newestSuccess -or $ok -gt $newestSuccess)) {
+            $newestSuccess=$ok
+            $state.LastSuccessUtc=$ok.ToString('o')
+        }
+        if ($bad -and (!$newestFailure -or $bad -gt $newestFailure)) {
+            $newestFailure=$bad
+            $state.LastFailureUtc=$bad.ToString('o')
+            $state.LastFailureCode=Get-ObjectPropertyValueSafe $record 'FailureCode'
+        }
+        if ($bad -and (!$ok -or $bad -ge $ok)) { $failed++ }
+        elseif ($ok) { $confirmed++ }
+    }
+    if ($failed) { $state.Status='Failed' }
+    elseif ($confirmed -gt 0 -and $confirmed -eq $Volume.RecoveryIds.Count) { $state.Status='Succeeded' }
+    return [pscustomobject]$state
+}
+
+function Get-LabBitLockerInventory {
+    $identity = Get-LabEncryptionIdentity
+    try { $diag=Get-LabEnrollmentDiagnostics $identity }
+    catch { $diag=[pscustomobject]@{Assessment='Unavailable'} }
+    $last=$null
+    try {
+        $prior=Get-Content -LiteralPath (Join-Path $LogDirectory '04_BitLocker.latest.json') -Raw -Encoding UTF8 -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
+        if ($prior.ComputerName -eq $env:COMPUTERNAME -and $prior.EventType -eq 'maintenance.bitlocker' -and
+            $identity.DeviceId -and $prior.Identity.DeviceId -eq $identity.DeviceId) {
+            $last=$prior | Select-Object -Property @('EndTime','ScriptVersion','Status','Stage','ErrorCode','BackupAttempted','DeepFreezeState')
+        }
+    } catch { $last=$null }
+    if ($diag.Assessment -like 'RecentEnrollment*' -or $diag.Assessment -eq 'ReviewSuccessWithoutLocalConfirmation') {
+        Add-Finding -Severity 'Warning' -Category 'Security' -Check 'IntuneEnrollment' -Message ("Enrollment evidence: "+$diag.Assessment)
+    }
+    if ($diag.Assessment -ne 'Unavailable' -and $diag.PossibleManagementMismatch) {
+        Add-Finding -Severity 'Warning' -Category 'Security' -Check 'MdmRegistration' -Message 'Entra reported MDM management but local registration and valid certificate are absent. Verify tenant record.'
+    }
+    try {
+        $volume = Get-LabEncryptionVolume
+        $backup = Get-LabBackupState $volume $identity.DeviceId
+    } catch {
+        Add-Finding -Severity 'Warning' -Category 'Security' -Check 'BitLockerManagement' -Message 'Volume or local backup evidence unavailable.'
+        return [pscustomobject]@{
+            ObservedUtc=[datetime]::UtcNow.ToString('o')
+            Identity=$identity; EnrollmentDiagnostics=$diag; LastBitLockerRun=$last
+            Backup=[pscustomobject]@{Status='Unknown';TenantVerification='NotChecked'}
+        }
+    }
+    if ($backup.Status -eq 'Failed') {
+        Add-Finding -Severity 'Warning' -Category 'Security' -Check 'EntraRecoveryBackup' -Message 'Windows reported a failed recovery backup for a current protector.'
+    }
+    if ($volume.VolumeStatus -eq 'FullyEncrypted' -and !$volume.RecoveryProtectorPresent) {
+        Add-Finding -Severity 'Warning' -Category 'Security' -Check 'RecoveryProtector' -Message 'Encrypted Windows volume has no recovery password protector.'
+    }
+    [pscustomobject]@{
+        ObservedUtc=[datetime]::UtcNow.ToString('o')
+        Identity=$identity; EnrollmentDiagnostics=$diag; LastBitLockerRun=$last
+        Backup=$backup
+        RecoveryProtectorPresent=$volume.RecoveryProtectorPresent
+        VolumeStatus=$volume.VolumeStatus
+        ProtectionStatus=$volume.ProtectionStatus
+        EncryptionMethod=$volume.EncryptionMethod
+        EncryptionPercentage=$volume.EncryptionPercentage
+    }
+}
+
 function Get-BitLockerHealth {
     if (-not (Get-Command Get-BitLockerVolume -ErrorAction SilentlyContinue)) {
         Add-Finding -Severity 'Info' -Category 'Security' -Check 'BitLocker' `
@@ -2998,7 +4464,7 @@ function Get-BitLockerHealth {
     }
 
     $volumes = @()
-    foreach ($volume in Get-BitLockerVolume -ErrorAction SilentlyContinue) {
+    foreach ($volume in Get-BitLockerVolume -ErrorAction Stop) {
         $volumes += [pscustomobject]@{
             MountPoint          = $volume.MountPoint
             VolumeType          = [string]$volume.VolumeType
@@ -3008,12 +4474,14 @@ function Get-BitLockerHealth {
             EncryptionPercentage= $volume.EncryptionPercentage
             AutoUnlockEnabled   = $volume.AutoUnlockEnabled
             LockStatus          = [string]$volume.LockStatus
-            KeyProtectorTypes   = New-StringArrayForJson -InputObject @($volume.KeyProtector | ForEach-Object { [string]$_.KeyProtectorType })
+            KeyProtectorTypes   = New-StringArrayForJson -InputObject @($volume.KeyProtector | Where-Object { $null -ne $_ } | ForEach-Object { [string]$_.KeyProtectorType })
         }
     }
 
     $osVolume = $volumes | Where-Object { $_.MountPoint -eq $env:SystemDrive } | Select-Object -First 1
-    if ($osVolume -and $osVolume.ProtectionStatus -eq 'On') {
+    if (!$osVolume -or $osVolume.ProtectionStatus -notin 'On','Off') {
+        Add-Finding -Severity Warning -Category Collection -Check BitLocker -Message 'The Windows volume protection state could not be confirmed.'
+    } elseif ($osVolume.ProtectionStatus -eq 'On') {
         Add-Finding -Severity 'Healthy' -Category 'Security' -Check 'BitLocker' `
             -Message 'BitLocker protection is enabled on the operating-system volume.'
     } else {
@@ -3251,61 +4719,109 @@ function Get-NetworkHealth {
     }
 }
 
-function Get-WindowsUpdateHealth {
-    $hotfixes = @()
-    try {
-        $hotfixes = @(Get-HotFix -ErrorAction Stop | Sort-Object InstalledOn -Descending)
-    } catch {
-        $hotfixes = @()
+function Get-EndpointUpdateCompliance {
+    # A separate process bounds a slow WUA search. This is a scan only; no updates
+    # are installed, services enabled, policies changed, or reboots requested.
+    $windows = [pscustomobject]@{ Status='Unknown'; CollectedUtc=$null; CriticalMissing=$null; SecurityMissing=$null; RebootRequired=$null; Source='Configured Windows Update source'; Error=$null }
+    $job = $null
+    $access = Get-UpdateAccess -Freeze (Get-CCFreeze41)
+    if (-not $access.Allowed) {
+        $windows.Status=$access.Status
+        $windows.Error=$access.Reason
+        if ($access.Status -eq 'Unknown') { Add-Finding -Severity Warning -Category Collection -Check UpdateCompliance -Message $access.Reason }
+    } else {
+        try {
+            $job=Start-Job -ScriptBlock $script:InventoryWindowsScan
+            if(Wait-Job -Job $job -Timeout 180) {
+                $result=@(Receive-Job -Job $job -ErrorAction Stop)
+                if($job.State -ne 'Completed' -or $result.Count -ne 1) { throw 'Compliance scan did not return a complete result.' }
+                $windows=$result[0]
+            } else { throw 'Windows Update compliance scan exceeded 180 seconds.' }
+        } catch {
+            $failure=$_.Exception.Message
+            $windows.Error=$failure
+            Add-Finding -Severity Warning -Category Collection -Check UpdateCompliance -Message "Update compliance scan unavailable. $failure"
+            Write-Log -Level WARN -Message "Update compliance scan unavailable. $failure"
+        }
+        finally { if($job) { Stop-Job $job -ErrorAction SilentlyContinue; Remove-Job $job -Force -ErrorAction SilentlyContinue } }
     }
+    $apps=[pscustomobject]@{Status='Unknown';CollectedUtc=$null;Items=[object[]]@();Error='No script 03 application inventory available.'}
+    try {
+        $path=Join-Path $LogDirectory '03_Weekend_Apps_Update.app-inventory.latest.json'
+        if(Test-Path -LiteralPath $path) {
+            $inventory=Get-Content -LiteralPath $path -Raw -Encoding UTF8 -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
+            if([string]$inventory.ComputerName -ne $env:COMPUTERNAME) { throw 'Application inventory belongs to a different computer.' }
+            $rows=@(foreach($a in $inventory.Applications) {
+                [pscustomobject]@{Name=[string]$a.Name;Id=[string]$a.WingetId;Version=[string]$a.Version;AvailableVersion=[string]$a.WingetAvailableVersion;Publisher=$(if ($a.PSObject.Properties['Publisher']) { [string]$a.Publisher });MatchMethod=$(if ($a.PSObject.Properties['WingetMatchMethod']) { [string]$a.WingetMatchMethod })}
+            })
+            $apps=[pscustomobject]@{Status=$(if($inventory.WingetListStatus -eq 'Completed'){'Completed'}else{'Unknown'});CollectedUtc=$inventory.CollectedAt;Items=[object[]]$rows;Error=$(if($inventory.WingetListStatus -ne 'Completed'){[string]$inventory.WingetListStatus}else{$null})}
+        }
+    } catch { $apps.Error=$_.Exception.Message }
+    [pscustomobject]@{SchemaVersion=1;Windows=$windows;Applications=$apps}
+}
 
+
+function Get-WindowsUpdateHealth {
+    $hotfixes=@()
+    try {
+        $hotfixes=@(Get-HotFix -ErrorAction Stop | Where-Object {
+            try { $_.InstalledOn -and (ConvertTo-InventoryUtc $_.InstalledOn) -le [datetime]::UtcNow } catch { $false }
+        } | Sort-Object { ConvertTo-InventoryUtc $_.InstalledOn } -Descending)
+    } catch { Write-Log -Level WARN -Message "Hotfix list unavailable. $($_.Exception.Message)" }
     $latest = $hotfixes | Select-Object -First 1
     $recent = @($hotfixes | Where-Object {
-        $_.InstalledOn -and $_.InstalledOn -ge (Get-Date).AddDays(-$UpdateLookbackDays)
+        (ConvertTo-InventoryUtc $_.InstalledOn) -ge [datetime]::UtcNow.AddDays(-$UpdateLookbackDays)
     } | Select-Object HotFixID, Description, InstalledBy, InstalledOn)
-
-    $history = @()
+    $history=@()
+    $historyState='InventoryOnly'
     if (-not $InventoryOnly) {
-    try {
-        $session = New-Object -ComObject Microsoft.Update.Session
-        $searcher = $session.CreateUpdateSearcher()
-        $count = $searcher.GetTotalHistoryCount()
-        if ($count -gt 0) {
-            $take = [math]::Min($count, 50)
-            $history = @($searcher.QueryHistory(0, $take) | ForEach-Object {
-                [pscustomobject]@{
-                    Date       = $_.Date.ToUniversalTime().ToString('o')
-                    Title      = $_.Title
-                    Operation  = [string]$_.Operation
-                    ResultCode = [string]$_.ResultCode
-                    HResult    = ('0x{0:X8}' -f ($_.HResult -band 0xffffffffL))
-                }
-            })
-        }
-    } catch {
-        Write-Log -Level 'WARN' -Message ("Windows Update history could not be collected: {0}" -f $_.Exception.Message)
+        $access=Get-UpdateAccess -Freeze (Get-CCFreeze41)
+        $historyState=$access.Status
     }
-
+    if (-not $InventoryOnly -and $access.Allowed) {
+        try {
+            $session = New-Object -ComObject Microsoft.Update.Session
+            $searcher = $session.CreateUpdateSearcher()
+            $count = $searcher.GetTotalHistoryCount()
+            if ($count -gt 0) {
+                $take = [math]::Min($count, 50)
+                $history = @($searcher.QueryHistory(0, $take) | ForEach-Object {
+                    [pscustomobject]@{
+                        Date       = $_.Date.ToUniversalTime().ToString('o')
+                        Title      = $_.Title
+                        Operation  = [string]$_.Operation
+                        ResultCode = [string]$_.ResultCode
+                        HResult    = ('0x{0:X8}' -f ($_.HResult -band 0xffffffffL))
+                    }
+                })
+            }
+            $historyState='Collected'
+        } catch {
+            $historyState='Unavailable'
+            Write-Log -Level 'WARN' -Message ("Windows Update history could not be collected: {0}" -f $_.Exception.Message)
+        }
     } # InventoryOnly does not instantiate Windows Update Agent or activate update services.
 
-    $latestDate = if ($latest -and $latest.InstalledOn) { [datetime]$latest.InstalledOn } else { $null }
+    $latestDate = if ($latest) { ConvertTo-InventoryUtc $latest.InstalledOn } else { $null }
     $latestUpdateSource = if ($latestDate) { 'Get-HotFix' } else { $null }
     $latestUpdateTitle = if ($latest) { [string]$latest.HotFixID } else { $null }
 
-    # Get-HotFix can return no InstalledOn value on otherwise healthy Windows 11
-    # systems. Fall back to successful Windows Update Agent installation history.
-    if ($null -eq $latestDate -and $history.Count -gt 0) {
+    # Only a completed installation counts. Ignore uninstalls, partial results and future dates.
+    if ($history.Count -gt 0) {
         $successfulHistory = @($history | Where-Object {
-            $_.Operation -match '(?i)Installation|^1$' -and
-            $_.ResultCode -match '(?i)Succeeded|SucceededWithErrors|^2$|^3$'
-        } | Sort-Object { [datetime]$_.Date } -Descending)
-
+            $_.Operation -match '^(?:uo)?(?:Installation|1)$' -and
+            $_.ResultCode -match '^(?:orc)?(?:Succeeded|2)$' -and
+            (ConvertTo-InventoryUtc $_.Date) -le [datetime]::UtcNow
+        } | Sort-Object { ConvertTo-InventoryUtc $_.Date } -Descending)
         $latestSuccessfulHistory = $successfulHistory | Select-Object -First 1
         if ($latestSuccessfulHistory -and $latestSuccessfulHistory.Date) {
             try {
-                $latestDate = [datetime]$latestSuccessfulHistory.Date
-                $latestUpdateSource = 'WindowsUpdateHistory'
-                $latestUpdateTitle = [string]$latestSuccessfulHistory.Title
+                $historyDate=ConvertTo-InventoryUtc $latestSuccessfulHistory.Date
+                if (-not $latestDate -or $historyDate -gt $latestDate) {
+                    $latestDate=$historyDate
+                    $latestUpdateSource='WindowsUpdateHistory'
+                    $latestUpdateTitle=[string]$latestSuccessfulHistory.Title
+                }
             }
             catch { }
         }
@@ -3319,7 +4835,7 @@ function Get-WindowsUpdateHealth {
 
         if (-not [string]::IsNullOrWhiteSpace([string]$lastSuccessRaw)) {
             $parsedLastSuccess = [datetimeoffset]::MinValue
-            if ([datetimeoffset]::TryParse([string]$lastSuccessRaw, [ref]$parsedLastSuccess)) {
+            if ([datetimeoffset]::TryParse([string]$lastSuccessRaw, [ref]$parsedLastSuccess) -and $parsedLastSuccess.UtcDateTime -le [datetime]::UtcNow) {
                 $latestDate = $parsedLastSuccess.UtcDateTime
                 $latestUpdateSource = 'WindowsUpdateRegistry'
                 $latestUpdateTitle = 'Last successful Windows Update installation'
@@ -3327,7 +4843,7 @@ function Get-WindowsUpdateHealth {
         }
     }
 
-    $ageDays = if ($latestDate) { [math]::Round(((Get-Date) - $latestDate).TotalDays, 1) } else { $null }
+    $ageDays = if ($latestDate) { [math]::Round(([datetime]::UtcNow - $latestDate).TotalDays, 1) } else { $null }
 
     if ($null -eq $latestDate) {
         Add-Finding -Severity 'Warning' -Category 'Updates' -Check 'LastWindowsUpdate' `
@@ -3355,6 +4871,7 @@ function Get-WindowsUpdateHealth {
         } else {$null}
         RecentHotfixCount = $recent.Count
         RecentHotfixes    = New-ObjectArrayForJson -InputObject $recent
+        HistoryStatus     = $historyState
         UpdateHistory     = New-ObjectArrayForJson -InputObject $history
     }
 }
@@ -3623,6 +5140,71 @@ function Get-UniqueWerRecords {
     return [object[]]@($uniqueRecords.ToArray() | Sort-Object TimeCreated -Descending)
 }
 
+# Local active EVTX files only. No event text, event XML or account names are emitted here.
+function Get-ComptonLogRetention {
+    $all=[ordered]@{}
+    foreach ($channel in 'Security','System','Application','HardwareEvents') {
+        $row=[ordered]@{
+            LogName=$channel; ObservedUtc=$null; Status='Unavailable'; ErrorCode=$null
+            Enabled=$null; LogMode=$null; IsLogFull=$null; RecordCount=$null
+            FileBytes=$null; MaximumBytes=$null; FileMiB=$null; MaximumMiB=$null
+            OldestUtc=$null; NewestUtc=$null; OldestAgeDays=$null
+            RecordSpanDays=$null; NewestAgeHours=$null; OldestAtLeast7Days=$null
+        }
+        $all[$channel]=[pscustomobject]$row
+        try {
+            $meta=Get-WinEvent -ListLog $channel -ErrorAction Stop
+            $row.Enabled=$meta.IsEnabled
+            if ($null -ne $meta.LogMode) { $row.LogMode=[string]$meta.LogMode }
+            $row.IsLogFull=$meta.IsLogFull
+            $row.RecordCount=$meta.RecordCount
+            $row.FileBytes=$meta.FileSize
+            $row.MaximumBytes=$meta.MaximumSizeInBytes
+            if ($null -ne $row.FileBytes) { $row.FileMiB=[math]::Round(([double]$row.FileBytes/1048576),3) }
+            if ($null -ne $row.MaximumBytes) { $row.MaximumMiB=[math]::Round(([double]$row.MaximumBytes/1048576),3) }
+            if ($row.Enabled -eq $false) { $row.Status='Disabled' }
+            elseif ($row.RecordCount -eq 0) { $row.Status='Empty' }
+            else {
+                $row.Status='Partial'
+                $first=(Get-WinEvent -LogName $channel -Oldest -MaxEvents 1 -ErrorAction Stop).TimeCreated
+                $last=(Get-WinEvent -LogName $channel -MaxEvents 1 -ErrorAction Stop).TimeCreated
+                $now=[datetime]::UtcNow
+                if ($null -ne $first) { $row.OldestUtc=$first.ToUniversalTime().ToString('o') }
+                if ($null -ne $last) { $row.NewestUtc=$last.ToUniversalTime().ToString('o') }
+                if ($null -ne $first -and $null -ne $last) {
+                    $a=$first.ToUniversalTime()
+                    $b=$last.ToUniversalTime()
+                    if ($b -lt $a -or $b -gt $now) { $row.Status='CheckClockOrLogReset' }
+                    else {
+                        $row.OldestAgeDays=[math]::Round(($now-$a).TotalDays,4)
+                        $row.RecordSpanDays=[math]::Round(($b-$a).TotalDays,4)
+                        $row.NewestAgeHours=[math]::Round(($now-$b).TotalHours,3)
+                        $row.OldestAtLeast7Days=($a -le $now.AddDays(-7))
+                        if ($null -ne $row.RecordCount -and $null -ne $row.FileBytes -and
+                            $null -ne $row.MaximumBytes -and $null -ne $row.IsLogFull -and $row.LogMode) {
+                            $row.Status='Collected'
+                        }
+                    }
+                }
+            }
+        } catch {
+            $row.ErrorCode='0x{0:X8}' -f $_.Exception.HResult
+            if ($_.Exception -is [System.UnauthorizedAccessException] -or $_.CategoryInfo.Category -eq 'PermissionDenied') {
+                $row.Status='AccessDenied'
+            } elseif ($_.FullyQualifiedErrorId -like 'NoMatchingLogsFound*') { $row.Status='Missing' }
+        }
+        $row.ObservedUtc=[datetime]::UtcNow.ToString('o')
+        if ($true -eq $row.IsLogFull) {
+            Add-Finding -Severity Warning -Category EventLogs -Check "LogFull.$channel" -Message "Windows reports the $channel log is full. Check the log mode and available space on its storage volume."
+        }
+        if ($channel -ne 'HardwareEvents' -and $row.Status -notin 'Collected','Empty') {
+            Add-Finding -Severity Warning -Category Collection -Check "LogRetention.$channel" -Message "Could not verify $channel log retention. Status $($row.Status)."
+        }
+        $all[$channel]=[pscustomobject]$row
+    }
+    return [pscustomobject]$all
+}
+
 function Get-EventLogHealth {
     $start = (Get-Date).AddHours(-$EventLookbackHours)
 
@@ -3633,12 +5215,15 @@ function Get-EventLogHealth {
     $edgeInstallerTelemetry = @()
     $remediationCandidates = @()
     $rawWerEventCount = 0
+    $appState='Collected'
+    $incompleteChannels=@()
     try {
-        $candidateEvents = @(Get-WinEvent -FilterHashtable @{
-            LogName   = 'Application'
-            StartTime = $start
-            Id        = 1000,1001,1002
-        } -ErrorAction Stop)
+        $xpath="*[System[((EventID=1000 and Provider[@Name='Application Error']) or (EventID=1001 and Provider[@Name='Windows Error Reporting']) or (EventID=1002 and Provider[@Name='Application Hang'])) and TimeCreated[@SystemTime >= '$($start.ToUniversalTime().ToString('o'))']]]"
+        $candidateEvents=@(Get-WinEvent -LogName Application -FilterXPath $xpath -MaxEvents 301 -ErrorAction Stop)
+        if ($candidateEvents.Count -gt 300) {
+            $appState='Truncated'
+            Add-Finding -Severity Warning -Category Collection -Check ApplicationEventLimit -Message 'Application event analysis covers the 300 newest matching records. Counts may be incomplete.'
+        }
 
         # Event IDs 1000/1001/1002 are reused by other providers. Convert only the
         # standard providers, then classify WER/1001 by EventName. WER creates
@@ -3707,8 +5292,10 @@ function Get-EventLogHealth {
             Sort-Object LastSeen -Descending)
     }
     catch {
-        if ($_.Exception.Message -notmatch 'No events were found') {
-            Write-Log -Level 'WARN' -Message ("Application crash event query failed: {0}" -f $_.Exception.Message)
+        if ($_.FullyQualifiedErrorId -notlike 'NoMatchingEventsFound*') {
+            $appState='Unavailable'
+            Write-Log -Level WARN -Message "Application event read failed. $($_.Exception.Message)"
+            Add-Finding -Severity Warning -Category Collection -Check ApplicationEvents -Message 'Application crash and servicing history could not be assessed.'
         }
     }
 
@@ -3772,31 +5359,36 @@ function Get-EventLogHealth {
     $criticalEvents = @()
     foreach ($log in 'System','Application') {
         try {
-            $criticalEvents += @(Get-WinEvent -FilterHashtable @{
+            $rows = @(Get-WinEvent -FilterHashtable @{
                 LogName   = $log
                 StartTime = $start
                 Level     = 1
-            } -ErrorAction Stop | Select-Object -First 100 | ForEach-Object {
+            } -MaxEvents 101 -ErrorAction Stop | ForEach-Object {
                 [pscustomobject]@{
                     LogName     = $log
                     TimeCreated = $_.TimeCreated.ToUniversalTime().ToString('o')
                     Id          = $_.Id
                     Provider    = $_.ProviderName
-                    Message     = ($_.Message -replace '\s+', ' ').Trim()
+                    Message     = ([string]$_.Message -replace '\s+', ' ').Trim()
                 }
             })
+            if ($rows.Count -gt 100) { $incompleteChannels += "$log (truncated)" }
+            $criticalEvents+=@($rows | Select-Object -First 100)
         }
         catch {
-            if ($_.Exception.Message -notmatch 'No events were found') {
+            if ($_.FullyQualifiedErrorId -notlike 'NoMatchingEventsFound*') {
+                $incompleteChannels += "$log (unavailable)"
                 Write-Log -Level 'WARN' -Message ("Critical event query failed for {0}: {1}" -f $log, $_.Exception.Message)
             }
         }
     }
 
-    $severity = if ($criticalEvents.Count -ge $CriticalEventWarningCount) { 'Warning' } else { 'Healthy' }
-    Add-Finding -Severity $severity -Category 'EventLogs' -Check 'CriticalEvents' `
-        -Message ("{0} critical event(s) in the last {1} hours." -f $criticalEvents.Count, $EventLookbackHours) `
-        -Value $criticalEvents.Count
+    if ($incompleteChannels.Count) {
+        Add-Finding -Severity Warning -Category EventLogs -Check CriticalEvents -Message "Critical event count incomplete. $($incompleteChannels -join ', '). Observed $($criticalEvents.Count)."
+    } else {
+        $level=if ($criticalEvents.Count -ge $CriticalEventWarningCount) { 'Warning' } else { 'Healthy' }
+        Add-Finding -Severity $level -Category EventLogs -Check CriticalEvents -Message "$($criticalEvents.Count) critical events in the last $EventLookbackHours hours." -Value $criticalEvents.Count
+    }
 
     if ($applicationCrashes.Count -gt 0) {
         $detailText = ''
@@ -3823,7 +5415,7 @@ function Get-EventLogHealth {
                 $applicationCrashes.Count, $EventLookbackHours, $detailText).Trim()) `
             -Value $applicationCrashes.Count
     }
-    else {
+    elseif ($appState -eq 'Collected') {
         Add-Finding -Severity 'Healthy' -Category 'EventLogs' -Check 'ApplicationCrashes' `
             -Message ("No genuine application crash/hang events in the last {0} hours." -f $EventLookbackHours)
     }
@@ -3839,7 +5431,7 @@ function Get-EventLogHealth {
             -Value $windowsServicingFailures.Count `
             -Details $windowsServicingFailures
     }
-    else {
+    elseif ($appState -eq 'Collected') {
         Add-Finding -Severity 'Healthy' -Category 'EventLogs' -Check 'WindowsServicingFailures' `
             -Message ("No Windows servicing/component-store failure reports in the last {0} hours." -f $EventLookbackHours)
     }
@@ -3861,23 +5453,26 @@ function Get-EventLogHealth {
     }
 
     [pscustomobject]@{
+        ApplicationReadStatus        = $appState
+        IncompleteCriticalChannels   = [string[]]$incompleteChannels
+        ObservedCriticalCount        = $criticalEvents.Count
         LookbackHours                = $EventLookbackHours
-        ApplicationCrashCount        = $applicationCrashes.Count
+        ApplicationCrashCount        = if ($appState -eq 'Collected') { $applicationCrashes.Count } else { $null }
         ApplicationCrashes           = New-ObjectArrayForJson -InputObject $applicationCrashes
         ApplicationCrashSummary      = New-ObjectArrayForJson -InputObject $applicationCrashSummary
         PrimaryApplicationCrash      = $primaryApplicationCrash
         ApplicationCrashProviderRule = '1000=Application Error; 1002=Application Hang; 1001=approved application WER EventName only; WER deduplicated by ReportId'
-        RawWerEventCount              = $rawWerEventCount
-        UniqueWerReportCount          = @($applicationWerRecords).Count + $windowsServicingFailures.Count + $otherWerReports.Count
-        WindowsServicingFailureCount  = $windowsServicingFailures.Count
+        RawWerEventCount              = if ($appState -eq 'Collected') { $rawWerEventCount } else { $null }
+        UniqueWerReportCount          = if ($appState -eq 'Collected') { @($applicationWerRecords).Count + $windowsServicingFailures.Count + $otherWerReports.Count } else { $null }
+        WindowsServicingFailureCount  = if ($appState -eq 'Collected') { $windowsServicingFailures.Count } else { $null }
         WindowsServicingFailures      = New-ObjectArrayForJson -InputObject $windowsServicingFailures
-        OtherWerReportCount           = $otherWerReports.Count
+        OtherWerReportCount           = if ($appState -eq 'Collected') { $otherWerReports.Count } else { $null }
         OtherWerReports               = New-ObjectArrayForJson -InputObject $otherWerReports
-        EdgeInstallerTelemetryCount   = $edgeInstallerTelemetry.Count
+        EdgeInstallerTelemetryCount   = if ($appState -eq 'Collected') { $edgeInstallerTelemetry.Count } else { $null }
         EdgeInstallerTelemetry        = New-ObjectArrayForJson -InputObject $edgeInstallerTelemetry
         RemediationCandidateCount     = $remediationCandidates.Count
         RemediationCandidates         = New-ObjectArrayForJson -InputObject $remediationCandidates
-        CriticalEventCount           = $criticalEvents.Count
+        CriticalEventCount           = if (!$incompleteChannels.Count) { $criticalEvents.Count } else { $null }
         CriticalEvents               = New-ObjectArrayForJson -InputObject $criticalEvents
     }
 }
@@ -3886,8 +5481,13 @@ function Get-ServiceHealth {
     $results = @()
 
     foreach ($serviceName in $CriticalServices) {
-        $service = Get-CimInstance Win32_Service -Filter ("Name='{0}'" -f $serviceName.Replace("'","''")) `
-            -ErrorAction SilentlyContinue
+        try {
+            $service=Get-CimInstance Win32_Service -Filter ("Name='{0}'" -f $serviceName.Replace("'","''")) -OperationTimeoutSec 15 -ErrorAction Stop
+        } catch {
+            $results += [pscustomobject]@{Name=$serviceName;DisplayName=$null;Exists=$null;State='Unavailable';StartMode=$null;ProcessId=$null;Expectation='Unverified';Healthy=$null}
+            Add-Finding -Severity Warning -Category Collection -Check $serviceName -Message "Cannot query service $serviceName. $($_.Exception.Message)"
+            continue
+        }
 
         $expectation = if ($script:CriticalServiceExpectations.ContainsKey($serviceName)) {
             [string]$script:CriticalServiceExpectations[$serviceName]
@@ -3952,21 +5552,23 @@ function Get-ServiceHealth {
 
     [pscustomobject]@{
         CheckedCount  = $results.Count
+        UnavailableCount= @($results | Where-Object State -eq Unavailable).Count
         UnhealthyCount= @($results | Where-Object { $_.Healthy -eq $false }).Count
         Services      = New-ObjectArrayForJson -InputObject $results
     }
 }
 
 function Get-ManagementAgentHealth {
-    $serviceInventory = @(Get-CimInstance Win32_Service -ErrorAction SilentlyContinue)
-    $processInventory = @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue)
+    $registryIssueStart = $script:RegistryInventoryReadIssues.Count
+    $serviceInventory = @(Get-CimInstance Win32_Service -OperationTimeoutSec 20 -ErrorAction Stop)
+    $processInventory = @(Get-CimInstance Win32_Process -OperationTimeoutSec 20 -ErrorAction Stop)
     $uninstallEntries = @()
 
     foreach ($path in @(
         'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*',
         'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*'
     )) {
-        $uninstallEntries += @(Get-ItemProperty -Path $path -ErrorAction SilentlyContinue |
+        $uninstallEntries += @(Get-SafeUninstallRegistryEntries -Path $path |
             Where-Object { Get-ObjectPropertyValueSafe -InputObject $_ -Name 'DisplayName' })
     }
 
@@ -4046,6 +5648,7 @@ function Get-ManagementAgentHealth {
     }
 
     [pscustomobject]@{
+        RegistryReadComplete = ($script:RegistryInventoryReadIssues.Count -eq $registryIssueStart)
         PatternsChecked = New-StringArrayForJson -InputObject $ManagementAgentPatterns
         DetectedCount    = $agents.Count
         Agents           = New-ObjectArrayForJson -InputObject $agents
@@ -4170,7 +5773,7 @@ function Get-EdgeHealth {
 
 function Get-OptionalHealthBaseline {
     if (-not (Test-Path -LiteralPath $HealthBaselinePath -PathType Leaf)) { return $null }
-    try { return Get-Content -LiteralPath $HealthBaselinePath -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop }
+    try { return Get-Content -LiteralPath $HealthBaselinePath -Raw -Encoding UTF8 -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop }
     catch {
         Write-Log -Level 'WARN' -Message ("Health baseline could not be read from {0}: {1}" -f $HealthBaselinePath, $_.Exception.Message)
         return $null
@@ -4232,29 +5835,49 @@ function Get-ActivationHealth {
 }
 
 function Get-TimeSynchronizationHealth {
-    $service = Get-CimInstance Win32_Service -Filter "Name='W32Time'" -ErrorAction SilentlyContinue
-    $source = $null; $statusOutput = @()
-    try { $source = ((& w32tm.exe /query /source 2>&1) -join ' ').Trim() } catch { }
-    try { $statusOutput = @(& w32tm.exe /query /status /verbose /fo:list 2>&1 | ForEach-Object { [string]$_ }) } catch { }
-    $statusText = $statusOutput -join "`n"; $lastSync = $null; $stratum = $null; $lastSuccessfulSyncRaw = $null
-    if ($statusText -match '(?im)^Last Successful Sync Time:\s*(.+)$') {
-        $lastSuccessfulSyncRaw = $Matches[1].Trim(); $parsed = [datetime]::MinValue
-        if ([datetime]::TryParse($lastSuccessfulSyncRaw, [ref]$parsed)) { $lastSync = $parsed }
+    $service = Get-CimInstance -ClassName Win32_Service -Filter "Name='W32Time'" -ErrorAction Stop
+    $source=$null; $statusOutput=@(); $sourceExit=$null; $statusExit=$null
+    $exe=Join-Path $env:SystemRoot 'System32\w32tm.exe'
+    try {
+        $raw=@(& $exe /query /source 2>&1)
+        $sourceExit=$LASTEXITCODE
+        if ($sourceExit -eq 0) { $source=($raw -join ' ').Trim() }
+    } catch { $sourceExit=$null }
+    try {
+        $statusOutput=@(& $exe /query /status /verbose 2>&1 | ForEach-Object { [string]$_ })
+        $statusExit=$LASTEXITCODE
+    } catch { $statusExit=$null }
+    $lastSync=$null; $lastSuccessfulSyncRaw=$null; $stratum=$null; $leap=$null
+    if ($statusExit -eq 0) {
+        foreach ($line in $statusOutput) {
+            if ($line -match '^\s*Last Successful Sync Time:\s*(.+)$') {
+                $lastSuccessfulSyncRaw=$Matches[1].Trim()
+                $parsed=[datetime]::MinValue
+                if ([datetime]::TryParse($lastSuccessfulSyncRaw,[ref]$parsed)) { $lastSync=$parsed }
+            }
+            if ($line -match '^\s*Stratum:\s*(\d+)') { $stratum=[int]$Matches[1] }
+            if ($line -match '^\s*Leap Indicator:\s*(\d+)') { $leap=[int]$Matches[1] }
+        }
     }
-    if ($statusText -match '(?im)^Stratum:\s*(\d+)') { $stratum = [int]$Matches[1] }
-    $ageHours = if ($lastSync) { [math]::Round(((Get-Date) - $lastSync).TotalHours, 2) } else { $null }
-    $healthy = $service -and $service.State -eq 'Running' -and $source -and $source -notmatch '(?i)Local CMOS Clock|Free-running|error' -and ($null -eq $ageHours -or $ageHours -le $TimeSyncWarningHours)
+    $hours=if ($lastSync) { ((Get-Date).ToUniversalTime()-$lastSync.ToUniversalTime()).TotalHours }
+    $ageHours=if ($null -ne $hours) { [math]::Round($hours,2) }
+    $state=if (-not $service -or $service.State -ne 'Running') {'ServiceUnavailable'}
+        elseif ($sourceExit -ne 0 -or $statusExit -ne 0 -or !$source) {'QueryFailed'}
+        elseif ($source -match 'Local CMOS Clock|Free-running|error' -or $leap -eq 3 -or $stratum -eq 0 -or $stratum -ge 16) {'Unsynchronized'}
+        elseif ($null -eq $hours -or $null -eq $stratum -or $leap -notin 0,1,2 -or $hours -lt 0) {'Unverified'}
+        elseif ($hours -gt $TimeSyncWarningHours) {'Stale'}
+        else {'Verified'}
     $result = [pscustomobject]@{
         ServiceState=if ($service) {$service.State} else {$null}; ServiceStartMode=if ($service) {$service.StartMode} else {$null}
         Source=$source; Stratum=$stratum; LastSuccessfulSyncTime=if ($lastSync) {$lastSync.ToUniversalTime().ToString('o')} else {$null}
         LastSuccessfulSyncRaw=$lastSuccessfulSyncRaw; HoursSinceLastSync=$ageHours; WarningThresholdHours=$TimeSyncWarningHours
+        Status=$state; LeapIndicator=$leap; SourceExitCode=$sourceExit; StatusExitCode=$statusExit
         RawStatus=New-StringArrayForJson -InputObject $statusOutput
     }
-    Add-Finding -Severity $(if ($healthy) {'Healthy'} else {'Warning'}) -Category 'Time' -Check 'TimeSynchronization' `
-        -Message ("Windows Time service={0}; source={1}; hours since sync={2}." -f $result.ServiceState,$source,$ageHours) -Details $result
+    $level=if ($state -eq 'Verified') {'Healthy'} else {'Warning'}
+    Add-Finding -Severity $level -Category 'Time' -Check 'TimeSynchronization' -Message "Windows Time $state. Service=$($result.ServiceState), source=$source, hours since sync=$ageHours." -Details $result
     return $result
 }
-
 function Get-MaintenanceScheduledTaskHealth {
     if (-not (Get-Command Get-ScheduledTask -ErrorAction SilentlyContinue)) {
         Add-Finding -Severity 'Warning' -Category 'ScheduledTasks' -Check 'MaintenanceTasks' -Message 'ScheduledTasks cmdlets are unavailable.'
@@ -4395,12 +6018,19 @@ function Get-MaintenanceScheduledTaskHealth {
 
 function Get-DriverCurrencyHealth {
     param($Baseline)
+    $pnpIds = @{}
+    foreach ($dev in @(Get-CimInstance Win32_PnPEntity -Property DeviceID,HardwareID,CompatibleID -ErrorAction SilentlyContinue)) {
+        if ($dev.DeviceID) { $pnpIds[$dev.DeviceID] = $dev }
+    }
     $cutoff=(Get-Date).AddDays(-$DriverAgeWarningDays); $rows=@(); $oldDrivers=@()
     foreach ($driver in @(Get-CimInstance Win32_PnPSignedDriver -ErrorAction SilentlyContinue)) {
         $driverDate=Convert-CimDate $driver.DriverDate; $ageDays=if ($driverDate) {[math]::Round(((Get-Date)-$driverDate).TotalDays,0)} else {$null}
         $placeholder=$driver.DriverProviderName -match '(?i)^Microsoft$' -and $driverDate -and $driverDate.Year -le 2006
         $isOld=$driverDate -and $driverDate -lt $cutoff -and -not $placeholder
-        $row=[pscustomobject]@{ DeviceName=$driver.DeviceName; DeviceId=$driver.DeviceID; DeviceClass=$driver.DeviceClass; Manufacturer=$driver.Manufacturer
+        $entity = $pnpIds[[string]$driver.DeviceID]
+        $hwIds = @(); $compatIds = @()
+        if ($entity) { $hwIds = $entity.HardwareID; $compatIds = $entity.CompatibleID }
+        $row=[pscustomobject]@{ HardwareIds=@($hwIds | Where-Object { $_ }); CompatibleIds=@($compatIds | Where-Object { $_ }); DeviceName=$driver.DeviceName; DeviceId=$driver.DeviceID; DeviceClass=$driver.DeviceClass; Manufacturer=$driver.Manufacturer
             DriverProvider=$driver.DriverProviderName; DriverVersion=$driver.DriverVersion; DriverDateUtc=if ($driverDate) {$driverDate.ToUniversalTime().ToString('o')} else {$null}
             DriverAgeDays=$ageDays; InfName=$driver.InfName; IsSigned=[bool]$driver.IsSigned; Signer=$driver.Signer; OlderThanThreshold=$isOld }
         $rows+=$row; if ($isOld) {$oldDrivers+=$row}
@@ -4422,6 +6052,7 @@ function Get-DriverCurrencyHealth {
     foreach ($mismatch in $mismatches) { Add-Finding -Severity 'Warning' -Category 'Drivers' -Check 'DriverBaseline' -Message ("{0} driver {1} is below approved minimum {2}." -f $mismatch.DeviceName,$mismatch.CurrentVersion,$mismatch.MinimumVersion) -Details $mismatch -FingerprintComponents @($mismatch.DeviceName,$mismatch.DeviceId) }
     if ($mismatches.Count -eq 0) { Add-Finding -Severity 'Healthy' -Category 'Drivers' -Check 'DriverBaseline' -Message ("No approved driver-baseline violations detected; baseline rules={0}." -f $rules.Count) }
     [pscustomobject]@{ DriverCount=$rows.Count; OldDriverCount=$oldDrivers.Count; AgeThresholdDays=$DriverAgeWarningDays
+        InstalledDrivers=New-ObjectArrayForJson -InputObject @($rows | Select-Object DeviceName,DeviceId,DeviceClass,DriverProvider,DriverVersion,InfName,HardwareIds,CompatibleIds)
         OldDrivers=New-ObjectArrayForJson -InputObject @($oldDrivers | Sort-Object DriverAgeDays -Descending | Select-Object -First 100)
         BaselineConfigured=($rules.Count -gt 0); BaselineRuleCount=$rules.Count; BaselineMismatchCount=$mismatches.Count; BaselineMismatches=New-ObjectArrayForJson -InputObject $mismatches }
 }
@@ -4542,7 +6173,7 @@ function Get-CrashDiagnosticsHealth {
     $seen=@{}
     if(Test-Path -LiteralPath $checkpoint){
         try {
-            $state=Get-Content -LiteralPath $checkpoint -Raw -ErrorAction Stop | ConvertFrom-Json
+            $state=Get-Content -LiteralPath $checkpoint -Raw -Encoding UTF8 -ErrorAction Stop | ConvertFrom-Json
             if($state.SchemaVersion -eq 1 -and $state.ComputerName -ieq $env:COMPUTERNAME){foreach($row in @($state.Seen)){$seen[[string]$row.Fingerprint]=$true}}
         }catch{Write-Log -Level WARN -Message 'Crash checkpoint unreadable; evidence may replay with the same stable fingerprint.'}
     }
@@ -4554,7 +6185,7 @@ function Get-CrashDiagnosticsHealth {
         $latest=$incidents[0];$severity=if($critical.Count){'Critical'}else{'Warning'}
         $message='{0} crash/unexpected-restart incident(s) in seven days; {1} new. Latest recorded {2}; stop={3} {4}; dump={5}.' -f $incidents.Count,$new.Count,$latest.DetectedAt,$latest.BugcheckHex,$latest.StopName,$latest.DumpEvidenceStatus
         Add-Finding -Severity $severity -Category Reliability -Check UnexpectedShutdowns -Message $message -Value $incidents.Count -Details $latest
-    }else{Add-Finding -Severity Healthy -Category Reliability -Check UnexpectedShutdowns -Message 'No crash or unexpected-restart incidents observed in the last seven days.' -Value 0}
+    }elseif(-not $truncated){Add-Finding -Severity Healthy -Category Reliability -Check UnexpectedShutdowns -Message 'No crash or unexpected-restart incidents observed in the last seven days.' -Value 0}
     [pscustomobject]@{EventCount=$events.Count;Events=[object[]]$events;DumpFileCount=$dumps.Count;DumpFiles=[object[]]$dumps
         LookbackDays=7;IncidentCount=$incidents.Count;ConfirmedCrashCount=@($incidents | Where-Object ConfirmedCrash).Count
         CriticalIncidentCount=$critical.Count;NewIncidentCount=$new.Count;NewCriticalIncidentCount=@($new | Where-Object Severity -eq 'Critical').Count
@@ -4568,7 +6199,7 @@ function Publish-CrashIncidents {
             ComputerName=$env:COMPUTERNAME;ScriptName=$script:ScriptName;ScriptVersion=$script:ScriptVersion;RunId=$script:RunId
             Fingerprint=$incident.Fingerprint;FingerprintVersion='1';FingerprintAlgorithm='SHA256'
             Severity=$incident.Severity;ObservedAt=(Get-Date).ToUniversalTime().ToString('o');Crash=$incident}
-        Write-MaintenanceTelemetryLine -Path $script:NdjsonPath -JsonLine ($event | ConvertTo-Json -Depth 14 -Compress)
+        Write-InventoryLine -Path $script:NdjsonPath -JsonLine ($event | ConvertTo-Json -Depth 14 -Compress)
     }
     if($null -ne $script:PendingCrashCheckpoint){
         Ensure-Directory -Path (Split-Path -Parent $script:PendingCrashCheckpoint.Path)
@@ -4685,29 +6316,18 @@ function Write-HealthSnapshotSummary {
     }
 }
 
-function Write-JsonAtomically {
-    param(
-        [Parameter(Mandatory)][string]$Path,
-        [Parameter(Mandatory)][string]$Json
-    )
-
-    $temporary = '{0}.{1}.tmp' -f $Path, ([guid]::NewGuid().Guid)
-    [IO.File]::WriteAllText($temporary, $Json, (New-Object Text.UTF8Encoding($false)))
-    Move-Item -LiteralPath $temporary -Destination $Path -Force
-}
-
 function Test-BiosSettingSensitive {
     param([string]$Name)
-    return ([string]$Name -match '(?i)password|passwd|credential|certificate|private\s*key|secure\s*key')
+    return ([string]$Name -match '(?i)password|passwd|pwd|passphrase|credential|recovery.?key|psid|certificate|private\s*key|secure\s*key')
 }
 
 function ConvertFrom-HpBcuExport {
-    param([Parameter(Mandatory)][string[]]$Lines)
+    param([Parameter(Mandatory)][AllowEmptyString()][string[]]$Lines)
 
     $settings = New-Object System.Collections.Generic.List[object]
     for ($i = 0; $i -lt $Lines.Count; $i++) {
         $name = [string]$Lines[$i]
-        if ([string]::IsNullOrWhiteSpace($name) -or $name -match '^\s' -or $name.Trim() -eq 'BIOSConfig 1.0') { continue }
+        if ([string]::IsNullOrWhiteSpace($name) -or $name -match '^(?:\s|#|;)' -or $name.Trim() -eq 'BIOSConfig 1.0') { continue }
 
         $values = New-Object System.Collections.Generic.List[string]
         $selected = $null
@@ -4736,7 +6356,7 @@ function ConvertFrom-HpBcuExport {
 }
 
 function ConvertFrom-DellCctkExport {
-    param([Parameter(Mandatory)][string[]]$Lines)
+    param([Parameter(Mandatory)][AllowEmptyString()][string[]]$Lines)
 
     $settings = New-Object System.Collections.Generic.List[object]
     foreach ($line in $Lines) {
@@ -4790,9 +6410,7 @@ function Get-VendorBiosSettingsInventory {
             $output = @(& $bcu "/Get:$export" 2>&1)
             $exitCode = $LASTEXITCODE
             if ($exitCode -ne 0 -or -not (Test-Path -LiteralPath $export -PathType Leaf)) {
-                throw "HP BIOS settings export failed ($script:InventoryMutex.ReleaseMutex()
-$script:InventoryMutex.Dispose()
-exit $exitCode): $($output -join ' ')"
+                throw "HP BIOS settings export failed. Utility exit code $exitCode."
             }
             $result.Settings = New-ObjectArrayForJson -InputObject @(ConvertFrom-HpBcuExport -Lines @(Get-Content -LiteralPath $export -ErrorAction Stop))
         }
@@ -4807,9 +6425,7 @@ exit $exitCode): $($output -join ' ')"
             $output = @(& $cctk ("--outfile={0}" -f $export) 2>&1)
             $exitCode = $LASTEXITCODE
             if ($exitCode -ne 0 -or -not (Test-Path -LiteralPath $export -PathType Leaf)) {
-                throw "Dell BIOS settings export failed ($script:InventoryMutex.ReleaseMutex()
-$script:InventoryMutex.Dispose()
-exit $exitCode): $($output -join ' ')"
+                throw "Dell BIOS settings export failed. Utility exit code $exitCode."
             }
             $result.Settings = New-ObjectArrayForJson -InputObject @(ConvertFrom-DellCctkExport -Lines @(Get-Content -LiteralPath $export -ErrorAction Stop))
         }
@@ -4838,14 +6454,16 @@ exit $exitCode): $($output -join ' ')"
     }
     $snapshotDirectory = Split-Path -Parent $BiosSettingsSnapshotPath
     Ensure-Directory -Path $snapshotDirectory
-    Write-JsonAtomically -Path $BiosSettingsSnapshotPath -Json ($snapshot | ConvertTo-Json -Depth 14)
+    if ($result.Status -eq 'Collected') {
+        Write-JsonAtomically -Path $BiosSettingsSnapshotPath -Json ($snapshot | ConvertTo-Json -Depth 14)
+    }
     return [pscustomobject]$result
 }
 
 function Get-VendorBiosUpdateEvidence {
     param(
         [Parameter(Mandatory)]$Identity,
-        [string]$Script05LatestPath = 'C:\Logs\05_Weekend_HP_Drivers_Update.latest.json'
+        [string]$Script05LatestPath = (Join-Path $LogDirectory '05_Weekend_HP_Drivers_Update.latest.json')
     )
 
     $result = [ordered]@{
@@ -4854,7 +6472,7 @@ function Get-VendorBiosUpdateEvidence {
         SourceScriptVersion     = $null
         SourceTimestamp         = $null
         CurrentVersion          = [string](Get-ObjectPropertyValueSafe -InputObject $Identity -Name 'BIOSVersion')
-        UpdateAvailable         = $false
+        UpdateAvailable         = $null
         AvailableVersionCount   = 0
         AvailableVersions       = [object[]]@()
         UpdatePackages          = [object[]]@()
@@ -4864,9 +6482,20 @@ function Get-VendorBiosUpdateEvidence {
     try {
         if (-not (Test-Path -LiteralPath $Script05LatestPath -PathType Leaf)) { return [pscustomobject]$result }
         $source = Get-Content -LiteralPath $Script05LatestPath -Raw -Encoding UTF8 -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
-        $result.SourceAvailable = $true
         $result.SourceScriptVersion = [string](Get-ObjectPropertyValueSafe -InputObject $source -Name 'ScriptVersion')
         $result.SourceTimestamp = [string](Get-ObjectPropertyValueSafe -InputObject $source -Name 'Timestamp')
+        $reportHost = Get-ObjectPropertyValueSafe -InputObject $source -Name 'ComputerName'
+        if (-not $reportHost -or $reportHost -ine $env:COMPUTERNAME) { throw 'Missing or mismatched vendor report computer.' }
+        if (-not $source.PSObject.Properties['BiosFirmwareUpdates'] -or $null -eq $source.BiosFirmwareUpdates) {
+            throw 'No BIOS comparison results in Script 05.'
+        }
+        $result.SourceAvailable=$true
+        $result.DriverComparison = Get-ObjectPropertyValueSafe -InputObject $source -Name DriverComparison
+        $result.VendorPackages = New-ObjectArrayForJson -InputObject @(
+            Get-ObjectPropertyValueSafe -InputObject $source -Name 'DriverResults' |
+                ForEach-Object { $_ } | Where-Object { $_ -and $_.Name } |
+                Select-Object Vendor,Name,Category,UpdateKind,Id,CurrentVersion,AvailableVersion,Status
+        )
         $updates = @(Get-ObjectPropertyValueSafe -InputObject $source -Name 'BiosFirmwareUpdates')
         $biosUpdates = @($updates | Where-Object { [string](Get-ObjectPropertyValueSafe -InputObject $_ -Name 'UpdateKind') -eq 'BIOS' })
         $versions = @($biosUpdates | ForEach-Object { [string](Get-ObjectPropertyValueSafe -InputObject $_ -Name 'AvailableVersion') } | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | Sort-Object -Unique)
@@ -4876,90 +6505,16 @@ function Get-VendorBiosUpdateEvidence {
         $result.UpdateAvailable = ($biosUpdates.Count -gt 0)
     }
     catch {
+        $result.SourceAvailable=$false; $result.UpdateAvailable=$null
         $result.CollectionError = $_.Exception.Message
     }
     return [pscustomobject]$result
 }
 
-function Write-Telemetry {
-    param([Parameter(Mandatory)]$Event)
-
-    $jsonCompact = $Event | ConvertTo-Json -Depth 12 -Compress
-    $jsonPretty  = $Event | ConvertTo-Json -Depth 12
-
-    Write-MaintenanceTelemetryLine -Path $script:NdjsonPath -JsonLine $jsonCompact
-    Write-JsonAtomically -Path $script:LatestPath -Json $jsonPretty
-}
-
 function Get-SoftwareDeepFreezeInstallationState {
-    [CmdletBinding()]
-    param()
-
-    [string[]]$evidence = @()
-    $queryFailed = $false
-
-    try {
-        $services = @(Get-CimInstance -ClassName Win32_Service -ErrorAction Stop | Where-Object {
-            $serviceText = @(
-                [string](Get-ObjectPropertyValueSafe -InputObject $_ -Name 'Name')
-                [string](Get-ObjectPropertyValueSafe -InputObject $_ -Name 'DisplayName')
-                [string](Get-ObjectPropertyValueSafe -InputObject $_ -Name 'PathName')
-            ) -join ' '
-            $serviceText -match '(?i)\bDFServ\b|Deep\s*Freeze|Faronics.*Deep'
-        })
-        foreach ($service in $services) {
-            $evidence += 'Service:{0}' -f [string](Get-ObjectPropertyValueSafe -InputObject $service -Name 'Name')
-        }
-    }
-    catch {
-        $queryFailed = $true
-        Write-Log -Message "Unable to inspect services for Deep Freeze: $($_.Exception.Message)" -Level 'WARNING'
-    }
-
-    $deepFreezePaths = @(
-        'C:\Program Files (x86)\Faronics\Deep Freeze',
-        'C:\Program Files\Faronics\Deep Freeze',
-        'C:\Program Files (x86)\Faronics\Deep Freeze\Install C-0\DFServ.exe',
-        'C:\Program Files\Faronics\Deep Freeze\Install C-0\DFServ.exe'
-    )
-    foreach ($path in $deepFreezePaths) {
-        if (Test-Path -LiteralPath $path -ErrorAction SilentlyContinue) {
-            $evidence += "Path:$path"
-        }
-    }
-
-    $uninstallRoots = @(
-        'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*',
-        'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*'
-    )
-    try {
-        $deepFreezeProducts = @(Get-ItemProperty -Path $uninstallRoots -ErrorAction SilentlyContinue | Where-Object {
-            $displayName = [string](Get-ObjectPropertyValueSafe -InputObject $_ -Name 'DisplayName')
-            $publisher = [string](Get-ObjectPropertyValueSafe -InputObject $_ -Name 'Publisher')
-            $displayName -match '(?i)Deep\s*Freeze' -or
-            ($publisher -match '(?i)Faronics' -and $displayName -match '(?i)Freeze')
-        })
-        foreach ($product in $deepFreezeProducts) {
-            $evidence += 'Product:{0}' -f [string](Get-ObjectPropertyValueSafe -InputObject $product -Name 'DisplayName')
-        }
-    }
-    catch {
-        $queryFailed = $true
-        Write-Log -Message "Unable to inspect uninstall records for Deep Freeze: $($_.Exception.Message)" -Level 'WARNING'
-    }
-
-    $evidence = @(
-        $evidence |
-            Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) } |
-            Sort-Object -Unique
-    )
-
-    return [pscustomobject][ordered]@{
-        Installed = if ($evidence.Count -gt 0) {$true} elseif ($queryFailed) {$null} else {$false}
-        DetectionStatus = if ($evidence.Count -gt 0) {'Installed'} elseif ($queryFailed) {'Unknown'} else {'NotInstalled'}
-        CheckedUtc = [datetime]::UtcNow.ToString('o')
-        Evidence  = @($evidence)
-    }
+    $state=$script:FreezeState14
+    $installed=if ($state -eq 'Unknown') {$null} else {$state -notin 'NotInstalled'}
+    [pscustomobject]@{Installed=$installed;DetectionStatus=if ($installed) {'Installed'} elseif ($null -eq $installed) {'Unknown'} else {'NotInstalled'};CheckedUtc=[datetime]::UtcNow.ToString('o');Evidence=@($state,$script:FreezeNote)}
 }
 
 function Write-SoftwareInventoryTelemetry {
@@ -5007,9 +6562,13 @@ function Write-SoftwareInventoryTelemetry {
         }
 
         $jsonCompact = $softwareEvent | ConvertTo-Json -Depth 12 -Compress
-        Write-MaintenanceTelemetryLine -Path $script:NdjsonPath -JsonLine $jsonCompact
+        Write-InventoryLine -Path $script:NdjsonPath -JsonLine $jsonCompact
     }
 
+    if (-not $Inventory.Summary.Complete) {
+        Write-Log -Level WARN -Message 'Incomplete software coverage. Kept the previous comparison snapshot and suppressed removal events.'
+        return
+    }
     $snapshotDirectory = Split-Path -Parent $SoftwareInventorySnapshotPath
     Ensure-Directory -Path $snapshotDirectory
     $snapshotJson = $Inventory.Snapshot | ConvertTo-Json -Depth 12
@@ -5072,7 +6631,7 @@ function Write-HealthFindingTelemetry {
     }
 
     $jsonCompact = $findingEvent | ConvertTo-Json -Depth 12 -Compress
-    Write-MaintenanceTelemetryLine -Path $script:NdjsonPath -JsonLine $jsonCompact
+    Write-InventoryLine -Path $script:NdjsonPath -JsonLine $jsonCompact
 }
 
 function Initialize-RestrictedWinRM {
@@ -5344,7 +6903,7 @@ function Get-HPWarrantyHealth {
     if ((-not $ForceHPWarrantyRefresh) -and
         (Test-Path -LiteralPath $HPWarrantySnapshotPath -PathType Leaf)) {
         try {
-            $savedWarranty = Get-Content -LiteralPath $HPWarrantySnapshotPath -Raw -ErrorAction Stop |
+            $savedWarranty = Get-Content -LiteralPath $HPWarrantySnapshotPath -Raw -Encoding UTF8 -ErrorAction Stop |
                 ConvertFrom-Json -ErrorAction Stop
             $savedSerial = [string](Get-ObjectPropertyValueSafe -InputObject $savedWarranty -Name 'SerialNumber')
             $currentSerial = if ($Identity) { [string]$Identity.SerialNumber } else { $null }
@@ -5352,7 +6911,7 @@ function Get-HPWarrantyHealth {
             if ([string]::IsNullOrWhiteSpace($savedSerial)) {
                 throw 'The saved warranty snapshot does not contain a serial number.'
             }
-            if (-not [string]::IsNullOrWhiteSpace($currentSerial) -and
+            if ([string]::IsNullOrWhiteSpace($currentSerial) -or
                 $savedSerial.Trim() -ne $currentSerial.Trim()) {
                 throw ("The saved warranty serial number '{0}' does not match this computer '{1}'." -f
                     $savedSerial, $currentSerial)
@@ -5601,10 +7160,7 @@ function Get-HPWarrantyHealth {
             $snapshotDirectory = Split-Path -Parent $HPWarrantySnapshotPath
             Ensure-Directory -Path $snapshotDirectory
             $result.SnapshotSavedUtc = (Get-Date).ToUniversalTime().ToString('o')
-            $snapshotTempPath = '{0}.{1}.tmp' -f $HPWarrantySnapshotPath, $script:RunId
-            [pscustomobject]$result | ConvertTo-Json -Depth 12 |
-                Set-Content -LiteralPath $snapshotTempPath -Encoding UTF8 -Force
-            Move-Item -LiteralPath $snapshotTempPath -Destination $HPWarrantySnapshotPath -Force
+            Write-JsonAtomically -Path $HPWarrantySnapshotPath -Json (ConvertTo-Json -InputObject $result -Depth 12)
             Write-Log -Level 'INFO' -Message ("Saved persistent HP warranty snapshot; future runs will skip the HP lookup. Path={0}" -f
                 $HPWarrantySnapshotPath)
         }
@@ -5765,7 +7321,7 @@ function Get-DellWarrantyHealth {
     if ((-not $ForceDellWarrantyRefresh) -and
         (Test-Path -LiteralPath $DellWarrantySnapshotPath -PathType Leaf)) {
         try {
-            $savedWarranty = Get-Content -LiteralPath $DellWarrantySnapshotPath -Raw -ErrorAction Stop |
+            $savedWarranty = Get-Content -LiteralPath $DellWarrantySnapshotPath -Raw -Encoding UTF8 -ErrorAction Stop |
                 ConvertFrom-Json -ErrorAction Stop
             $savedSerial = [string](Get-ObjectPropertyValueSafe -InputObject $savedWarranty -Name 'SerialNumber')
             if ([string]::IsNullOrWhiteSpace($savedSerial)) {
@@ -5826,7 +7382,7 @@ function Get-DellWarrantyHealth {
                 client_id     = $DellTechDirectClientId
                 client_secret = $DellTechDirectClientSecret
                 grant_type    = 'client_credentials'
-            } -UseBasicParsing -ErrorAction Stop
+            } -UseBasicParsing -TimeoutSec 60 -ErrorAction Stop
 
         $accessToken = [string](Get-ObjectPropertyValueSafe -InputObject $tokenResponse -Name 'access_token')
         if ([string]::IsNullOrWhiteSpace($accessToken)) {
@@ -5838,16 +7394,16 @@ function Get-DellWarrantyHealth {
         $response = Invoke-RestMethod -Method Get -Uri $requestUri -Headers @{
             Authorization = 'Bearer {0}' -f $accessToken
             Accept        = 'application/json'
-        } -UseBasicParsing -ErrorAction Stop
+        } -UseBasicParsing -TimeoutSec 60 -ErrorAction Stop
 
         $assets = @($response)
         $nestedAssets = Get-ObjectPropertyValueSafe -InputObject $response -Name 'assetEntitlementData'
         if ($null -ne $nestedAssets) { $assets = @($nestedAssets) }
         $asset = @($assets | Where-Object {
             ([string](Get-ObjectPropertyValueSafe -InputObject $_ -Name 'serviceTag')).Trim() -eq $serialNumber
-        } | Select-Object -First 1)
-        if ($asset.Count -gt 0) { $asset = $asset[0] } else { $asset = @($assets | Select-Object -First 1)[0] }
-        if ($null -eq $asset) { throw 'Dell TechDirect returned no asset entitlement record.' }
+        })
+        if ($asset.Count -ne 1) { throw 'Dell TechDirect returned no unique match for this service tag.' }
+        $asset=$asset[0]
 
         $entitlementSource = Get-ObjectPropertyValueSafe -InputObject $asset -Name 'entitlements'
         $entitlementRows = @($entitlementSource | Where-Object { $null -ne $_ })
@@ -5917,10 +7473,7 @@ function Get-DellWarrantyHealth {
         $snapshotDirectory = Split-Path -Parent $DellWarrantySnapshotPath
         Ensure-Directory -Path $snapshotDirectory
         $result.SnapshotSavedUtc = (Get-Date).ToUniversalTime().ToString('o')
-        $snapshotTempPath = '{0}.{1}.tmp' -f $DellWarrantySnapshotPath, $script:RunId
-        [pscustomobject]$result | ConvertTo-Json -Depth 12 |
-            Set-Content -LiteralPath $snapshotTempPath -Encoding UTF8 -Force
-        Move-Item -LiteralPath $snapshotTempPath -Destination $DellWarrantySnapshotPath -Force
+        Write-JsonAtomically -Path $DellWarrantySnapshotPath -Json (ConvertTo-Json -InputObject $result -Depth 12)
         Write-Log -Level 'INFO' -Message ("Saved persistent Dell warranty snapshot; future runs will skip Dell TechDirect. Path={0}" -f
             $DellWarrantySnapshotPath)
     }
@@ -6008,7 +7561,7 @@ function Write-RemediationCandidateTelemetry {
     }
 
     $jsonCompact = $candidateEvent | ConvertTo-Json -Depth 14 -Compress
-    Write-MaintenanceTelemetryLine -Path $script:NdjsonPath -JsonLine $jsonCompact
+    Write-InventoryLine -Path $script:NdjsonPath -JsonLine $jsonCompact
 }
 
 function Get-RegistrySuccessAuditPolicy {
@@ -6079,13 +7632,13 @@ function Test-ServiceRegistryAuditRule {
 function Initialize-UpdateServiceRegistryAuditing {
     # This gate precedes all audit policy and registry mutations.
     $computerName = [string]$env:COMPUTERNAME
-    if ($computerName -notlike 'SSC*') {
-        Write-Log -Level 'INFO' -Message "Update service auditing skipped: hostname '$computerName' does not begin with SSC."
-        return [pscustomobject]@{ Status = 'SkippedHostname'; Scope = 'SSC*'; ComputerName = $computerName; FailedCount = 0; Services = [object[]]@() }
+    if ($computerName -notlike 'DEMO*') {
+        Write-Log -Level 'INFO' -Message "Update service auditing skipped: hostname '$computerName' does not begin with DEMO."
+        return [pscustomobject]@{ Status = 'SkippedHostname'; Scope = 'DEMO*'; ComputerName = $computerName; FailedCount = 0; Services = [object[]]@() }
     }
 
     $result = [ordered]@{
-        Status = 'Running'; Scope = 'SSC*'; ComputerName = $computerName
+        Status = 'Running'; Scope = 'DEMO*'; ComputerName = $computerName
         AuditPolicySuccessEnabled = $false; AuditPolicyChanged = $false
         AuditPolicyBefore = $null; AuditPolicyAfter = $null
         Services = [object[]]@(); FailedCount = 0
@@ -6177,9 +7730,14 @@ function Get-SelectedSystemErrors {
     $state = $null
     if (Test-Path -LiteralPath $ErrorReportingStatePath) {
         try {
-            $candidate = Get-Content -LiteralPath $ErrorReportingStatePath -Raw | ConvertFrom-Json
-            if ($candidate.ComputerName -ieq $env:COMPUTERNAME -and $candidate.SchemaVersion -eq 1) { $state = $candidate }
-        } catch { Write-Log -Level WARN -Message 'Error reporting checkpoint could not be read; using the initial four-hour window.' }
+            $candidate = Get-Content -LiteralPath $ErrorReportingStatePath -Raw -Encoding UTF8 | ConvertFrom-Json
+            if ($candidate.ComputerName -ine $env:COMPUTERNAME -or $candidate.SchemaVersion -ne 1 -or
+                !$candidate.Sources -or $candidate.Seen -isnot [array]) { throw 'Invalid event checkpoint.' }
+            $state=$candidate
+        } catch {
+            Write-Log -Level WARN -Message 'Invalid event checkpoint. Using the initial four-hour window.'
+            Add-Finding -Severity Warning -Category Collection -Check ErrorReportingCoverage -Message 'Error reporting checkpoint was invalid. Collection restarted from the last four hours.'
+        }
     }
     $sources = @(
         @{ Name='UpdateOperational'; Category='WindowsUpdate'; Filter=@{LogName='Microsoft-Windows-WindowsUpdateClient/Operational'; Level=1,2} },
@@ -6305,7 +7863,7 @@ function Get-SelectedSystemErrors {
 function Publish-SelectedSystemErrors {
     # At-least-once publishing: checkpoint advances only after every event append succeeds.
     foreach ($errorEvent in @($script:PendingSystemErrors)) {
-        Write-MaintenanceTelemetryLine -Path $script:NdjsonPath -JsonLine ($errorEvent | ConvertTo-Json -Depth 14 -Compress)
+        Write-InventoryLine -Path $script:NdjsonPath -JsonLine ($errorEvent | ConvertTo-Json -Depth 14 -Compress)
     }
     if ($script:PendingErrorReportingState) {
         Ensure-Directory -Path (Split-Path -Parent $ErrorReportingStatePath)
@@ -6313,30 +7871,105 @@ function Publish-SelectedSystemErrors {
     }
 }
 
-function Initialize-InventoryRefreshCache {
-    $script:InventoryRefreshCache = $null
-    if (-not $InventoryOnly) { return }
-    if (Test-Path -LiteralPath $InventoryRefreshCachePath) {
-        try {
-            $cache = Get-Content -LiteralPath $InventoryRefreshCachePath -Raw | ConvertFrom-Json
-            $current = Get-CimInstance Win32_BIOS -ErrorAction Stop
-            if ($cache.SchemaVersion -eq 1 -and $cache.ComputerName -ieq $env:COMPUTERNAME -and
-                $cache.SerialNumber -eq ([string]$current.SerialNumber).Trim() -and $cache.Sections) {
-                $script:InventoryRefreshCache = $cache
-            }
-        } catch { Write-Log -Level WARN -Message ("Full inventory cache could not be validated: {0}" -f $_.Exception.Message) }
+function Get-RefreshProfile {
+    param([bool]$Periodic,[string]$State)
+    if (!$Periodic) { return 'Full' }
+    if ($State -in 'Thawed','NotInstalled') { return 'Expanded' }
+    return 'Lightweight'
+}
+
+function Test-InventorySection {
+    param([string]$Name,$Data)
+    if ($null -eq $Data) { return $false }
+    # Fields referenced outside the collector must exist in cached data as well.
+    $required=switch ($Name) {
+        'HardwareInventory' {
+            if (-not $Data.CPU -or -not $Data.Memory -or -not $Data.GPU) { return $false }
+            $null=$Data.CPU.PrimaryModel,$Data.CPU.TotalCores,$Data.CPU.TotalLogicalProcessors
+            $null=$Data.Memory.TotalInstalledGB,$Data.Memory.PopulatedSlots,$Data.Memory.SlotCount
+            $null=$Data.GPU.PrimaryModel,$Data.GPU.AdapterCount
+            return $true
+        }
+        'InstalledSoftware' {
+            $s=$Data.Summary
+            if (!$s -or $s.Complete -isnot [bool] -or !$s.Complete -or $s.CurrentPackageCount -le 0) { return $false }
+            $null=$s.InstalledCount,$s.UpdatedCount,$s.PresentCount,$s.RemovedCount,$s.EventCount,$s.PolicyVersion,$s.PolicySource,$s.ComparisonStatus
+            return $true
+        }
+        'UpdateServiceRegistryAuditing' { 'Status','FailedCount' }
+        'VendorWarranty' { 'Applicable','Provider','LookupStatus','Status','WarrantyDaysRemaining' }
+        'DriverCurrency' { 'BaselineMismatchCount','OldDriverCount' }
+        'BiosCurrency' { 'AgeDays','BaselineCompliant' }
+        'BIOSSettingsInventory' { 'Status','SettingsCount' }
+        'BIOSUpdateEvidence' { 'UpdateAvailable','AvailableVersions' }
+        'BatteryHealth' { 'Present' }
+        'DeviceManager' { 'ProblemCount','DegradedNonActionableCount','RemediationCandidates' }
+        'TpmAndSecureBoot' { 'TPM','SecureBoot' }
+        'Activation' { 'WindowsLicensed','OfficeLicensed' }
+        'MaintenanceTasks' { 'UnhealthyCount' }
+        'ManagementAgents' { 'DetectedCount' }
+        'MicrosoftEdge' { 'Health','Version' }
     }
+    foreach ($field in $required) {
+        if ($Data -is [Collections.IDictionary]) { if (!$Data.Contains($field)) { return $false } }
+        elseif (!$Data.PSObject.Properties[$field]) { return $false }
+    }
+    return $true
+}
+
+function Initialize-InventoryRefreshCache {
+    $script:InventoryRefreshCache=$null
+    if (-not $InventoryOnly) { return }
+    try {
+        if (!(Test-Path -LiteralPath $InventoryRefreshCachePath -PathType Leaf -ErrorAction Stop)) { return }
+        $cache=Get-Content -LiteralPath $InventoryRefreshCachePath -Raw -Encoding UTF8 -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
+        $current=Get-CimInstance -ClassName Win32_BIOS -OperationTimeoutSec 15 -ErrorAction Stop
+        if (!$current -or [string]::IsNullOrWhiteSpace([string]$current.SerialNumber) -or $cache.SchemaVersion -ne 1 -or
+            $cache.ComputerName -ine $env:COMPUTERNAME -or $cache.SerialNumber -ne ([string]$current.SerialNumber).Trim() -or !$cache.Sections) {
+            throw 'Inventory cache identity or schema did not match.'
+        }
+        $now=[datetime]::UtcNow
+        $start=ConvertTo-InventoryUtc $cache.CollectedUtc
+        if ($start -gt $now) { throw 'Full inventory timestamp is in the future.' }
+        $sections=[ordered]@{}
+        foreach ($prop in $cache.Sections.PSObject.Properties) {
+            if ($prop.Name -notin $script:WeeklyOnlyCollectors) { continue }
+            try {
+                $section=$prop.Value
+                $when=ConvertTo-InventoryUtc $section.CollectedUtc
+                if ($when -gt $now -or $when -lt $start -or !(Test-InventorySection -Name $prop.Name -Data $section.Data)) { throw 'Incomplete or inconsistent section.' }
+                foreach ($f in $section.Findings) {
+                    if ($null -eq $f -or $f.Severity -notin 'Healthy','Info','Warning','Critical' -or !$f.Category -or !$f.Check -or !$f.Message) { throw 'Invalid cached finding.' }
+                }
+                $sections[$prop.Name]=$section
+            } catch {
+                Write-Log -Level WARN -Message "Ignored cached collector $($prop.Name). $($_.Exception.Message)"
+            }
+        }
+        $script:InventoryRefreshCache=[pscustomobject]@{Sections=[pscustomobject]$sections;CollectedUtc=$start.ToString('o')}
+    } catch { Write-Log -Level WARN -Message "Cannot validate full inventory cache. $($_.Exception.Message)" }
 }
 
 function Save-InventoryRefreshCache {
     param($Identity)
     if ($InventoryOnly) { return }
-    $cache = [ordered]@{
+    if (!$Identity -or [string]::IsNullOrWhiteSpace([string]$Identity.SerialNumber)) {
+        Write-Log -Level WARN -Message 'Preserved the prior refresh cache. Device serial unavailable.'
+        return
+    }
+    foreach ($name in 'HardwareInventory','InstalledSoftware') {
+        $part=$script:InventoryRefreshSections[$name]
+        if (!$part -or !(Test-InventorySection -Name $name -Data $part.Data)) {
+            Write-Log -Level WARN -Message "Preserved the prior refresh cache. Full section $name incomplete."
+            return
+        }
+    }
+    $cache=[ordered]@{
         SchemaVersion=1;ComputerName=$env:COMPUTERNAME;SerialNumber=([string]$Identity.SerialNumber).Trim()
         CollectedUtc=$script:StartTime.ToUniversalTime().ToString('o');Sections=$script:InventoryRefreshSections
     }
     Ensure-Directory -Path (Split-Path -Parent $InventoryRefreshCachePath)
-    Write-JsonAtomically -Path $InventoryRefreshCachePath -Json ($cache | ConvertTo-Json -Depth 16)
+    Write-JsonAtomically -Path $InventoryRefreshCachePath -Json (ConvertTo-Json -InputObject $cache -Depth 16)
 }
 
 Ensure-Directory -Path $LogDirectory
@@ -6345,21 +7978,36 @@ Write-Log -Message ("Starting {0} version {1}. RunId={2}" -f
 Write-Log -Message ("Active staged text log: {0}" -f $script:LogPath)
 Write-Log -Message ("Completed text log publish path: {0}" -f $script:PublishedLogPath)
 
+$script:RefreshProfile = Get-RefreshProfile ([bool]$InventoryOnly) $script:FreezeState14
+$script:ExtraCache14 = @('BatteryHealth','DeviceManager','UAC','TpmAndSecureBoot','Activation',
+    'MaintenanceTasks','ManagementAgents','MicrosoftEdge','ConsoleScriptInventory')
+$script:Light14 = $script:RefreshProfile -eq 'Lightweight'
+if (!$InventoryOnly -or $script:Light14) { $script:WeeklyOnlyCollectors += $script:ExtraCache14 }
 Initialize-InventoryRefreshCache
-$systemErrors = Invoke-Collector -Name 'SelectedSystemErrors' -ScriptBlock { Get-SelectedSystemErrors }
-if ($InventoryOnly -and -not $script:InventoryRefreshCache) {
-    # Keep the previous complete endpoint.health record rather than publishing an empty inventory.
-    Publish-SelectedSystemErrors
-    $notice = [ordered]@{'@timestamp'=(Get-Date).ToUniversalTime().ToString('o');EventType='endpoint.health.refresh';
-        ComputerName=$env:COMPUTERNAME;ScriptName=$script:ScriptName;ScriptVersion=$script:ScriptVersion;
-        RunId=$script:RunId;Status='FullInventoryRequired';SystemErrorReporting=$systemErrors;
-        Message='Run the new full Script 14 during a thawed maintenance period before periodic snapshots can refresh.'}
-    Write-MaintenanceTelemetryLine -Path $script:NdjsonPath -JsonLine ($notice | ConvertTo-Json -Depth 8 -Compress)
-    Write-Log -Level WARN -Message $notice.Message
-    Publish-MaintenanceLog -LogSession $script:LogSession | Out-Null
-    $script:InventoryMutex.ReleaseMutex(); $script:InventoryMutex.Dispose()
-    exit 0
+$script:Incomplete14 = $false
+if ($InventoryOnly) {
+    if ($script:FullDeferred) {
+        Add-Finding -Severity Warning -Category Collection -Check FullInventoryDeferred -Message "Requested full inventory was deferred. Deep Freeze state $script:FreezeState14."
+    }
+    $script:LatestPath = Join-Path $LogDirectory '14A_Operational_Health.latest.json'
+    if ($script:FreezeState14 -eq 'Unknown') {
+        Add-Finding -Severity Warning -Category Collection -Check DeepFreezeState -Message "Deep Freeze status unknown. Using lightweight refresh. $script:FreezeNote"
+        Write-Log -Level WARN -Message "Deep Freeze unknown. $script:FreezeNote"
+    }
+    if (!$script:InventoryRefreshCache) {
+        $script:InventoryRefreshCache = [pscustomobject]@{Sections=[pscustomobject]@{};CollectedUtc=$null}
+    }
+    foreach ($required in 'HardwareInventory','InstalledSoftware') {
+        $section = Get-ObjectPropertyValueSafe $script:InventoryRefreshCache.Sections $required
+        if (!$section -or !$section.Data -or !$section.CollectedUtc) { $script:Incomplete14=$true }
+    }
+    if ($script:Incomplete14) {
+        $script:InventoryRefreshCache = [pscustomobject]@{Sections=[pscustomobject]@{};CollectedUtc=$null}
+        Write-Log -Level WARN -Message 'FullInventoryRequired. Publishing operational health separately until a valid full inventory is available.'
+    }
 }
+Write-Log -Message "Collection profile=$script:RefreshProfile DeepFreeze=$script:FreezeState14 FullDeferred=$script:FullDeferred"
+$systemErrors = Invoke-Collector -Name 'SelectedSystemErrors' -ScriptBlock { Get-SelectedSystemErrors }
 
 function Get-ConsoleObservation {
     $result = [ordered]@{ LastSeenUtc=[datetime]::UtcNow.ToString('o'); LastInteractiveUser=$null; LastInteractiveLogonUtc=$null; LogonStatus='Not found in retained Security log'; DeepFreezeState='Unknown' }
@@ -6369,7 +8017,7 @@ function Get-ConsoleObservation {
         $events = @(Get-WinEvent -LogName Security -FilterXPath $xpath -MaxEvents 20 -ErrorAction Stop)
         foreach ($item in $events) {
             [xml]$xml = $item.ToXml(); $data = @{}
-            foreach ($node in $xml.Event.EventData.Data) { $data[[string]$node.Name] = [string]$node.'#text' }
+            foreach ($node in $xml.Event.EventData.Data) { $data[[string]$node.Name] = [string]$node.InnerText }
             $user = [string]$data.TargetUserName
             if ($user -and $user -notmatch '\$$|^(DWM-|UMFD-)') {
                 $result.LastInteractiveUser = "$($data.TargetDomainName)\$user"
@@ -6378,19 +8026,19 @@ function Get-ConsoleObservation {
                 break
             }
         }
-    } catch { $result.LogonStatus = 'Unavailable: ' + $_.Exception.Message }
-    try { $df = Get-SoftwareDeepFreezeInstallationState; if ($df.Installed -eq $false) { $result.DeepFreezeState = 'N/A' } } catch {}
+    } catch { if ($_.FullyQualifiedErrorId -notlike 'NoMatchingEventsFound*') { $result.LogonStatus = 'Unavailable: ' + $_.Exception.Message } }
+    $result.DeepFreezeState = if ($script:FreezeState14 -eq 'NotInstalled') {'N/A'} else {$script:FreezeState14}
     # An installed agent alone cannot establish Frozen or UnFrozen state.
     [pscustomobject]$result
 }
 function Get-ConsoleDirectorySnapshot {
     param($Storage)
-    $scan = @($Storage.DiskUsageDiagnostics | Where-Object { $_.Drive -eq 'C:' } | Select-Object -First 1)
+    $scan = @(Get-ObjectPropertyValueSafe $Storage 'DiskUsageDiagnostics' | Where-Object { $null -ne $_ } | Where-Object { $_.Drive -eq 'C:' } | Select-Object -First 1)
     if ($scan.Count -gt 0) { return $scan[0] }
     $prefix = [IO.Path]::GetFileNameWithoutExtension($script:ScriptName)
     $path = Join-Path $LogDirectory ($prefix + '.DiskUsage.C.latest.json')
     if (Test-Path -LiteralPath $path -PathType Leaf) {
-        $cached = Get-Content -LiteralPath $path -Raw -ErrorAction Stop | ConvertFrom-Json
+        $cached = Get-Content -LiteralPath $path -Raw -Encoding UTF8 -ErrorAction Stop | ConvertFrom-Json
         if ($cached.ComputerName -eq $env:COMPUTERNAME -and $cached.Drive -eq 'C:') { return $cached }
     }
     return $null
@@ -6444,6 +8092,7 @@ $battery         = Invoke-Collector -Name 'BatteryHealth'          -ScriptBlock 
 $operatingSystem = Invoke-Collector -Name 'OperatingSystem'       -ScriptBlock { Get-OperatingSystemHealth }
 $performance     = Invoke-Collector -Name 'Performance'           -ScriptBlock { Get-PerformanceHealth }
 $storage         = Invoke-Collector -Name 'Storage'               -ScriptBlock { Get-DiskHealth }
+$installerHealth = Invoke-Collector -Name 'InstallerCacheHealth' -ScriptBlock { Get-CCInstallerFindings }
 $storageEvidence = $null
 if (-not $InventoryOnly) {
     $storageEvidence = Invoke-Collector -Name 'WeeklyStorageEvidence' -ScriptBlock { Get-WeeklyStorageEvidence -Storage $storage }
@@ -6454,6 +8103,7 @@ $biosCurrency    = Invoke-Collector -Name 'BiosCurrency'          -ScriptBlock {
 $uac             = Invoke-Collector -Name 'UAC'                   -ScriptBlock { Get-UacHealth }
 $defender        = Invoke-Collector -Name 'Defender'              -ScriptBlock { Get-DefenderHealth }
 $firewall        = Invoke-Collector -Name 'Firewall'              -ScriptBlock { Get-FirewallHealth }
+$encryptionEvidence = Invoke-Collector -Name 'BitLockerManagement' -ScriptBlock { Get-LabBitLockerInventory }
 $bitLocker       = Invoke-Collector -Name 'BitLocker'             -ScriptBlock { Get-BitLockerHealth }
 $tpmSecureBoot   = Invoke-Collector -Name 'TpmAndSecureBoot'      -ScriptBlock { Get-TpmAndSecureBootHealth }
 $activation      = Invoke-Collector -Name 'Activation'            -ScriptBlock { Get-ActivationHealth }
@@ -6461,6 +8111,8 @@ $timeSync        = Invoke-Collector -Name 'TimeSynchronization'   -ScriptBlock {
 $network         = Invoke-Collector -Name 'Network'               -ScriptBlock { Get-NetworkHealth }
 $networkDiagnostics = Invoke-Collector -Name 'NetworkDiagnostics' -ScriptBlock { Get-NetworkDiagnosticsHealth }
 $updates         = Invoke-Collector -Name 'WindowsUpdate'         -ScriptBlock { Get-WindowsUpdateHealth }
+$updateCompliance = Invoke-Collector -Name 'UpdateCompliance' -ScriptBlock { Get-EndpointUpdateCompliance }
+$logRetention = Invoke-Collector -Name 'EventLogRetention' -ScriptBlock { Get-ComptonLogRetention }
 $eventLogs       = Invoke-Collector -Name 'EventLogs'             -ScriptBlock { Get-EventLogHealth }
 $crashDiagnostics = Invoke-Collector -Name 'CrashDiagnostics'     -ScriptBlock { Get-CrashDiagnosticsHealth }
 $services        = Invoke-Collector -Name 'Services'              -ScriptBlock { Get-ServiceHealth }
@@ -6471,10 +8123,39 @@ $softwareInventory = Invoke-Collector -Name 'InstalledSoftware'   -ScriptBlock {
     Get-InstalledSoftwareInventory -PolicyPath $SoftwareInventoryPolicyPath -SnapshotPath $SoftwareInventorySnapshotPath
 }
 
+$localAccounts = Invoke-Collector -Name 'LocalAccounts' -ScriptBlock { Get-LocalAccountSnapshot }
+$directAdmins = Invoke-Collector -Name 'DirectAdministrators' -ScriptBlock { Get-DirectAdminSnapshot }
+$workstationShares = Invoke-Collector -Name 'WorkstationShares' -ScriptBlock { Get-WorkstationShareSnapshot }
+$additionalRegistry = Invoke-Collector -Name 'AdditionalRegistrySoftware' -ScriptBlock { Get-AdditionalRegistrySoftware }
+$portableFiles = Invoke-Collector -Name 'PortableExecutables' -ScriptBlock { Get-PortableExecutableSnapshot -Roots $PortableInventoryRoots }
+$inventoryChanges = Invoke-Collector -Name 'WorkstationInventoryChanges' -ScriptBlock {
+    $previous = $null
+    if ($identity -and $identity.SerialNumber -and (Test-Path -LiteralPath $InventoryRefreshCachePath)) {
+        $baseline = Get-Content -LiteralPath $InventoryRefreshCachePath -Raw -Encoding UTF8 | ConvertFrom-Json
+        if ($baseline.ComputerName -eq $env:COMPUTERNAME -and $baseline.SerialNumber -eq ([string]$identity.SerialNumber).Trim()) {
+            $previous = $baseline.Sections
+        }
+    }
+    $adminSection = Get-ObjectPropertyValueSafe $previous 'DirectAdministrators'
+    $shareSection = Get-ObjectPropertyValueSafe $previous 'WorkstationShares'
+    [pscustomobject]@{
+        Administrators=Get-WorkstationInventoryChanges (Get-ObjectPropertyValueSafe $adminSection 'Data') $directAdmins @('SID') 'Members'
+        Shares=Get-WorkstationInventoryChanges (Get-ObjectPropertyValueSafe $shareSection 'Data') $workstationShares @('ScopeName','Name','Path') 'Shares'
+    }
+}
 $consoleDirectorySnapshot = Invoke-Collector -Name 'ConsoleDirectorySnapshot' -ScriptBlock { Get-ConsoleDirectorySnapshot -Storage $storage }
 $consoleObservation = Invoke-Collector -Name 'ConsoleObservation' -ScriptBlock { Get-ConsoleObservation }
 $consoleScriptInventory = Invoke-Collector -Name 'ConsoleScriptInventory' -ScriptBlock { Get-ConsoleScriptInventory }
 
+$browserObservation=Invoke-Collector -Name 'BrowserObservation41' -ScriptBlock { Get-CCObservation41 }
+$p4Inventory=Invoke-Collector -Name 'P4Inventory' -ScriptBlock {
+    $data=Get-P4Inventory -Inventory $softwareInventory
+    if ($data -in 'Unavailable','Oversize') { throw "Software catalog evidence could not be exported. $data." }
+    return $data
+}
+if ($storage -and -not @($storage.Volumes | Where-Object { $_.DriveLetter -eq $env:SystemDrive }).Count) {
+    Add-Finding -Severity Warning -Category Collection -Check SystemVolume -Message 'The Windows volume was absent from the drive inventory.'
+}
 $summary = Get-HealthSummary
 Write-HealthSnapshotSummary -OperatingSystem $operatingSystem -Performance $performance -Storage $storage `
     -DeviceManager $deviceManager -Defender $defender -Firewall $firewall -EventLogs $eventLogs `
@@ -6514,7 +8195,7 @@ if ($softwareInventory) {
 $endTime = Get-Date
 $failedCollectors = @($script:CollectorResults | ForEach-Object { $_ } | Where-Object Status -eq 'Failed').Count
 $systemVolume = if ($storage) {
-    @($storage.Volumes | Where-Object { $_.DriveLetter -eq $env:SystemDrive } | Select-Object -First 1)[0]
+    $storage.Volumes | Where-Object { $_.DriveLetter -eq $env:SystemDrive } | Select-Object -First 1
 } else { $null }
 $camWal = if ($storage) { $storage.CapabilityAccessManager } else { $null }
 
@@ -6541,7 +8222,13 @@ $remediationCandidates = @(
 
 $event = [ordered]@{
     '@timestamp' = $endTime.ToUniversalTime().ToString('o')
-    EventType    = 'endpoint.health'
+    EventType    = if ($script:Incomplete14) {'endpoint.health.refresh'} else {'endpoint.health'}
+    RefreshProfile = $script:RefreshProfile
+    RequestedCollectionMode = if ($script:RequestedFull) { 'Full' } else { 'InventoryOnly' }
+    FullInventoryDeferred = $script:FullDeferred
+    DeepFreezeDetail = $script:FreezeNote
+    DeepFreezeState = $script:FreezeState14
+    InventoryBaselineStatus = if ($script:Incomplete14) {'FullInventoryRequired'} elseif ($InventoryOnly) {'Cached'} else {'FullRun'}
     CollectionMode = if ($InventoryOnly) { 'InventoryOnly' } else { 'Full' }
     FullInventoryCollectedUtc = if ($InventoryOnly) { $script:InventoryRefreshCache.CollectedUtc } else { $script:StartTime.ToUniversalTime().ToString('o') }
     SystemErrorReporting = $systemErrors
@@ -6592,13 +8279,14 @@ $event = [ordered]@{
         GatewayReachable = if ($networkDiagnostics) { $networkDiagnostics.GatewayReachable } else { $null }
         DnsResolved = if ($networkDiagnostics) { $networkDiagnostics.DnsResolved } else { $null }
         UnhealthyMaintenanceTaskCount = if ($scheduledTasks) { $scheduledTasks.UnhealthyCount } else { $null }
-        UnexpectedShutdownEventCount = if ($crashDiagnostics) { $crashDiagnostics.EventCount } else { $null }
+        UnexpectedShutdownEventCount = if ($crashDiagnostics) { $crashDiagnostics.IncidentCount } else { $null }
         CriticalEventCount = if ($eventLogs) { $eventLogs.CriticalEventCount } else { $null }
         ApplicationCrashCount = if ($eventLogs) { $eventLogs.ApplicationCrashCount } else { $null }
         WindowsServicingFailureCount = if ($eventLogs) { $eventLogs.WindowsServicingFailureCount } else { $null }
         OtherWerReportCount = if ($eventLogs) { $eventLogs.OtherWerReportCount } else { $null }
         RemediationCandidateCount = $remediationCandidates.Count
         UnhealthyCriticalServiceCount = if ($services) { $services.UnhealthyCount } else { $null }
+        UnavailableCriticalServiceCount = if ($services) { $services.UnavailableCount } else { $null }
         DisabledFirewallProfileCount = if ($firewall) { $firewall.DisabledProfileCount } else { $null }
         DefenderRecentThreatDetectionCount = if ($defender -and $defender.Available) { $defender.RecentThreatDetectionCount } else { $null }
         PendingReboot = if ($operatingSystem) { $operatingSystem.PendingReboot } else { $null }
@@ -6614,7 +8302,7 @@ $event = [ordered]@{
         SoftwareInstalledSincePreviousCount = if ($softwareInventory) { $softwareInventory.Summary.InstalledCount } else { $null }
         SoftwareUpdatedSincePreviousCount = if ($softwareInventory) { $softwareInventory.Summary.UpdatedCount } else { $null }
         SoftwareRemovedSincePreviousCount = if ($softwareInventory) { $softwareInventory.Summary.RemovedCount } else { $null }
-        UpdateServiceAuditStatus = if ($updateServiceAuditing) { $updateServiceAuditing.Status } else { 'CollectorFailed' }
+        UpdateServiceAuditStatus = if ($updateServiceAuditing) { $updateServiceAuditing.Status } elseif ($InventoryOnly) { 'NotCollected' } else { 'CollectorFailed' }
         UpdateServiceAuditFailureCount = if ($updateServiceAuditing) { $updateServiceAuditing.FailedCount } else { $null }
         BIOSSettingsCollectionStatus = if ($biosSettings) { $biosSettings.Status } else { $null }
         BIOSSettingsCount = if ($biosSettings) { $biosSettings.SettingsCount } else { $null }
@@ -6640,8 +8328,13 @@ $event = [ordered]@{
     Drivers       = $drivers
     OperatingSystem = $operatingSystem
     Performance   = $performance
+    InstallerCache = $installerHealth
     StorageEvidenceSummary = $storageEvidence
     ConsoleStorage = [ordered]@{ DiskUsageDiagnostic = $consoleDirectorySnapshot }
+    WorkstationInventory = [ordered]@{
+        ChangesSincePreviousFull=$inventoryChanges; LocalAccounts=$localAccounts; DirectAdministrators=$directAdmins; WorkstationShares=$workstationShares
+        AdditionalRegistrySoftware=$additionalRegistry; PortableExecutables=$portableFiles
+    }
     ConsoleObservation = $consoleObservation
     ScriptInventory = $consoleScriptInventory
     Storage       = $storage
@@ -6651,6 +8344,7 @@ $event = [ordered]@{
         Defender      = $defender
         Firewall      = $firewall
         BitLocker     = $bitLocker
+        BitLockerManagement = $encryptionEvidence
         TPM           = if ($tpmSecureBoot) { $tpmSecureBoot.TPM } else { $null }
         SecureBoot    = if ($tpmSecureBoot) { $tpmSecureBoot.SecureBoot } else { $null }
         Activation    = $activation
@@ -6658,7 +8352,11 @@ $event = [ordered]@{
     Time          = $timeSync
     Network       = $network
     NetworkDiagnostics = $networkDiagnostics
+    BrowserObservation41 = $browserObservation
+    P4Inventory = $p4Inventory
+    UpdateCompliance = $updateCompliance
     Updates       = $updates
+    EventLogRetention = $logRetention
     EventLogs     = $eventLogs
     CrashDiagnostics = $crashDiagnostics
     Services      = $services
@@ -6690,13 +8388,12 @@ try {
         @($summary.Findings | Where-Object { $_.Severity -in @('Warning','Critical') }).Count,
         $remediationCandidates.Count)
 
-    Write-Telemetry -Event $event
+    if ($script:Incomplete14) { $event.Status='FullInventoryRequired' }
     if (-not $InventoryOnly) { Write-StorageEvidenceTelemetry -EventTime $endTime -Identity $identity }
 
     if ($softwareInventory -and -not $InventoryOnly) {
         Write-SoftwareInventoryTelemetry -Inventory $softwareInventory -EventTime $endTime -Identity $identity
-        Write-Log -Message ("Published {0} endpoint.software event(s) and updated snapshot '{1}'." -f `
-            $softwareInventory.Summary.EventCount, $SoftwareInventorySnapshotPath)
+        Write-Log -Message "Wrote $($softwareInventory.Summary.EventCount) software records. Complete=$($softwareInventory.Summary.Complete)."
     }
 
     $actionableFindings = @($summary.Findings | Where-Object { $_.Severity -in @('Warning','Critical') -and -not $_.PSObject.Properties['SourceCollectionMode'] })
@@ -6723,6 +8420,7 @@ try {
 catch {
     Write-Log -Level 'ERROR' -Message ("Unable to write endpoint telemetry: {0}" -f $_.Exception.Message)
     $exitCode = 4
+    $event['FailureMessage']=$_.Exception.Message
 }
 
 # Final append before the completed immutable file enters C:\Logs.
@@ -6734,18 +8432,36 @@ Write-Log -Message ("Finalizing {0}. Health={1}; ExitCode={2}; Warnings={3}; Err
     $script:ErrorCount) `
     -Level $(if ($exitCode -eq 4) { 'ERROR' } elseif ($exitCode -eq 2) { 'WARN' } else { 'INFO' })
 
-if ($null -ne $script:LogSession) {
-    $publishResult = Publish-MaintenanceLog -LogSession $script:LogSession
-
-    if ($publishResult.Published) {
-        Write-Host ("Published completed script 14 text log for Elastic: {0}" -f $script:PublishedLogPath) -ForegroundColor Green
-    }
-    else {
-        Write-Warning ("Script 14 completed text log remains in staging because publication failed: {0}" -f $publishResult.Path)
+# Publish the health summary last so a failed detail stream cannot look successful.
+$published=$false
+try {
+    if ($null -eq $script:LogSession) { throw 'Missing log session.' }
+    $publishResult=Publish-MaintenanceLog -LogSession $script:LogSession -ErrorAction Stop
+    if ($true -ne $publishResult.Published) { throw "Completed text log remains in staging at $script:LogPath." }
+    $published=$true
+    Write-Host "Published completed script 14 text log for Elastic: $script:PublishedLogPath" -ForegroundColor Green
+} catch {
+    $exitCode=4
+    $script:LogWriteFailure=$_.Exception.Message
+    Write-Warning $script:LogWriteFailure
+}
+if ($script:LogWriteFailure) { $exitCode=4; $event['TextLogError']=$script:LogWriteFailure }
+if ($exitCode -eq 4) { $event.Status='ReportingFailed' }
+$event['TextLogPublished']=$published
+$event.ExitCode=$exitCode
+$event.WarningCount=$script:WarningCount
+$event.ErrorCount=$script:ErrorCount
+$finished=Get-Date
+$event.EndTime=$finished.ToUniversalTime().ToString('o')
+$event.DurationSeconds=[math]::Round(($finished-$script:StartTime).TotalSeconds,3)
+Save-InventorySummary -Record $event -Path $script:LatestPath -Stream $script:NdjsonPath
+$exitCode=[int]$event.ExitCode
+exit $exitCode
+} finally {
+    if ($null -ne $script:InventoryMutex) {
+        try { $script:InventoryMutex.ReleaseMutex() } catch { }
+        $script:InventoryMutex.Dispose()
+        $script:InventoryMutex = $null
     }
 }
-
-$script:InventoryMutex.ReleaseMutex()
-$script:InventoryMutex.Dispose()
-exit $exitCode
 

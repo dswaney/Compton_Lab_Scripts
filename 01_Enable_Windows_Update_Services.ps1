@@ -1,14 +1,16 @@
 ﻿# TechConsoleForcePatch: 1.0.0
 # =====================================================================
 # ScriptName: 01_Enable_Windows_Update_Services.ps1
-# ScriptVersion: 2.8.11
-# LastUpdated: 2026-10-22
+# ScriptVersion: 2.8.13
+# LastUpdated: 2026-12-18
 # Purpose: Restore Windows Update services, tasks, policy settings,
-#          Windows 11 UI preferences, and classic right-click context menu behavior for all users;
+#          and check the Windows Event Log service;
 #          verify required services are running, retry startup failures
 #          up to 4 total attempts, and force a reboot if critical
 #          services still refuse to start.
-# Changes:  v2.8.10 configures EventLog Automatic/restart recovery, starts it if stopped,
+# Changes:  v2.8.13 verifies restored controls, distinguishes lookup errors and checks reboot and telemetry results.
+#           v2.8.12 checks the sc.exe config exit code before reporting startup configuration success.
+#           v2.8.10 configures EventLog Automatic/restart recovery, starts it if stopped,
 #           and publishes bounded service/crash diagnostics through existing Elastic NDJSON.
 #           v2.8.9 adds -ManualUpdateRepair: skip script refresh, task registration,
 #           and Secure Boot coordination; leave reboot decisions to script 07.
@@ -29,7 +31,7 @@ param([switch]$ManualUpdateRepair,
 $ErrorActionPreference = 'Stop'
 
 $script:ScriptName       = '01_Enable_Windows_Update_Services.ps1'
-$script:ScriptVersion    = '2.8.11'
+$script:ScriptVersion    = '2.8.13'
 $script:ExecutionStart   = Get-Date
 $script:WarningCount     = 0
 $script:ErrorCount       = 0
@@ -71,89 +73,15 @@ $script:EventLogHealth = [ordered]@{
 # synchronized before script 01 depends on any shared maintenance components.
 
 
-function Stop-ServiceWithTimeout {
-    [CmdletBinding()]
-    param(
-        [Parameter(Mandatory)][string]$Name,
-        [int]$TimeoutSeconds = $ServiceStopTimeoutSeconds,
-        [int]$KillWaitSeconds = $ServiceKillWaitSeconds
-    )
-
-    $service = Get-Service -Name $Name -ErrorAction SilentlyContinue
-
-    if (-not $service) {
-        Write-Status -Level INFO -Message "Service not found: $Name"
-        return $true
-    }
-
-    if ($service.Status -eq 'Stopped') {
-        Write-Status -Level INFO -Message "Service is already stopped: $Name"
-        return $true
-    }
-
-    Write-Status -Level INFO -Message "Stopping service $Name with a timeout of $TimeoutSeconds second(s)..."
-
-    try {
-        Stop-Service -Name $Name -Force -ErrorAction SilentlyContinue
-    }
-    catch {
-        Write-Status -Level WARN -Message "Initial Stop-Service request failed for $Name : $($_.Exception.Message)"
-    }
-
-    $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
-
-    do {
-        Start-Sleep -Seconds 1
-        $service = Get-Service -Name $Name -ErrorAction SilentlyContinue
-
-        if (-not $service -or $service.Status -eq 'Stopped') {
-            Write-Status -Level OK -Message "Service stopped successfully: $Name"
-            return $true
-        }
-    }
-    while ((Get-Date) -lt $deadline)
-
-    Write-Status -Level WARN -Message "Service $Name did not stop within $TimeoutSeconds second(s). Attempting forced process termination."
-
-    try {
-        $serviceInfo = Get-CimInstance Win32_Service -Filter "Name='$Name'" -ErrorAction Stop
-        $servicePid = [int]$serviceInfo.ProcessId
-
-        if ($servicePid -gt 0) {
-            $process = Get-Process -Id $servicePid -ErrorAction SilentlyContinue
-
-            if ($process) {
-                Write-Status -Level WARN -Message "Terminating PID $servicePid hosting service $Name."
-                Stop-Process -Id $servicePid -Force -ErrorAction Stop
-            }
-            else {
-                Write-Status -Level INFO -Message "Service $Name reported PID $servicePid, but the process is already gone."
-            }
-        }
-        else {
-            Write-Status -Level WARN -Message "Service $Name has no active process ID to terminate."
-        }
-    }
-    catch {
-        Write-Status -Level WARN -Message "Forced process termination failed for service $Name : $($_.Exception.Message)"
-    }
-
-    $killDeadline = (Get-Date).AddSeconds($KillWaitSeconds)
-
-    do {
-        Start-Sleep -Seconds 1
-        $service = Get-Service -Name $Name -ErrorAction SilentlyContinue
-
-        if (-not $service -or $service.Status -eq 'Stopped') {
-            Write-Status -Level OK -Message "Service stopped after forced termination: $Name"
-            return $true
-        }
-    }
-    while ((Get-Date) -lt $killDeadline)
-
-    Write-Status -Level ERROR -Message "Service $Name is still not stopped after timeout and forced termination."
-    return $false
-}
+$script:RestoreChecked=$false
+$script:RestoreFailures=@()
+$script:RestoreServiceFailures=@()
+$script:RestorePolicyResults=@()
+$script:UpdateTaskResults=@()
+$script:HealthOptionalAbsent=$false
+$script:HealthExpectedMode=$null
+$script:DeliveryStarted=$false
+$script:CoordinatorRebootRequested=$false
 
 function Write-EarlyFailureTelemetry {
     [CmdletBinding()]
@@ -253,7 +181,7 @@ function Invoke-LatestUpdaterBootstrap {
     $localUpdaterPath = Join-Path $localScriptsRoot '00_Update-Scripts-FromShare.ps1'
 
     $sourceRoots = @(
-        '\\SERVER\DeploymentShare'
+        '\\primary.example.invalid\ExampleScripts'
     )
 
     $sourceRoot = $null
@@ -388,8 +316,6 @@ catch {
 
 try {
     $MaintenanceFrameworkPath = 'C:\Scripts\Maintenance.Framework.psm1'
-    [int]$ServiceStopTimeoutSeconds = 30
-    [int]$ServiceKillWaitSeconds = 10
     Import-Module -Name $MaintenanceFrameworkPath -Force -DisableNameChecking -ErrorAction Stop
     $MaintenanceConfig = Initialize-MaintenanceEnvironment -ScriptRoot 'C:\Scripts' -LogRoot 'C:\Logs'
 
@@ -495,6 +421,10 @@ function Get-ServiceTelemetrySnapshot {
     $results = foreach ($name in $Names) {
         try {
             $service = Get-CimInstance -ClassName Win32_Service -Filter "Name='$name'" -ErrorAction Stop
+            if ($null -eq $service) {
+                [pscustomobject]@{Name=$name;Exists=$false;State='NotFound';StartMode=$null;ProcessId=0}
+                continue
+            }
             [pscustomobject]@{
                 Name        = $name
                 Exists      = $true
@@ -507,7 +437,8 @@ function Get-ServiceTelemetrySnapshot {
             [pscustomobject]@{
                 Name        = $name
                 Exists      = $false
-                State       = $null
+                State       = 'QueryFailed'
+                QueryError  = $_.Exception.Message
                 StartMode   = $null
                 ProcessId   = 0
             }
@@ -749,8 +680,8 @@ function Write-ExecutionTelemetry {
             }
         }
 
-        $required = @('wuauserv','bits','dosvc','UsoSvc')
-        $servicesFailed = @($script:ServiceStateAfter | Where-Object { $_.Name -in $required -and $_.State -ne 'Running' } | ForEach-Object Name)
+        $servicesFailed = if ($script:RestoreChecked) { $script:RestoreServiceFailures } else { Get-RestoreServiceFailures $script:ServiceStateAfter }
+        $servicesFailed = @($servicesFailed | Where-Object { $_ })
         $servicesRunning = @($script:ServiceStateAfter | Where-Object State -eq 'Running' | ForEach-Object Name)
         $policyConflictsAfter = @(Get-WindowsUpdatePolicyConflicts)
 
@@ -779,6 +710,7 @@ function Write-ExecutionTelemetry {
             RebootReason              = $script:RebootReason
             TaskReconciliationStatus  = $script:TaskReconcileStatus
             PolicyConflictDetected    = ($script:PolicyConflictsBefore.Count -gt 0)
+            PolicyConflictAfterDetected = ($policyConflictsAfter.Count -gt 0)
             PolicyConflictsBefore     = @($script:PolicyConflictsBefore)
             PolicyConflictsAfter      = $policyConflictsAfter
             ServicesChecked           = $script:ServiceNames.Count
@@ -788,7 +720,13 @@ function Write-ExecutionTelemetry {
             ServiceChanges            = @($serviceChanges)
             ServiceStateBefore        = @($script:ServiceStateBefore)
             ServiceStateAfter         = @($script:ServiceStateAfter)
-            ApprovedServiceState      = ($servicesFailed.Count -eq 0)
+            ApprovedServiceState      = ($script:RestoreChecked -and $servicesFailed.Count -eq 0)
+            RunId                     = $script:EventLogDiagnosticRunId
+            UpdateRestoreChecked      = $script:RestoreChecked
+            UpdateRestoreFailures     = $script:RestoreFailures
+            UpdateTaskResults         = $script:UpdateTaskResults
+            UpdateRegistryResults     = $script:RestorePolicyResults
+            CoordinatorRebootRequested = $script:CoordinatorRebootRequested
             EventLogState             = if ($script:EventLogHealth.After) { $script:EventLogHealth.After.State } else { 'NotChecked' }
             EventLogRecoveryApplied   = [bool]$script:EventLogHealth.RecoveryConfigurationApplied
             EventLogDiagnosticRunId   = $script:EventLogDiagnosticRunId
@@ -796,11 +734,21 @@ function Write-ExecutionTelemetry {
         }
 
         $jsonCompact = $event | ConvertTo-Json -Depth 8 -Compress
-        Write-MaintenanceTelemetryLine -Path $script:NdjsonPath -JsonLine $jsonCompact
-        $event | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $script:LatestJsonPath -Encoding UTF8
+        $writeErrors = @()
+        try { Write-MaintenanceTelemetryLine -Path $script:NdjsonPath -JsonLine $jsonCompact }
+        catch { $writeErrors += "NDJSON: $($_.Exception.Message)" }
+        try { $event | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $script:LatestJsonPath -Encoding UTF8 -ErrorAction Stop }
+        catch { $writeErrors += "Latest JSON: $($_.Exception.Message)" }
+        if ($writeErrors.Count) { throw ($writeErrors -join ' / ') }
     }
     catch {
-        Write-Host "Telemetry write failed: $($_.Exception.Message)" -ForegroundColor Yellow
+        if ($script:ExitCode -eq 0) {
+            $script:ExitCode=4
+            $script:FinalStatus='TelemetryFailure'
+            $script:FailureStage='ExecutionTelemetry'
+            $script:FailureMessage=$_.Exception.Message
+        }
+        Write-Status "Execution telemetry write failed: $($_.Exception.Message)" 'ERROR'
     }
 }
 
@@ -819,11 +767,8 @@ function Set-ServiceStartRegistry {
         [int]$StartValue
     )
 
-    $paths = @(
-        "HKLM:\SYSTEM\CurrentControlSet\Services\$ServiceName",
-        "HKLM:\SYSTEM\ControlSet001\Services\$ServiceName"
-    )
-
+    # Only modify the active configuration. ControlSet001 may be inactive.
+    $paths = @("HKLM:\SYSTEM\CurrentControlSet\Services\$ServiceName")
     foreach ($path in $paths) {
         if (Test-Path $path) {
             try {
@@ -860,8 +805,14 @@ function Set-ServiceStartupAndStart {
         catch {
             Write-Status "Set-Service failed for $Name. Trying sc.exe config..." 'WARN'
             $startValue = if ($StartupType -eq 'Automatic') { 'auto' } else { 'demand' }
-            & sc.exe config $Name start= $startValue | Out-Null
-            Write-Status "Configured startup type for $Name via sc.exe" 'OK'
+            $configOutput = & sc.exe config $Name start= $startValue 2>&1
+            $configExitCode = $LASTEXITCODE
+            if ($configExitCode -eq 0) {
+                Write-Status "Configured startup type for $Name via sc.exe" 'OK'
+            }
+            else {
+                Write-Status "sc.exe config failed for $Name (exit $configExitCode): $($configOutput -join ' ')" 'WARN'
+            }
         }
 
         try {
@@ -966,11 +917,11 @@ function Force-RebootNow {
         [string]$Reason = 'Required Windows Update services failed to start after multiple attempts.'
     )
 
+    $script:FailureStage='ServiceRecovery'
     if ($ManualUpdateRepair) { throw $Reason }
-
-    $script:RebootInitiated = $true
+    $script:RebootInitiated = $false
     $script:RebootReason = $Reason
-    $script:FinalStatus = 'FailedRebootScheduled'
+    $script:FinalStatus = 'FailedRebootRequest'
     $script:ExitCode = 1
     $script:FailureStage = 'ServiceRecovery'
     $script:FailureMessage = $Reason
@@ -978,9 +929,13 @@ function Force-RebootNow {
 
     try {
         shutdown.exe /r /f /t 30 /c "$Reason" | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw "shutdown.exe returned $LASTEXITCODE" }
+        $script:RebootInitiated=$true
+        $script:FinalStatus='FailedRebootScheduled' 
         Write-Status "Forced reboot command issued successfully. System will restart in 30 seconds." 'ERROR'
     }
     catch {
+        $script:FailureMessage = "$Reason Reboot failed: $($_.Exception.Message)"
         Write-Status "Failed to issue shutdown.exe reboot command: $($_.Exception.Message)" 'ERROR'
     }
 
@@ -989,29 +944,115 @@ function Force-RebootNow {
     throw $Reason
 }
 
-function Enable-ScheduledTaskSafe {
-    param(
-        [Parameter(Mandatory)]
-        [string]$TaskPath,
-
-        [Parameter(Mandatory)]
-        [string]$TaskName
-    )
-
+function Get-UpdateTaskState {
+    param([string]$TaskPath,[string]$TaskName)
     try {
-        $task = Get-ScheduledTask -TaskPath $TaskPath -TaskName $TaskName -ErrorAction Stop
-        if ($task.State -eq 'Disabled') {
-            Enable-ScheduledTask -TaskPath $TaskPath -TaskName $TaskName -ErrorAction Stop | Out-Null
-            Write-Status "Enabled scheduled task: $TaskPath$TaskName" 'OK'
-        }
-        else {
-            Write-Status "Scheduled task already enabled or available: $TaskPath$TaskName" 'INFO'
-        }
-    }
-    catch {
-        Write-Status "Scheduled task not found or could not be enabled: $TaskPath$TaskName" 'WARN'
+        $items = @(Get-ScheduledTask -TaskPath $TaskPath -TaskName $TaskName -ErrorAction Stop)
+        if ($items.Count -eq 0) { return 'NotFound' }
+        if ($items.Count -ne 1 -or $null -eq $items[0].Settings.Enabled) { return 'QueryFailed' }
+        if ($items[0].Settings.Enabled -and $items[0].State -ne 'Disabled') { return 'Enabled' }
+        return 'Disabled'
+    } catch {
+        if ($_.FullyQualifiedErrorId -like 'CmdletizationQuery_NotFound*') { return 'NotFound' }
+        Write-Status "Cannot inspect $TaskPath$TaskName : $($_.Exception.Message)" 'WARN'
+        return 'QueryFailed'
     }
 }
+
+function Enable-ScheduledTaskSafe {
+    param([string]$TaskPath,[string]$TaskName)
+    $before = Get-UpdateTaskState $TaskPath $TaskName
+    $record = [pscustomobject]@{Path=$TaskPath;Name=$TaskName;Before=$before;After=$before;Status='Pending'}
+    $script:UpdateTaskResults += $record
+    if ($before -eq 'Disabled') {
+        try { Enable-ScheduledTask -TaskPath $TaskPath -TaskName $TaskName -ErrorAction Stop | Out-Null }
+        catch { Write-Status "Task enable failed for $TaskPath$TaskName : $($_.Exception.Message)" 'WARN' }
+    }
+    Write-Status "Task $TaskPath$TaskName initial state=$before. Final verification follows." 'INFO'
+}
+
+function Get-RestoreServiceFailures {
+    param($Snapshots)
+    foreach ($name in @('wuauserv','bits','dosvc','UsoSvc','WaaSMedicSvc','uhssvc')) {
+        $matchesForName = @($Snapshots | Where-Object { $_.Name -eq $name })
+        if ($matchesForName.Count -ne 1) { $name; continue }
+        $svc = $matchesForName[0]
+        if ($name -eq 'uhssvc' -and $svc.State -eq 'NotFound' -and $script:HealthOptionalAbsent) { continue }
+        $mode = switch ($name) {
+            'uhssvc' { $script:HealthExpectedMode }
+            'dosvc' { 'Auto' }
+            'UsoSvc' { 'Auto' }
+            default { 'Manual' }
+        }
+        if (!$svc.Exists -or !$mode -or $svc.StartMode -ne $mode) { $name; continue }
+        if ($name -eq 'WaaSMedicSvc' -or ($name -eq 'uhssvc' -and $mode -eq 'Manual')) {
+            if ($svc.State -notin @('Running','Stopped')) { $name }
+            continue
+        }
+        if ($name -eq 'dosvc' -and $svc.State -eq 'Stopped' -and $script:DeliveryStarted) {
+            Write-Status 'DoSvc was verified running and is now stopped with Auto startup. No current transfer is inferred.' 'INFO'
+            continue
+        }
+        if ($svc.State -ne 'Running') { $name }
+    }
+}
+
+function Test-RestorePolicyValue {
+    param([string]$Path,[string]$Name,$Expected)
+    $result = [ordered]@{Name=$Name;Path=$Path;Expected=$Expected;Actual=$null;Status='VerificationFailed'}
+    try {
+        $key = Get-Item -LiteralPath $Path -ErrorAction Stop
+        if ($key.GetValueNames() -contains $Name) {
+            if ($null -ne $Expected) {
+                $result.Actual = $key.GetValue($Name)
+                if ($key.GetValueKind($Name) -eq 'DWord' -and $result.Actual -eq $Expected) { $result.Status='Success' }
+            } else { $result.Actual='StillPresent' }
+        } elseif ($null -eq $Expected) { $result.Status='Success' }
+    } catch {
+        if ($_.CategoryInfo.Category -eq 'ObjectNotFound' -and $null -eq $Expected) { $result.Status='Success' }
+        else { $result.Status='QueryFailed'; Write-Status "Cannot read $Path\$Name : $($_.Exception.Message)" 'WARN' }
+    }
+    [pscustomobject]$result
+}
+
+function Confirm-UpdateRestoration {
+    param($Snapshots,[string]$WUPath,[string]$AUPath)
+    $script:RestoreServiceFailures = @(Get-RestoreServiceFailures $Snapshots)
+    $script:RestorePolicyResults = @(
+        Test-RestorePolicyValue $AUPath NoAutoUpdate 0
+        Test-RestorePolicyValue $AUPath AUOptions 3
+        Test-RestorePolicyValue $AUPath UseWUServer $null
+        foreach ($prop in 'WUServer','WUStatusServer','UpdateServiceUrlAlternate','SetProxyBehaviorForUpdateDetection','DisableWindowsUpdateAccess') {
+            Test-RestorePolicyValue $WUPath $prop $null
+        }
+        Test-RestorePolicyValue 'HKLM:\SYSTEM\CurrentControlSet\Services\WaaSMedicSvc' Start 3
+    )
+    foreach ($entry in $script:UpdateTaskResults) {
+        $entry.After = Get-UpdateTaskState $entry.Path $entry.Name
+        $entry.Status = if ($entry.Before -eq 'NotFound' -and $entry.After -eq 'NotFound') { 'NotFound' }
+            elseif ($entry.After -eq 'Enabled' -and $entry.Before -ne 'QueryFailed') { 'Success' }
+            else { 'VerificationFailed' }
+    }
+    $script:RestoreFailures = @(
+        foreach ($name in $script:RestoreServiceFailures) { "Service $name" }
+        foreach ($item in $script:RestorePolicyResults) { if ($item.Status -ne 'Success') { "Registry $($item.Path)\$($item.Name)" } }
+        foreach ($item in $script:UpdateTaskResults) { if ($item.Status -eq 'VerificationFailed') { "Task $($item.Path)$($item.Name)" } }
+        if ($script:UpdateTaskResults.Count -ne 10) { 'Incomplete task inventory' }
+        if ($script:ErrorCount -gt 0) { 'Earlier execution errors' }
+    )
+    $script:RestoreChecked = $true
+    if ($script:RestoreFailures.Count) {
+        $script:FailureStage='RestoreVerification'
+        $script:FailureMessage='Restoration incomplete: ' + ($script:RestoreFailures -join ', ')
+        $script:ExitCode=2
+        $script:FinalStatus='CompletedWithFailures'
+        Write-Status $script:FailureMessage 'ERROR'
+    } else {
+        $script:FinalStatus=if ($script:WarningCount) { 'SuccessWithWarnings' } else { 'Success' }
+        Write-Status 'Update restoration verified for targeted services, applicable tasks and registry controls.' 'OK'
+    }
+}
+
 
 function Remove-RegistryValueSafe {
     param(
@@ -1329,18 +1370,26 @@ Set-ServiceStartupAndStart -Name 'UsoSvc'   -StartupType Automatic
 # Script 09 preserves their original startup value before disabling them.
 foreach ($repairServiceName in @('uhssvc')) {
     $repairPath = "HKLM:\SYSTEM\CurrentControlSet\Services\$repairServiceName"
-    $repairService = Get-Service -Name $repairServiceName -ErrorAction SilentlyContinue
-    if ($null -eq $repairService) {
+    $repairService = @(Get-ServiceTelemetrySnapshot -Names @($repairServiceName))[0]
+    if ($repairService.State -eq 'QueryFailed') {
+        Write-Status 'Could not query uhssvc. No configuration change attempted.' 'WARN'
+        continue
+    }
+    if ($repairService.State -eq 'NotFound') {
+        $script:HealthOptionalAbsent=$true
         Write-Status "Optional update repair service is not installed: $repairServiceName" 'INFO'
         continue
     }
     try {
-        $savedStart = Get-ItemProperty -Path $repairPath -Name MaintenanceOriginalStart -ErrorAction SilentlyContinue
+        $repairKey = Get-Item -LiteralPath $repairPath -ErrorAction Stop
         $restoreStart = 2
-        if ($null -ne $savedStart -and $savedStart.MaintenanceOriginalStart -in @(2, 3)) {
-            $restoreStart = [int]$savedStart.MaintenanceOriginalStart
+        if ($repairKey.GetValueNames() -contains 'MaintenanceOriginalStart') {
+            $savedStart = $repairKey.GetValue('MaintenanceOriginalStart')
+            if ($savedStart -notin @(2,3)) { throw 'Invalid MaintenanceOriginalStart; refusing to guess the original startup mode.' }
+            $restoreStart = [int]$savedStart
         }
         $restoreType = if ($restoreStart -eq 3) { 'Manual' } else { 'Automatic' }
+        $script:HealthExpectedMode = if ($restoreStart -eq 3) { 'Manual' } else { 'Auto' }
         Set-ServiceStartRegistry -ServiceName $repairServiceName -StartValue $restoreStart
         Set-ServiceStartupAndStart -Name $repairServiceName -StartupType $restoreType
         $repairAfter = @(Get-ServiceTelemetrySnapshot -Names @($repairServiceName))[0]
@@ -1447,11 +1496,23 @@ $failedServices = @()
 
 foreach ($requiredService in $requiredServices) {
     $serviceStarted = Ensure-ServiceRunningWithRetry -Name $requiredService.Name -StartupType $requiredService.StartupType -MaxAttempts 4 -WaitPerAttemptSeconds 15
+    if ($serviceStarted -and $requiredService.Name -eq 'dosvc') { $script:DeliveryStarted=$true }
     if (-not $serviceStarted) {
         $failedServices += $requiredService.Name
     }
 }
 
+if ($failedServices.Count -gt 0) {
+    # Never reboot solely because a lookup failed or a required service is absent.
+    $retryCheck = @(Get-ServiceTelemetrySnapshot -Names $failedServices)
+    if (@($retryCheck | Where-Object { !$_.Exists -or $_.State -notin @('Running','Stopped') }).Count -or $retryCheck.Count -ne $failedServices.Count) {
+        $script:FailureStage='ServiceVerification'
+        $script:ExitCode=2
+        $script:FinalStatus='CompletedWithFailures'
+        throw "Unverified required services: $($failedServices -join ', '). Automatic reboot suppressed."
+    }
+    $failedServices = @($retryCheck | Where-Object State -eq 'Stopped' | ForEach-Object Name)
+}
 if ($failedServices.Count -gt 0) {
     $failedList = $failedServices -join ', '
     Write-Status "One or more critical Windows Update services failed to start: $failedList" 'ERROR'
@@ -1503,7 +1564,7 @@ $secureBootCoordinator = Join-Path $PSScriptRoot '15_Sunday_Update_Closeout.ps1'
 if (Test-Path -LiteralPath $secureBootCoordinator -PathType Leaf) {
     & "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $secureBootCoordinator -ScriptsRoot $PSScriptRoot -SecureBootOnly | Out-Host
     $secureBootCode = $LASTEXITCODE
-    if ($secureBootCode -eq 3010) { $script:ExitCode=3010; Write-Status 'Secure Boot coordinator requested a bounded Sunday reboot. See SecureBoot-Maintenance.latest.json.' 'WARN' }
+    if ($secureBootCode -eq 3010) { $script:CoordinatorRebootRequested=$true; $script:ExitCode=3010; Write-Status 'Secure Boot coordinator requested a bounded Sunday reboot. See SecureBoot-Maintenance.latest.json.' 'WARN' }
     elseif ($secureBootCode -ne 0) { Write-Status 'Secure Boot certificate verification/remediation is blocked or incomplete. See SecureBoot-Maintenance.latest.json.' 'WARN' }
 } else { Write-Status 'Secure Boot coordinator (Script 15) is missing.' 'WARN' }
 
@@ -1513,12 +1574,9 @@ else {
     Write-Status 'Manual repair: script refresh, task reconciliation, and Secure Boot coordination skipped; Script 07 owns reboots.' 'INFO'
 }
 
-# Final enforcement pass. This runs after any task rebuild so older register scripts
-# cannot leave "Run task as soon as possible after a scheduled start is missed" enabled.
-$script:FinalStatus = if ($script:WarningCount -gt 0) { 'SuccessWithWarnings' } else { 'Success' }
-if ($script:ExitCode -ne 3010) { $script:ExitCode = 0 }
-Write-Status "Windows Update settings have been restored and critical services are running." 'OK'
-if ($script:ExitCode -ne 3010) { Write-Status "No reboot required. Continuing normally." 'INFO' }
+# Defer success until fresh snapshots are available in finally.
+$script:FinalStatus = 'PendingVerification' 
+
 }
 catch {
     if ($script:ExitCode -eq 0) { $script:ExitCode = 1 }
@@ -1531,7 +1589,20 @@ finally {
     try { Write-EventLogHealthTelemetry }
     catch { Write-Status "EventLog telemetry publication failed: $($_.Exception.Message)" 'WARN' }
     if ($script:WarningCount -gt 0 -and $script:FinalStatus -eq 'Success') { $script:FinalStatus = 'SuccessWithWarnings' }
-    $script:ServiceStateAfter = @(Get-ServiceTelemetrySnapshot -Names $script:ServiceNames)
+    try {
+        $script:ServiceStateAfter = @(Get-ServiceTelemetrySnapshot -Names $script:ServiceNames)
+        if ($script:FinalStatus -eq 'PendingVerification') {
+            Confirm-UpdateRestoration $script:ServiceStateAfter $wuPolicyPath $auPolicyPath
+        }
+    } catch {
+        if ($script:FinalStatus -eq 'PendingVerification') {
+            $script:ExitCode=2
+            $script:FinalStatus='CompletedWithFailures'
+            $script:FailureStage='RestoreVerification'
+            $script:FailureMessage=$_.Exception.Message
+        }
+        Write-Status "Final verification error: $($_.Exception.Message)" 'ERROR'
+    }
     Write-ExecutionTelemetry
 
     # This is the final text-log write. Once published into C:\Logs, Elastic may
@@ -1541,7 +1612,7 @@ finally {
         $script:FinalStatus,
         $script:ExitCode,
         $script:WarningCount,
-        $script:ErrorCount) $(if ($script:ExitCode -eq 0) { 'OK' } else { 'ERROR' })
+        $script:ErrorCount) $(if ($script:ExitCode -eq 0) { 'OK' } elseif ($script:ExitCode -eq 3010) { 'INFO' } else { 'ERROR' })
 
     if ($null -ne $script:LogSession) {
         $publishResult = Publish-MaintenanceLog -LogSession $script:LogSession

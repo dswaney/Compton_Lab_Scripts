@@ -1,4 +1,4 @@
-#requires -Version 5.1
+﻿#requires -Version 5.1
 <#
 .SYNOPSIS
     Repairs the Windows component store and, when necessary, escalates to a
@@ -20,16 +20,19 @@
     thawed if Deep Freeze is installed.
 
 .NOTES
-    ScriptVersion: 2.2.0
-    DefaultSource: \\SERVER\DeploymentShare\Installers\25H2\sources\install.wim
-    SetupMedia:    \\SERVER\DeploymentShare\Installers\25H2
+    ScriptVersion: 2.2.1
+    LastUpdated: 2026-12-21
+    VerifyPendingOnly processes existing repair state only. It never starts Setup.
+    Run through the approved Script 08 workflow. The standalone default permits escalation.
+    DefaultSource: C:\ExampleMedia\Windows\sources\install.wim
+    SetupMedia:    C:\ExampleMedia\Windows
 #>
 
 [CmdletBinding()]
 param(
     [Parameter()]
     [ValidateNotNullOrEmpty()]
-    [string]$ImagePath = '\\SERVER\DeploymentShare\Installers\25H2\sources\install.wim',
+    [string]$ImagePath = 'C:\ExampleMedia\Windows\sources\install.wim',
 
     [Parameter()]
     [ValidateNotNullOrEmpty()]
@@ -40,7 +43,7 @@ param(
 
     [Parameter()]
     [ValidateNotNullOrEmpty()]
-    [string]$AdkSharePath = '\\SERVER\DeploymentShare\Installers\ADK\Deployment Tools',
+    [string]$AdkSharePath = 'C:\ExampleMedia\ADK\Deployment Tools',
 
     [Parameter()]
     [switch]$SkipSfc,
@@ -50,7 +53,7 @@ param(
 
     [Parameter()]
     [ValidateNotNullOrEmpty()]
-    [string]$SetupMediaShare = '\\SERVER\DeploymentShare\Installers\25H2',
+    [string]$SetupMediaShare = 'C:\ExampleMedia\Windows',
 
     [Parameter()]
     [ValidateNotNullOrEmpty()]
@@ -64,13 +67,14 @@ param(
     [int]$MinimumFreeSpaceGB = 40,
 
     [Parameter()]
-    [switch]$KeepLocalSetupMedia
+    [switch]$KeepLocalSetupMedia,
+    [switch]$VerifyPendingOnly
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
-$script:ScriptVersion = '2.2.0'
+$script:ScriptVersion = '2.2.1'
 $script:ComputerName = $env:COMPUTERNAME
 $script:StartTime = Get-Date
 $script:LogPath = $null
@@ -206,11 +210,6 @@ function Find-DeepFreezeCommandLine {
         }
     }
 
-    $command = Get-Command 'DFC.exe' -ErrorAction SilentlyContinue
-    if ($command) {
-        return $command.Source
-    }
-
     return $null
 }
 
@@ -218,10 +217,10 @@ function Get-DeepFreezeState {
     [CmdletBinding()]
     param()
 
-    $service = Get-CimInstance Win32_Service -ErrorAction SilentlyContinue |
+    $service = Get-CimInstance Win32_Service -ErrorAction Stop |
         Where-Object {
             $_.Name -eq 'DFServ' -or
-            $_.DisplayName -match '(?i)Deep Freeze|Faronics'
+            $_.DisplayName -match '(?i)Deep Freeze'
         } |
         Select-Object -First 1
     $dfcPath = Find-DeepFreezeCommandLine
@@ -420,12 +419,13 @@ function Copy-SharedAdkDism {
         throw "The shared $adkArchitecture ADK DISM executable is unavailable: $sourceDismExecutable"
     }
 
-    $script:StagedAdkRoot = Join-Path 'C:\Temp' ("Compton-ADK-DISM-{0}" -f ([guid]::NewGuid().ToString('N')))
+    $script:StagedAdkRoot = Join-Path $env:ProgramFiles ("Compton-ADK-DISM-{0}" -f ([guid]::NewGuid().ToString('N')))
+    Assert-RepairLocalDirectory $script:StagedAdkRoot
     $destinationDismDirectory = Join-Path $script:StagedAdkRoot "$adkArchitecture\DISM"
     New-Item -ItemType Directory -Path $destinationDismDirectory -Force | Out-Null
 
     Write-RepairLog -Message "Staging $adkArchitecture ADK DISM from '$sourceDismDirectory' to '$destinationDismDirectory'."
-    & robocopy.exe $sourceDismDirectory $destinationDismDirectory /E /COPY:DAT /DCOPY:DAT /R:2 /W:3 /NP /NFL /NDL 2>&1 |
+    & robocopy.exe $sourceDismDirectory $destinationDismDirectory /E /XJ /COPY:DAT /DCOPY:DAT /R:2 /W:3 /NP /NFL /NDL 2>&1 |
         ForEach-Object {
             $line = [string]$_
             if (-not [string]::IsNullOrWhiteSpace($line)) {
@@ -499,7 +499,14 @@ function Invoke-LoggedNativeCommand {
     Write-RepairLog -Message "Starting: $Description"
     Write-RepairLog -Message ("Command: {0} {1}" -f $FilePath, ($ArgumentList -join ' '))
 
-    $commandOutput = @(& $FilePath @ArgumentList 2>&1)
+    # Windows PowerShell wraps native stderr in ErrorRecords. Capture it, then evaluate the native result.
+    $previousPreference = $ErrorActionPreference
+    try {
+        $ErrorActionPreference = 'Continue'
+        $global:LASTEXITCODE = $null
+        $commandOutput = @(& $FilePath @ArgumentList 2>&1)
+    } finally { $ErrorActionPreference = $previousPreference }
+    if ($null -eq $LASTEXITCODE) { throw "No native exit code for $Description." }
     $exitCode = $LASTEXITCODE
 
     foreach ($outputLine in $commandOutput) {
@@ -531,6 +538,34 @@ function Invoke-LoggedNativeCommand {
     }
 }
 
+function Get-RepairCheckResult {
+    param([Parameter(Mandatory)]$Result,[ValidateSet('Sfc','Dism')][string]$Tool)
+    $text = (@($Result.Output) -join "`n").Replace([string][char]0,'')
+    if ($Result.ExitCode -eq 3010) { return 'RestartPending' }
+    if ($Result.ExitCode -ne 0 -or -not $Result.Succeeded) { return 'Unknown' }
+    if ($Tool -eq 'Sfc') {
+        if ($text -match 'unable to fix some of them') { return 'Unresolved' }
+        if ($text -match 'did not find any integrity violations|found corrupt files and successfully repaired them') {return 'Clean'}
+    } else {
+        if ($text -match 'No component store corruption (?:was )?detected') {return 'Clean'}
+        if ($text -match 'component store (?:is repairable|cannot be repaired|is not repairable)\s*\.') {return 'Unresolved'}
+    }
+    return 'Unknown'
+}
+
+function Assert-RepairLocalDirectory {
+    param([string]$Path)
+    if ($Path -notmatch '^[A-Za-z]:\\.+') { throw 'A dedicated local staging path is required.' }
+    $folder = [IO.Path]::GetFullPath($Path)
+    if ([IO.Path]::GetPathRoot($folder).TrimEnd('\') -ne $env:SystemDrive) { throw 'Use a staging directory on the OS drive.' }
+    while ($folder) {
+        if ((Test-Path -LiteralPath $folder -ErrorAction Stop) -and
+            ((Get-Item -LiteralPath $folder -Force -ErrorAction Stop).Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+            throw "Refusing redirected repair storage at $folder."
+        }
+        $folder = [IO.Path]::GetDirectoryName($folder)
+    }
+}
 function Get-OsVolumeFreeSpaceGB {
     $systemDrive = [string]$env:SystemDrive
     $volume = Get-CimInstance Win32_LogicalDisk -Filter "DeviceID='$systemDrive'" -ErrorAction Stop
@@ -567,12 +602,14 @@ function Suspend-ComptonMaintenanceTasks {
 
         $actionText = @(
             foreach ($action in @($task.Actions)) {
-                '{0} {1}' -f [string]$action.Execute, [string]$action.Arguments
+                if ($action.PSObject.Properties['Execute']) {
+                    '{0} {1}' -f $action.Execute,(Get-PropertyValue $action 'Arguments' '')
+                }
             }
         ) -join ' '
 
         $isComptonMaintenanceTask = (
-            $actionText -match '(?i)C:\\Scripts\\|\\\\filesvr\\labscripts\\' -or
+            $actionText -match '(?i)C:\\Scripts\\|C:\\ExampleMedia\\' -or
             $task.Description -match '(?i)Compton.*maintenance|lab.*maintenance'
         )
         if (-not $isComptonMaintenanceTask) {
@@ -580,11 +617,15 @@ function Suspend-ComptonMaintenanceTasks {
         }
 
         try {
-            Disable-ScheduledTask -TaskName $task.TaskName -TaskPath $task.TaskPath -ErrorAction Stop | Out-Null
             $disabledTasks.Add([pscustomobject]@{
                 TaskName = [string]$task.TaskName
                 TaskPath = [string]$task.TaskPath
             }) | Out-Null
+            # Write the intent before disabling each task, including the last one on a partial failure.
+            Save-InPlaceRepairState -Phase 'Preparing' -AdditionalData @{ DisabledMaintenanceTasks=$disabledTasks.ToArray() }
+            Disable-ScheduledTask -InputObject $task -ErrorAction Stop | Out-Null
+            $check = Get-ScheduledTask -TaskName $task.TaskName -TaskPath $task.TaskPath -ErrorAction Stop
+            if ($check.State -ne 'Disabled') { throw 'Task suspension did not verify.' }
             Write-RepairLog -Message "Temporarily disabled maintenance task: $($task.TaskPath)$($task.TaskName)" -Level SUCCESS
         }
         catch {
@@ -592,7 +633,7 @@ function Suspend-ComptonMaintenanceTasks {
         }
     }
 
-    return @($disabledTasks)
+    return $disabledTasks.ToArray()
 }
 
 function Restore-ComptonMaintenanceTasks {
@@ -602,25 +643,28 @@ function Restore-ComptonMaintenanceTasks {
         [AllowNull()]
         $TaskRecords
     )
-
+    $failed = @()
     foreach ($record in @($TaskRecords)) {
+        if ($null -eq $record) { continue }
         $taskName = [string](Get-PropertyValue -InputObject $record -Name 'TaskName' -DefaultValue '')
         $taskPath = [string](Get-PropertyValue -InputObject $record -Name 'TaskPath' -DefaultValue '\')
-        if ([string]::IsNullOrWhiteSpace($taskName)) {
-            continue
-        }
-
+        if ([string]::IsNullOrWhiteSpace($taskName) -or ($taskName + $taskPath) -match '[*?\[\]]') { throw 'Invalid scheduled task identity in repair state.' }
         try {
-            $task = Get-ScheduledTask -TaskName $taskName -TaskPath $taskPath -ErrorAction SilentlyContinue
-            if ($task -and [string]$task.State -eq 'Disabled') {
-                Enable-ScheduledTask -TaskName $taskName -TaskPath $taskPath -ErrorAction Stop | Out-Null
+            $task = @(Get-ScheduledTask -TaskName $taskName -TaskPath $taskPath -ErrorAction Stop)
+            if ($task.Count -ne 1) { throw 'Missing or ambiguous scheduled task.' }
+            if ($task[0].State -eq 'Disabled') {
+                Enable-ScheduledTask -InputObject $task[0] -ErrorAction Stop | Out-Null
+                $check = Get-ScheduledTask -TaskName $taskName -TaskPath $taskPath -ErrorAction Stop
+                if ($null -eq $check -or $check.State -eq 'Disabled') { throw 'Task re-enable did not verify.' }
             }
             Write-RepairLog -Message "Restored maintenance task: $taskPath$taskName" -Level SUCCESS
         }
         catch {
+            $failed += "$taskPath$taskName"
             Write-RepairLog -Message "Unable to restore maintenance task '$taskPath$taskName': $($_.Exception.Message)" -Level WARNING
         }
     }
+    if ($failed.Count) { throw "Check task restoration for $($failed -join ', ')." }
 }
 
 function Save-InPlaceRepairState {
@@ -633,84 +677,102 @@ function Save-InPlaceRepairState {
         [hashtable]$AdditionalData = @{}
     )
 
-    New-Item -ItemType Directory -Path $script:StateDirectory -Force | Out-Null
-    $priorState = Get-InPlaceRepairState
-    $priorDisabledTasks = if ($priorState) {
-        Get-PropertyValue -InputObject $priorState -Name 'DisabledMaintenanceTasks' -DefaultValue @()
+    Assert-RepairLocalDirectory $script:StateDirectory
+    New-Item -ItemType Directory -Path $script:StateDirectory -Force -ErrorAction Stop | Out-Null
+    $previous = Get-InPlaceRepairState
+    $state = [ordered]@{}
+    if ($null -ne $previous) {
+        foreach ($prop in $previous.PSObject.Properties) { $state[$prop.Name] = $prop.Value }
+    } else {
+        $state.SchemaVersion = '1.0'
+        $state.ComputerName = $script:ComputerName
+        $state.LaunchBootTimeUtc = (Get-CimInstance Win32_OperatingSystem -ErrorAction Stop).LastBootUpTime.ToUniversalTime().ToString('o')
+        $state.LocalSetupMediaPath = $LocalSetupMediaPath
+        $state.KeepLocalSetupMedia = [bool]$KeepLocalSetupMedia
+        $state.LogPath = $script:LogPath
+        $state.DisabledMaintenanceTasks = @()
+        $state.BitLockerSuspended = $false
     }
-    else {
-        @()
-    }
-
-    $state = [ordered]@{
-        SchemaVersion       = '1.0'
-        ScriptVersion       = $script:ScriptVersion
-        ComputerName        = $script:ComputerName
-        Phase               = $Phase
-        UpdatedUtc          = (Get-Date).ToUniversalTime().ToString('o')
-        LaunchBootTimeUtc   = (Get-CimInstance Win32_OperatingSystem).LastBootUpTime.ToUniversalTime().ToString('o')
-        LocalSetupMediaPath = $LocalSetupMediaPath
-        LogPath             = $script:LogPath
-        DisabledMaintenanceTasks = @($priorDisabledTasks)
-    }
-
-    foreach ($key in $AdditionalData.Keys) {
-        $state[$key] = $AdditionalData[$key]
-    }
-
-    $state | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $script:StatePath -Encoding UTF8 -Force
+    $state.Phase = $Phase
+    $state.ScriptVersion = $script:ScriptVersion
+    $state.UpdatedUtc = [datetime]::UtcNow.ToString('o')
+    foreach ($key in $AdditionalData.Keys) { $state[$key] = $AdditionalData[$key] }
+    $json = ConvertTo-Json -InputObject $state -Depth 10 -ErrorAction Stop
+    $temporary = $script:StatePath + '.' + [guid]::NewGuid().ToString('N') + '.tmp'
+    try {
+        $stream = [IO.File]::Open($temporary,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None)
+        try {
+            $bytes = [Text.Encoding]::UTF8.GetBytes($json)
+            $stream.Write($bytes,0,$bytes.Length)
+            $stream.Flush($true)
+        } finally { $stream.Dispose() }
+        if ([IO.File]::Exists($script:StatePath)) { [IO.File]::Replace($temporary,$script:StatePath,[Management.Automation.Language.NullString]::Value) }
+        else { [IO.File]::Move($temporary,$script:StatePath) }
+        if ([IO.File]::ReadAllText($script:StatePath) -cne $json) { throw 'Repair checkpoint failed read-back.' }
+    } finally { if ([IO.File]::Exists($temporary)) { [IO.File]::Delete($temporary) } }
 }
 
 function Get-InPlaceRepairState {
-    if (-not (Test-Path -LiteralPath $script:StatePath -PathType Leaf)) {
-        return $null
+    if (-not (Test-Path -LiteralPath $script:StatePath -ErrorAction Stop)) { return $null }
+    Assert-RepairLocalDirectory $script:StatePath
+    $state = Get-Content -LiteralPath $script:StatePath -Encoding UTF8 -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
+    if ($null -eq $state -or $state -is [array] -or $state.SchemaVersion -ne '1.0' -or $state.ComputerName -ne $script:ComputerName -or
+        $state.Phase -notin @('Preparing','InPlaceRepairLaunched','InPlaceRepairLaunchFailed','PostRepairVerificationFailed','Verified') -or
+        -not $state.PSObject.Properties['DisabledMaintenanceTasks']) {
+        throw "Invalid or foreign repair state in $script:StatePath. Review before retrying."
     }
+    return $state
+}
 
+function Restore-RepairResources {
+    param([Parameter(Mandatory)]$State)
+    $errorsFound = @()
+    $owned = Get-PropertyValue $State 'BitLockerSuspended' $false
+    if ($owned -isnot [bool]) { throw 'Invalid BitLocker ownership flag in repair state.' }
+    if ($owned) {
+        try {
+            $volume = Get-BitLockerVolume -MountPoint $env:SystemDrive -ErrorAction Stop
+            if ([string]$volume.ProtectionStatus -in 'Off','0') {
+                Resume-BitLocker -MountPoint $env:SystemDrive -ErrorAction Stop | Out-Null
+                $volume = Get-BitLockerVolume -MountPoint $env:SystemDrive -ErrorAction Stop
+            }
+            if ([string]$volume.ProtectionStatus -notin 'On','1') { throw 'BitLocker protection did not verify as On.' }
+            Save-InPlaceRepairState -Phase $State.Phase -AdditionalData @{BitLockerSuspended=$false}
+        } catch { $errorsFound += $_.Exception.Message }
+    }
     try {
-        return Get-Content -LiteralPath $script:StatePath -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
-    }
-    catch {
-        Write-RepairLog -Message "Ignoring unreadable in-place repair state file '$($script:StatePath)': $($_.Exception.Message)" -Level WARNING
-        return $null
-    }
+        Restore-ComptonMaintenanceTasks -TaskRecords $State.DisabledMaintenanceTasks
+        Save-InPlaceRepairState -Phase $State.Phase -AdditionalData @{DisabledMaintenanceTasks=@()}
+    } catch { $errorsFound += $_.Exception.Message }
+    if ($errorsFound.Count) { throw "Recovery incomplete. State retained. $($errorsFound -join ' / ')" }
 }
 
 function Remove-InPlaceRepairArtifacts {
     $repairState = Get-InPlaceRepairState
-    if ($repairState) {
-        $disabledTasks = Get-PropertyValue -InputObject $repairState -Name 'DisabledMaintenanceTasks' -DefaultValue @()
-        Restore-ComptonMaintenanceTasks -TaskRecords $disabledTasks
+    if ($null -eq $repairState -or $repairState.Phase -ne 'Verified') { throw 'Successful verification required before cleanup.' }
+    Restore-RepairResources $repairState
+    $folder = [string]$repairState.LocalSetupMediaPath
+    $id = [string](Get-PropertyValue $repairState 'MediaId' '')
+    if (-not $KeepLocalSetupMedia -and -not (Get-PropertyValue $repairState 'KeepLocalSetupMedia' $false) -and
+        $id -match '^[a-f0-9]{32}$' -and (Split-Path -Leaf $folder) -eq "ComptonSetup-$id" -and (Test-Path -LiteralPath $folder)) {
+        Assert-RepairLocalDirectory $folder
+        $marker = Join-Path $folder '.compton-setup-id'
+        if ([IO.File]::ReadAllText($marker) -cne $id) { throw 'Setup ownership marker mismatch. Retaining media.' }
+        if (Get-ChildItem -LiteralPath $folder -Recurse -Force -ErrorAction Stop |
+            Where-Object { $_.Attributes -band [IO.FileAttributes]::ReparsePoint } | Select-Object -First 1) {
+            throw 'Setup directory contains a reparse point. Retaining media.'
+        }
+        Remove-Item -LiteralPath $folder -Recurse -Force -ErrorAction Stop
     }
-
     $resumeTaskName = 'Compton - Complete Component Store Repair'
-    if (Get-ScheduledTask -TaskName $resumeTaskName -ErrorAction SilentlyContinue) {
-        try {
-            Unregister-ScheduledTask -TaskName $resumeTaskName -Confirm:$false -ErrorAction Stop
-            Write-RepairLog -Message "Removed post-repair verification task: $resumeTaskName" -Level SUCCESS
+    $tasks = @(Get-ScheduledTask -ErrorAction Stop | Where-Object { $_.TaskName -eq $resumeTaskName -and $_.TaskPath -eq '\' })
+    foreach ($task in $tasks) {
+        if ($task.Description -ne 'Verifies DISM and SFC after an automated Windows in-place component-store repair.') {
+            throw 'Verification task ownership could not be confirmed.'
         }
-        catch {
-            Write-RepairLog -Message "Unable to remove post-repair verification task '$resumeTaskName': $($_.Exception.Message)" -Level WARNING
-        }
+        Unregister-ScheduledTask -InputObject $task -Confirm:$false -ErrorAction Stop
     }
-
-    if (-not $KeepLocalSetupMedia -and (Test-Path -LiteralPath $LocalSetupMediaPath)) {
-        try {
-            $normalizedPath = [System.IO.Path]::GetFullPath($LocalSetupMediaPath).TrimEnd('\')
-            if ($normalizedPath -notlike 'C:\Temp\Compton-Windows11-25H2-Repair*') {
-                throw "Refusing to remove unexpected local setup-media path: $normalizedPath"
-            }
-
-            Remove-Item -LiteralPath $normalizedPath -Recurse -Force -ErrorAction Stop
-            Write-RepairLog -Message "Removed locally staged Windows setup media: $normalizedPath" -Level SUCCESS
-        }
-        catch {
-            Write-RepairLog -Message "Unable to remove locally staged Windows setup media: $($_.Exception.Message)" -Level WARNING
-        }
-    }
-
-    if (Test-Path -LiteralPath $script:StatePath -PathType Leaf) {
-        Remove-Item -LiteralPath $script:StatePath -Force -ErrorAction SilentlyContinue
-    }
+    Remove-Item -LiteralPath $script:StatePath -Force -ErrorAction Stop
 }
 
 function Register-InPlaceRepairVerificationTask {
@@ -731,8 +793,11 @@ function Register-InPlaceRepairVerificationTask {
     if ($SkipSfc) {
         $powerShellArguments += '-SkipSfc'
     }
+    $powerShellArguments += '-VerifyPendingOnly'
+    if ($KeepLocalSetupMedia) { $powerShellArguments += '-KeepLocalSetupMedia' }
 
-    $action = New-ScheduledTaskAction -Execute 'PowerShell.exe' -Argument ($powerShellArguments -join ' ')
+    $hostPath = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+    $action = New-ScheduledTaskAction -Execute $hostPath -Argument ($powerShellArguments -join ' ')
     $startupTrigger = New-ScheduledTaskTrigger -AtStartup
     $startupTrigger.Delay = 'PT20M'
     $retryTrigger = New-ScheduledTaskTrigger -Once -At (Get-Date).AddHours(1) `
@@ -753,17 +818,20 @@ function Test-AndCompletePendingInPlaceRepair {
     param()
 
     $state = Get-InPlaceRepairState
-    if ($null -eq $state -or [string](Get-PropertyValue -InputObject $state -Name 'Phase' -DefaultValue '') -ne 'InPlaceRepairLaunched') {
-        return $false
+    if ($null -eq $state) { return $false }
+    if (@(Get-Process -Name setup,setuphost,setupprep,SetupPlatform -ErrorAction SilentlyContinue).Count) {
+        throw 'Setup is still running. Recovery and verification deferred.'
+    }
+    if ($state.Phase -eq 'Verified') { Remove-InPlaceRepairArtifacts; return $true }
+    if ($state.Phase -ne 'InPlaceRepairLaunched') {
+        Restore-RepairResources $state
+        throw "Previous repair phase $($state.Phase) requires review. No new Setup was started. Check $script:StatePath."
     }
 
     Write-Section -Name 'Pending In-Place Repair Verification'
-    $launchBootText = [string](Get-PropertyValue -InputObject $state -Name 'LaunchBootTimeUtc' -DefaultValue '')
-    if ([string]::IsNullOrWhiteSpace($launchBootText)) {
-        throw "The pending in-place repair state is missing LaunchBootTimeUtc: $($script:StatePath)"
-    }
-    $launchBootTime = [datetime]::Parse($launchBootText).ToUniversalTime()
-    $currentBootTime = (Get-CimInstance Win32_OperatingSystem).LastBootUpTime.ToUniversalTime()
+    $launchBootTime = ([datetime]$state.LaunchBootTimeUtc).ToUniversalTime()
+    if ($launchBootTime.Year -lt 2000) { throw 'Invalid boot time in pending state.' }
+    $currentBootTime = (Get-CimInstance Win32_OperatingSystem -ErrorAction Stop).LastBootUpTime.ToUniversalTime()
     if ($currentBootTime -le $launchBootTime) {
         Write-RepairLog -Message 'An in-place repair was already launched during the current Windows boot. Refusing to launch another repair cycle.' -Level WARNING
         Write-RepairLog -Message "Pending state file: $($script:StatePath)" -Level WARNING
@@ -777,29 +845,23 @@ function Test-AndCompletePendingInPlaceRepair {
     }
 
     Write-RepairLog -Message "A newer Windows boot was detected after the in-place repair launch. LaunchBoot=$launchBootTime; CurrentBoot=$currentBootTime" -Level SUCCESS
-    $scan = Invoke-LoggedNativeCommand -FilePath (Join-Path $env:SystemRoot 'System32\Dism.exe') -ArgumentList @(
-        '/Online', '/Cleanup-Image', '/ScanHealth'
-    ) -Description 'Post-upgrade DISM ScanHealth' -AllowFailure
-
-    if (-not $scan.Succeeded) {
-        Save-InPlaceRepairState -Phase 'PostRepairVerificationFailed' -AdditionalData @{
-            VerificationExitCode = $scan.ExitCode
+    try {
+        $scan = Invoke-LoggedNativeCommand -FilePath (Join-Path $env:SystemRoot 'System32\Dism.exe') -ArgumentList @(
+            '/Online','/English','/Cleanup-Image','/ScanHealth'
+        ) -Description 'Post-upgrade DISM ScanHealth' -AllowFailure
+        if ((Get-RepairCheckResult $scan Dism) -ne 'Clean') { throw "Post-repair DISM did not confirm health (exit $($scan.ExitCode))." }
+        if (-not $SkipSfc) {
+            $sfc = Invoke-LoggedNativeCommand -FilePath 'sfc.exe' -ArgumentList @('/scannow') -Description 'Post-upgrade System File Checker' -AllowFailure
+            if ((Get-RepairCheckResult $sfc Sfc) -ne 'Clean') { throw "Post-repair SFC did not confirm health (exit $($sfc.ExitCode))." }
         }
-        throw "The in-place repair completed a reboot, but DISM verification still failed. ExitCode=$($scan.ExitCode)"
+    } catch {
+        $failure = $_
+        try { Save-InPlaceRepairState -Phase 'PostRepairVerificationFailed' -AdditionalData @{VerificationError=$failure.Exception.Message} }
+        finally { Restore-RepairResources (Get-InPlaceRepairState) }
+        throw $failure
     }
-
-    if (-not $SkipSfc) {
-        $sfc = Invoke-LoggedNativeCommand -FilePath 'sfc.exe' -ArgumentList @('/scannow') -Description 'Post-upgrade System File Checker' -AllowFailure
-        if (-not $sfc.Succeeded) {
-            Save-InPlaceRepairState -Phase 'PostRepairVerificationFailed' -AdditionalData @{
-                VerificationExitCode = $sfc.ExitCode
-            }
-            throw "The in-place repair completed, but SFC verification failed. ExitCode=$($sfc.ExitCode)"
-        }
-    }
-
+    Save-InPlaceRepairState -Phase 'Verified'
     Remove-InPlaceRepairArtifacts
-    Write-RepairLog -Message 'The in-place repair reboot and component-store verification completed successfully.' -Level SUCCESS
     return $true
 }
 
@@ -827,18 +889,12 @@ function Copy-WindowsSetupMedia {
         throw "Insufficient free space for an in-place repair. Free=$freeSpaceGB GB; Required=$requiredFreeSpaceGB GB."
     }
 
-    if (Test-Path -LiteralPath $LocalSetupMediaPath) {
-        $normalizedPath = [System.IO.Path]::GetFullPath($LocalSetupMediaPath).TrimEnd('\')
-        if ($normalizedPath -notlike 'C:\Temp\Compton-Windows11-25H2-Repair*') {
-            throw "Refusing to refresh unexpected local setup-media path: $normalizedPath"
-        }
-    }
-    else {
-        New-Item -ItemType Directory -Path $LocalSetupMediaPath -Force | Out-Null
-    }
-
+    Assert-RepairLocalDirectory $LocalSetupMediaPath
+    if (Test-Path -LiteralPath $LocalSetupMediaPath -ErrorAction Stop) { throw 'The dedicated setup staging directory already exists.' }
+    New-Item -ItemType Directory -Path $LocalSetupMediaPath -ErrorAction Stop | Out-Null
+    Assert-RepairLocalDirectory $LocalSetupMediaPath
     Write-RepairLog -Message "Copying expanded Windows setup media from '$SetupMediaShare' to '$LocalSetupMediaPath'."
-    & robocopy.exe $SetupMediaShare $LocalSetupMediaPath /MIR /Z /COPY:DAT /DCOPY:DAT /R:3 /W:5 /XJ /NP 2>&1 |
+    & robocopy.exe $SetupMediaShare $LocalSetupMediaPath /E /Z /COPY:DAT /DCOPY:DAT /R:3 /W:5 /XJ /NP 2>&1 |
         ForEach-Object {
             $line = [string]$_
             if (-not [string]::IsNullOrWhiteSpace($line)) {
@@ -864,12 +920,25 @@ function Copy-WindowsSetupMedia {
         }
     }
 
-    $sourceWimHash = (Get-FileHash -LiteralPath (Join-Path $SetupMediaShare 'sources\install.wim') -Algorithm SHA256).Hash
-    $localWimHash = (Get-FileHash -LiteralPath (Join-Path $LocalSetupMediaPath 'sources\install.wim') -Algorithm SHA256).Hash
-    if ($sourceWimHash -ne $localWimHash) {
-        throw 'The locally staged install.wim failed SHA-256 verification.'
+    foreach ($file in 'setup.exe','sources\install.wim','sources\boot.wim') {
+        $source = Join-Path $SetupMediaShare $file
+        $local = Join-Path $LocalSetupMediaPath $file
+        $hash = (Get-FileHash -LiteralPath $source -Algorithm SHA256 -ErrorAction Stop).Hash
+        if (-not $hash -or $hash -ne (Get-FileHash -LiteralPath $local -Algorithm SHA256 -ErrorAction Stop).Hash) {
+            throw "Setup copy hash mismatch at $file."
+        }
+        if ($file -eq 'sources\install.wim') {
+            $localWimHash = $hash
+            if ([IO.Path]::GetFullPath($ImagePath) -ne [IO.Path]::GetFullPath($source) -and
+                (Get-FileHash -LiteralPath $ImagePath -Algorithm SHA256 -ErrorAction Stop).Hash -ne $hash) {
+                throw 'Setup media differs from the selected repair WIM.'
+            }
+        }
     }
-
+    $signature = Get-AuthenticodeSignature -LiteralPath (Join-Path $LocalSetupMediaPath 'setup.exe') -ErrorAction Stop
+    if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Subject -notmatch '(^|,\s*)O=Microsoft Corporation(,|$)') {
+        throw 'Windows Setup publisher signature could not be verified.'
+    }
     Write-RepairLog -Message "Windows setup media was copied and verified. RobocopyExitCode=$copyExitCode; InstallWimSHA256=$localWimHash" -Level SUCCESS
 }
 
@@ -886,7 +955,7 @@ function Invoke-InPlaceRepairUpgrade {
         [object]$DeepFreezeStatus
     )
 
-    if (-not $EnableInPlaceRepair) {
+    if ($VerifyPendingOnly -or -not $EnableInPlaceRepair -or (Get-InPlaceRepairState)) {
         throw 'Normal component-store repair failed and automatic in-place repair is disabled.'
     }
 
@@ -902,68 +971,69 @@ function Invoke-InPlaceRepairUpgrade {
     Write-RepairLog -Message 'DISM could not obtain the required repair payload. Escalating to a Windows in-place repair that preserves applications, files, and settings.' -Level WARNING
     Write-RepairLog -Message "Expanded setup-media share: $SetupMediaShare"
     Remove-StagedAdkDism
-    Copy-WindowsSetupMedia
-
-    $bitLockerSuspended = $false
-    $bitLockerVolume = Get-BitLockerVolume -MountPoint $env:SystemDrive -ErrorAction SilentlyContinue
-    if ($bitLockerVolume -and [string]$bitLockerVolume.ProtectionStatus -eq 'On') {
-        Suspend-BitLocker -MountPoint $env:SystemDrive -RebootCount 3 -ErrorAction Stop
-        $bitLockerSuspended = $true
-        Write-RepairLog -Message 'BitLocker protection was suspended for three reboots.' -Level SUCCESS
+    if (@(Get-Process -Name setup,setuphost,setupprep,SetupPlatform -ErrorAction SilentlyContinue).Count) { throw 'Another Windows Setup process is running.' }
+    $verificationName = 'Compton - Complete Component Store Repair'
+    if (Get-ScheduledTask -ErrorAction Stop | Where-Object { $_.TaskPath -eq '\' -and $_.TaskName -eq $verificationName }) {
+        throw 'A previous verification task exists without repair state. Review it before starting Setup.'
     }
-
+    Assert-RepairLocalDirectory $LocalSetupMediaPath
+    $mediaId = [guid]::NewGuid().ToString('N')
+    $LocalSetupMediaPath = Join-Path $LocalSetupMediaPath "ComptonSetup-$mediaId"
+    Write-RepairLog -Message "Dedicated media folder for this run: $LocalSetupMediaPath"
+    Copy-WindowsSetupMedia
+    [IO.File]::WriteAllText((Join-Path $LocalSetupMediaPath '.compton-setup-id'),$mediaId)
     $setupExe = Join-Path $LocalSetupMediaPath 'setup.exe'
     $setupCopyLogs = Join-Path $LogDirectory ("{0}-Windows-Setup-{1}" -f $script:ComputerName, (Get-Date -Format 'yyyy-MM-dd_HHmmss'))
-    New-Item -ItemType Directory -Path $setupCopyLogs -Force | Out-Null
-
-    Write-RepairLog -Message 'Suspending Compton maintenance scheduled tasks so Windows Setup is not interrupted.' -Level WARNING
-    $disabledMaintenanceTasks = @(Suspend-ComptonMaintenanceTasks)
-
-    Save-InPlaceRepairState -Phase 'InPlaceRepairLaunched' -AdditionalData @{
-        InstalledVersion   = [string]$InstalledVersion
-        MediaVersion       = [string]$MediaVersion
-        SetupCopyLogs      = $setupCopyLogs
-        BitLockerSuspended = $bitLockerSuspended
-        DisabledMaintenanceTasks = @($disabledMaintenanceTasks)
+    New-Item -ItemType Directory -Path $setupCopyLogs -Force -ErrorAction Stop | Out-Null
+    $status = Get-DeepFreezeState
+    if ($status.Installed -and $status.State -ne 'Thawed') { throw 'Deep Freeze is no longer confirmed Thawed.' }
+    $volume = Get-BitLockerVolume -MountPoint $env:SystemDrive -ErrorAction Stop
+    if ([string]$volume.ProtectionStatus -notin 'On','Off','0','1') { throw 'Unknown protection state. Setup blocked.' }
+    Save-InPlaceRepairState -Phase 'Preparing' -AdditionalData @{
+        InstalledVersion=[string]$InstalledVersion; MediaVersion=[string]$MediaVersion
+        SetupCopyLogs=$setupCopyLogs; MediaId=$mediaId; LocalSetupMediaPath=$LocalSetupMediaPath
     }
-    Register-InPlaceRepairVerificationTask
-
-    $setupArguments = @(
-        '/auto', 'upgrade',
-        '/quiet',
-        '/eula', 'accept',
-        '/dynamicupdate', 'enable',
-        '/showoobe', 'none',
-        '/copylogs', $setupCopyLogs
-    )
-
-    Write-RepairLog -Message "Launching Windows Setup locally. Command: $setupExe $($setupArguments -join ' ')" -Level WARNING
-    Write-RepairLog -Message 'Windows Setup will preserve installed applications and files and may restart the computer multiple times. Do not refreeze or power off the computer.' -Level WARNING
-
-    $process = Start-Process -FilePath $setupExe -ArgumentList $setupArguments -PassThru -Wait
-    $setupExitCode = $process.ExitCode
-    if ($setupExitCode -notin @(0, 3010)) {
-        Save-InPlaceRepairState -Phase 'InPlaceRepairLaunchFailed' -AdditionalData @{
-            SetupExitCode = $setupExitCode
-            SetupCopyLogs = $setupCopyLogs
-            DisabledMaintenanceTasks = @($disabledMaintenanceTasks)
+    try {
+        Register-InPlaceRepairVerificationTask
+        $disabledMaintenanceTasks = @(Suspend-ComptonMaintenanceTasks)
+        if ([string]$volume.ProtectionStatus -in 'On','1') {
+            Save-InPlaceRepairState -Phase 'Preparing' -AdditionalData @{BitLockerSuspended=$true}
+            Suspend-BitLocker -MountPoint $env:SystemDrive -RebootCount 3 -ErrorAction Stop | Out-Null
+            if ([string](Get-BitLockerVolume -MountPoint $env:SystemDrive -ErrorAction Stop).ProtectionStatus -notin 'Off','0') {
+                throw 'BitLocker suspension could not be verified.'
+            }
+            Write-RepairLog -Message 'BitLocker suspension confirmed for up to three reboots.' -Level SUCCESS
         }
-        Restore-ComptonMaintenanceTasks -TaskRecords $disabledMaintenanceTasks
-        if ($bitLockerSuspended) {
-            Resume-BitLocker -MountPoint $env:SystemDrive -ErrorAction SilentlyContinue
+        $setupArguments = @('/auto','upgrade','/quiet','/eula','accept','/dynamicupdate','enable','/showoobe','none','/copylogs',('"{0}"' -f $setupCopyLogs))
+        Save-InPlaceRepairState -Phase 'InPlaceRepairLaunched' -AdditionalData @{DisabledMaintenanceTasks=$disabledMaintenanceTasks}
+        Write-RepairLog -Message "Launching $setupExe. Keep the computer Thawed and powered on through all restarts." -Level WARNING
+        $process = Start-Process -FilePath $setupExe -ArgumentList $setupArguments -PassThru -Wait -ErrorAction Stop
+        try { $setupExitCode = $process.ExitCode } finally { $process.Dispose() }
+        if ($null -eq $setupExitCode -or $setupExitCode -notin @(0,3010)) {
+            throw "Setup did not accept the repair. ExitCode=$setupExitCode. Review $setupCopyLogs."
         }
-        throw "Windows Setup exited before completing the in-place repair. ExitCode=$setupExitCode; SetupLogs=$setupCopyLogs"
+    } catch {
+        $failure = $_
+        if (@(Get-Process -Name setup,setuphost,setupprep,SetupPlatform -ErrorAction SilentlyContinue).Count) {
+            throw "Setup may still be active. Preserving recovery state. $($failure.Exception.Message)"
+        }
+        try { Save-InPlaceRepairState -Phase 'InPlaceRepairLaunchFailed' -AdditionalData @{LaunchError=$failure.Exception.Message} }
+        finally { Restore-RepairResources (Get-InPlaceRepairState) }
+        throw $failure
     }
-
-    Write-RepairLog -Message "Windows Setup accepted the in-place repair. ExitCode=$setupExitCode. Post-repair verification will occur the next time this script runs." -Level SUCCESS
+    Write-RepairLog -Message "Windows Setup accepted the repair (exit $setupExitCode). Verification pending." -Level SUCCESS
     exit 3010
 }
 
+$guard = $null
+$ownsGuard = $false
 try {
     if (-not (Test-IsAdministrator)) {
         throw 'This script must be run from an elevated Windows PowerShell session.'
     }
-
+    $guard = New-Object Threading.Mutex($false,'Global\Compton_ComponentStoreRepair')
+    try { $ownsGuard = $guard.WaitOne(0) } catch [Threading.AbandonedMutexException] { $ownsGuard = $true }
+    if (-not $ownsGuard) { throw 'A component-store repair is already running.' }
     New-Item -ItemType Directory -Path $LogDirectory -Force | Out-Null
     $timestamp = Get-Date -Format 'yyyy-MM-dd_HHmmss'
     $script:LogPath = Join-Path $LogDirectory "$($script:ComputerName)-Repair-Windows-ComponentStore-$timestamp.log"
@@ -1004,15 +1074,20 @@ try {
         Write-RepairLog -Message 'Post-upgrade component-store verification completed successfully.' -Level SUCCESS
         exit 0
     }
-
+    if ($VerifyPendingOnly) {
+        Write-RepairLog -Message 'No pending state to verify. No repair or Setup was started.' -Level WARNING
+        exit 0
+    }
     if (-not (Test-Path -LiteralPath $ImagePath -PathType Leaf)) {
         throw "The repair image is unavailable: $ImagePath. Verify network access and share permissions."
     }
 
     Write-Section -Name 'Installed Windows Detection'
     $installedEdition = (Get-WindowsEdition -Online -ErrorAction Stop).Edition
-    $installedArchitecture = ConvertTo-ArchitectureName -Architecture (Get-CimInstance Win32_OperatingSystem).OSArchitecture
-    $installedLanguage = (Get-WinSystemLocale).Name
+    $nativeArchitecture = if ($env:PROCESSOR_ARCHITEW6432) { $env:PROCESSOR_ARCHITEW6432 } else { $env:PROCESSOR_ARCHITECTURE }
+    $installedArchitecture = ConvertTo-ArchitectureName -Architecture $nativeArchitecture
+    $installedLanguage = [Globalization.CultureInfo]::InstalledUICulture.Name
+    if ($installedArchitecture -notin @('x86','x64','arm64') -or -not $installedLanguage) { throw 'Unable to identify installed architecture and UI language.' }
     $currentVersion = Get-ItemProperty -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion' -ErrorAction Stop
     $installedBuild = [version]("10.0.{0}.{1}" -f $currentVersion.CurrentBuildNumber, $currentVersion.UBR)
 
@@ -1072,18 +1147,16 @@ try {
             (ConvertTo-ArchitectureName -Architecture (Get-PropertyValue -InputObject $_ -Name 'Architecture' -DefaultValue 'Unknown')) -eq $installedArchitecture
         }
     )
-    if ($architectureMatches.Count -gt 0) {
-        $candidates = $architectureMatches
-    }
+    if ($architectureMatches.Count -eq 0) { throw "No edition-matched image supports $installedArchitecture." }
+    $candidates = $architectureMatches
 
     $languageMatches = @(
         $candidates | Where-Object {
             [string](Get-PropertyValue -InputObject $_ -Name 'DefaultLanguage' -DefaultValue '') -ieq [string]$installedLanguage
         }
     )
-    if ($languageMatches.Count -gt 0) {
-        $candidates = $languageMatches
-    }
+    if ($languageMatches.Count -eq 0) { throw "No matching WIM index for installed UI language $installedLanguage." }
+    $candidates = $languageMatches
 
     if ($candidates.Count -gt 1) {
         Write-RepairLog -Message "Multiple indexes matched. Selecting the highest image version, then the lowest image index." -Level WARNING
@@ -1141,17 +1214,19 @@ try {
     $dismExecutable = $selectedDism.Path
 
     Write-Section -Name 'DISM Component Store Assessment'
-    $null = Invoke-LoggedNativeCommand -FilePath $dismExecutable -ArgumentList @(
+    $assessment = Invoke-LoggedNativeCommand -FilePath $dismExecutable -ArgumentList @(
         '/Online',
         '/Cleanup-Image',
         '/CheckHealth'
     ) -Description 'DISM CheckHealth'
+    if ($assessment.ExitCode -eq 3010) { throw 'Restart required before repairing. Windows Setup has not started.' }
 
-    $null = Invoke-LoggedNativeCommand -FilePath $dismExecutable -ArgumentList @(
+    $assessment = Invoke-LoggedNativeCommand -FilePath $dismExecutable -ArgumentList @(
         '/Online',
         '/Cleanup-Image',
         '/ScanHealth'
     ) -Description 'DISM initial ScanHealth'
+    if ($assessment.ExitCode -eq 3010) { throw 'Restart required before repairing. Windows Setup has not started.' }
 
     Write-Section -Name 'DISM Component Store Repair'
     $restoreResult = Invoke-LoggedNativeCommand -FilePath $dismExecutable -ArgumentList @(
@@ -1163,7 +1238,8 @@ try {
     ) -Description "DISM RestoreHealth using WIM index $selectedIndex" -AllowFailure
 
     if (-not $restoreResult.Succeeded) {
-        $repairContentMissingExitCodes = @(-2146498283, -2146498529)
+        # Existing CBS source/payload results plus the explicit download failure for retry only.
+        $repairContentMissingExitCodes = @(-2146498283,-2146498529,-2146498298)
         if ($restoreResult.ExitCode -notin $repairContentMissingExitCodes) {
             throw "DISM RestoreHealth using WIM index $selectedIndex failed with exit code $($restoreResult.ExitCode). See $script:LogPath."
         }
@@ -1178,8 +1254,7 @@ try {
         foreach ($serviceName in @('cryptsvc', 'bits', 'wuauserv')) {
             $service = Get-Service -Name $serviceName -ErrorAction SilentlyContinue
             if ($null -eq $service) {
-                Write-RepairLog -Message "Windows Update fallback prerequisite service was not found: $serviceName" -Level WARNING
-                continue
+                throw "Missing repair-source service $serviceName. Setup escalation blocked."
             }
 
             if ($service.Status -ne 'Running') {
@@ -1188,7 +1263,7 @@ try {
                     Write-RepairLog -Message "Started Windows Update fallback prerequisite service: $serviceName" -Level SUCCESS
                 }
                 catch {
-                    Write-RepairLog -Message "Unable to start Windows Update fallback prerequisite service '$serviceName': $($_.Exception.Message)" -Level WARNING
+                    throw "Cannot start $serviceName for the repair source. Setup escalation blocked. $($_.Exception.Message)"
                 }
             }
         }
@@ -1201,17 +1276,20 @@ try {
         ) -Description 'DISM RestoreHealth using WIM plus Windows Update fallback' -AllowFailure
 
         if (-not $restoreResult.Succeeded) {
+            if ($restoreResult.ExitCode -notin @(-2146498283,-2146498529)) {
+                throw "Fallback failed with $($restoreResult.ExitCode). Verify connectivity and servicing before considering Setup."
+            }
             Write-RepairLog -Message "DISM RestoreHealth still failed after both source-WIM and Windows Update attempts. ExitCode=$($restoreResult.ExitCode). Escalating to the authorized in-place repair." -Level WARNING
             Invoke-InPlaceRepairUpgrade -InstalledVersion $installedBuild -MediaVersion $selectedVersion -DeepFreezeStatus $deepFreezeStatus
         }
     }
 
-    $sfcClean = $true
+    if ($restoreResult.ExitCode -eq 3010) { throw 'DISM needs a reboot and a fresh health check. Windows Setup has not started.' }
+    $sfcHealth = 'Skipped' 
     if (-not $SkipSfc) {
         Write-Section -Name 'System File Checker'
         $sfcResult = Invoke-LoggedNativeCommand -FilePath 'sfc.exe' -ArgumentList @('/scannow') -Description 'System File Checker' -AllowFailure
-        $sfcText = (@($sfcResult.Output) -join "`n")
-        $sfcClean = ($sfcResult.Succeeded -and $sfcText -match '(?i)did not find any integrity violations|found corrupt files and successfully repaired them')
+        $sfcHealth = Get-RepairCheckResult $sfcResult Sfc
     }
     else {
         Write-RepairLog -Message 'System File Checker was skipped by parameter.' -Level WARNING
@@ -1219,19 +1297,21 @@ try {
 
     Write-Section -Name 'Final Component Store Verification'
     $finalScan = Invoke-LoggedNativeCommand -FilePath $dismExecutable -ArgumentList @(
-        '/Online',
+        '/Online','/English',
         '/Cleanup-Image',
         '/ScanHealth'
     ) -Description 'DISM final ScanHealth' -AllowFailure
 
-    $finalScanText = (@($finalScan.Output) -join "`n")
-    $dismClean = ($finalScan.Succeeded -and $finalScanText -match '(?i)No component store corruption detected|No component store corruption was detected|The component store is repairable\s*:\s*No')
-    if (-not $dismClean -or -not $sfcClean) {
-        Write-RepairLog -Message "Persistent corruption remains after source repair. DismClean=$dismClean; SfcClean=$sfcClean. Escalating to the authorized in-place repair." -Level WARNING
-        Invoke-InPlaceRepairUpgrade -InstalledVersion $installedBuild -MediaVersion $selectedVersion -DeepFreezeStatus $deepFreezeStatus
+    $dismHealth = Get-RepairCheckResult $finalScan Dism
+    if ($dismHealth -ne 'Clean' -or $sfcHealth -notin 'Clean','Skipped') {
+        if ($dismHealth -eq 'Unresolved' -and $sfcHealth -in 'Skipped','Clean','Unresolved') {
+            Write-RepairLog -Message 'DISM explicitly reports persistent corruption after source repair.' -Level WARNING
+            Invoke-InPlaceRepairUpgrade -InstalledVersion $installedBuild -MediaVersion $selectedVersion -DeepFreezeStatus $deepFreezeStatus
+        }
+        throw "Final health unverified (DISM=$dismHealth, SFC=$sfcHealth). Review the output. No new Setup was launched."
     }
 
-    $rebootRequired = ($restoreResult.ExitCode -eq 3010)
+    $rebootRequired = $false
     $duration = [math]::Round(((Get-Date) - $script:StartTime).TotalMinutes, 2)
 
     Write-Section -Name 'Repair Summary'
@@ -1240,9 +1320,6 @@ try {
 
     if ($deepFreezeStatus.Installed) {
         Write-RepairLog -Message 'Restart and verify the repair while the computer remains thawed, then refreeze it.' -Level WARNING
-    }
-    elseif ($rebootRequired) {
-        Write-RepairLog -Message 'DISM requested a restart. Restart the computer before considering the repair complete.' -Level WARNING
     }
 
     Remove-StagedAdkDism
@@ -1260,4 +1337,8 @@ catch {
 
     Remove-StagedAdkDism
     exit 1
+}
+finally {
+    if ($ownsGuard) { $guard.ReleaseMutex() }
+    if ($null -ne $guard) { $guard.Dispose() }
 }

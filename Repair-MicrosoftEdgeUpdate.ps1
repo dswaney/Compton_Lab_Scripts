@@ -3,8 +3,8 @@
 #requires -RunAsAdministrator
 # =====================================================================
 # ScriptName:    Repair-MicrosoftEdgeUpdate.ps1
-# ScriptVersion: 1.0.1
-# LastUpdated:   2026-09-21
+# ScriptVersion: 1.0.2
+# LastUpdated:   2026-12-21
 # Purpose:       Detection-first Microsoft Edge Update servicing repair for
 #                approved automated remediation. This script does not modify
 #                Edge browser policies, profiles, favorites, or user data.
@@ -74,7 +74,7 @@ param(
     [ValidateRange(60, 7200)][int]$InstallerTimeoutSeconds = 1800,
     [ValidateRange(0, 300)][int]$PostRepairWaitSeconds = 20,
     [string]$LogDirectory = 'C:\Logs',
-    [string]$WorkingRoot = 'C:\ProgramData\Example\Remediation\MicrosoftEdgeUpdate'
+    [string]$WorkingRoot = 'C:\ProgramData\Compton\Remediation\MicrosoftEdgeUpdate'
 ,
     [switch]$Force
 )
@@ -87,11 +87,11 @@ $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 
 $script:ScriptName = 'Repair-MicrosoftEdgeUpdate.ps1'
-$script:ScriptVersion = '1.0.1'
+$script:ScriptVersion = '1.0.2'
 $script:RemediationClass = 'MicrosoftEdgeUpdateRepair'
 $script:StartTime = Get-Date
 $script:RunId = [guid]::NewGuid().Guid
-$script:CorrelationId = $null
+$requestedCorrelationId = $CorrelationId
 $script:WarningCount = 0
 $script:ErrorCount = 0
 $script:FailureMessage = $null
@@ -124,9 +124,6 @@ if (-not $frameworkPath) {
     throw 'Maintenance.Framework.psm1 was not found beside the script or in C:\Scripts.'
 }
 
-Import-Module -Name $frameworkPath -Force -DisableNameChecking -ErrorAction Stop
-$maintenanceConfig = Initialize-MaintenanceEnvironment -ScriptRoot 'C:\Scripts' -LogRoot $LogDirectory
-$script:CorrelationId = Get-MaintenanceCorrelationId -CorrelationId $CorrelationId
 
 function Write-RepairLog {
     [CmdletBinding()]
@@ -198,7 +195,7 @@ function Get-EdgePolicyState {
     $stableUpdate = $null
 
     if (Test-Path -LiteralPath $policyPath) {
-        $policy = Get-ItemProperty -LiteralPath $policyPath -ErrorAction SilentlyContinue
+        $policy = Get-ItemProperty -LiteralPath $policyPath -ErrorAction Stop
         $updateDefault = Get-PropertyValue -InputObject $policy -Name 'UpdateDefault'
         $stableUpdate = Get-PropertyValue -InputObject $policy -Name 'Update{56EB18F8-B008-4CBD-B6D2-8C97FE7E9062}'
     }
@@ -208,7 +205,7 @@ function Get-EdgePolicyState {
         Present              = Test-Path -LiteralPath $policyPath
         UpdateDefault        = $updateDefault
         StableChannelUpdate  = $stableUpdate
-        UpdatesDisabled      = [bool]($updateDefault -eq 0 -or $stableUpdate -eq 0)
+        UpdatesDisabled      = if ($null -ne $stableUpdate) { $stableUpdate -notin @(1,3) } else { $null -ne $updateDefault -and $updateDefault -notin @(1,3) }
     }
 }
 
@@ -228,8 +225,8 @@ function Get-EdgeServicingState {
     ) | Where-Object { $_ -and (Test-Path -LiteralPath $_ -PathType Leaf) }
     $updaterPath = $updaterCandidates | Select-Object -First 1
 
-    $services = foreach ($serviceName in @('edgeupdate','edgeupdatem','MicrosoftEdgeElevationService')) {
-        $service = Get-CimInstance Win32_Service -Filter ("Name='{0}'" -f $serviceName) -ErrorAction SilentlyContinue
+    $services = @(foreach ($serviceName in @('edgeupdate','edgeupdatem','MicrosoftEdgeElevationService')) {
+        $service = Get-CimInstance Win32_Service -Filter ("Name='{0}'" -f $serviceName) -ErrorAction Stop
         if ($service) {
             [pscustomobject][ordered]@{
                 Name      = [string]$service.Name
@@ -238,11 +235,11 @@ function Get-EdgeServicingState {
                 PathName  = [string]$service.PathName
             }
         }
-    }
+    })
 
     $tasks = @()
     if (Get-Command Get-ScheduledTask -ErrorAction SilentlyContinue) {
-        $tasks = @(Get-ScheduledTask -ErrorAction SilentlyContinue |
+        $tasks = @(Get-ScheduledTask -ErrorAction Stop |
             Where-Object { $_.TaskName -match 'MicrosoftEdgeUpdate|Microsoft Edge Update' } |
             ForEach-Object {
                 $taskInfo = Get-ScheduledTaskInfo -TaskName $_.TaskName -TaskPath $_.TaskPath -ErrorAction SilentlyContinue
@@ -265,8 +262,10 @@ function Get-EdgeServicingState {
         $edgeVersion = (Get-Item -LiteralPath $edgePath -ErrorAction Stop).VersionInfo.ProductVersion
     }
 
-    $servicingPresent = [bool](@($services).Count -gt 0 -or @($tasks).Count -gt 0)
-    $healthy = [bool]($edgePath -and -not $policy.UpdatesDisabled -and $servicingPresent)
+    $usableServices = @($services | Where-Object { $_.Name -in @('edgeupdate','edgeupdatem') -and $_.StartMode -in @('Auto','Manual') })
+    $usableTasks = @($tasks | Where-Object { $_.State -in @('Ready','Running','Queued') })
+    $servicingPresent = [bool]($usableServices.Count -gt 0 -or $usableTasks.Count -gt 0)
+    $healthy = [bool]($edgePath -and $updaterPath -and -not $policy.UpdatesDisabled -and $servicingPresent)
 
     [pscustomobject][ordered]@{
         CheckedUtc        = (Get-Date).ToUniversalTime().ToString('o')
@@ -280,6 +279,14 @@ function Get-EdgeServicingState {
         Services          = [object[]]@($services)
         ScheduledTasks    = [object[]]@($tasks)
     }
+}
+
+function Read-EdgeProcessOutput {
+    param([string]$Path)
+    try {
+        if ([IO.File]::Exists($Path)) { return [IO.File]::ReadAllText($Path).Trim() }
+    } catch { Write-Warning "Could not read process output at $Path." }
+    return $null
 }
 
 function Invoke-ProcessWithTimeout {
@@ -307,6 +314,7 @@ function Invoke-ProcessWithTimeout {
             throw "$Name exceeded the $TimeoutSeconds-second timeout."
         }
         $process.Refresh()
+        if ($null -eq $process.ExitCode) { throw 'No process exit code was available.' }
 
         [pscustomobject][ordered]@{
             Name            = $Name
@@ -317,8 +325,8 @@ function Invoke-ProcessWithTimeout {
             StartedUtc      = $started.ToUniversalTime().ToString('o')
             EndedUtc        = (Get-Date).ToUniversalTime().ToString('o')
             DurationSeconds = [math]::Round(((Get-Date) - $started).TotalSeconds, 3)
-            StandardOutput  = if (Test-Path -LiteralPath $stdoutPath) { (Get-Content -LiteralPath $stdoutPath -Raw -ErrorAction SilentlyContinue).Trim() } else { $null }
-            StandardError   = if (Test-Path -LiteralPath $stderrPath) { (Get-Content -LiteralPath $stderrPath -Raw -ErrorAction SilentlyContinue).Trim() } else { $null }
+            StandardOutput  = Read-EdgeProcessOutput $stdoutPath
+            StandardError   = Read-EdgeProcessOutput $stderrPath
         }
     }
     catch {
@@ -331,10 +339,11 @@ function Invoke-ProcessWithTimeout {
             StartedUtc      = $started.ToUniversalTime().ToString('o')
             EndedUtc        = (Get-Date).ToUniversalTime().ToString('o')
             DurationSeconds = [math]::Round(((Get-Date) - $started).TotalSeconds, 3)
-            StandardOutput  = if (Test-Path -LiteralPath $stdoutPath) { (Get-Content -LiteralPath $stdoutPath -Raw -ErrorAction SilentlyContinue).Trim() } else { $null }
+            StandardOutput  = Read-EdgeProcessOutput $stdoutPath
             StandardError   = $_.Exception.Message
         }
     }
+    finally { if ($process) { $process.Dispose() } }
 }
 
 function Repair-EdgeUpdateServices {
@@ -501,7 +510,7 @@ function Resolve-TrustedEdgeInstaller {
 
     $signature = Get-AuthenticodeSignature -LiteralPath $localInstaller -ErrorAction Stop
     $subject = if ($signature.SignerCertificate) { [string]$signature.SignerCertificate.Subject } else { $null }
-    if ($signature.Status -ne 'Valid' -or $subject -notmatch '(?i)Microsoft Corporation') {
+    if ($signature.Status -ne 'Valid' -or $subject -notmatch '(^|,\s*)O=Microsoft Corporation(,|$)') {
         throw "Edge MSI signature validation failed. Status=$($signature.Status); Subject=$subject"
     }
 
@@ -596,7 +605,50 @@ function New-FinalRecord {
         Actions            = [object[]]$script:Actions.ToArray()
     }
 }
+function Assert-DeploymentWritable {
+    # A missing product is normal on a new image. An installed, unreadable client is not.
+    $installed = @(Get-Service -ErrorAction Stop | Where-Object { $_.Name -eq 'DFServ' }).Count -gt 0
+    $dirs = @('System32','SysWOW64')
+    if ([Environment]::Is64BitOperatingSystem -and -not [Environment]::Is64BitProcess) { $dirs = @('Sysnative') + $dirs }
+    foreach ($dir in $dirs) {
+        $tool = Join-Path $env:windir "$dir\DFC.exe"
+        if (Test-Path -LiteralPath $tool -PathType Leaf -ErrorAction Stop) {
+            & $tool get /ISFROZEN | Out-Null
+            if ($LASTEXITCODE -eq 0) { return }
+            throw "Deep Freeze did not report Thawed (DFC exit $LASTEXITCODE). No repair authorized."
+        }
+    }
+    if ($installed) { throw 'Deep Freeze service present but DFC unavailable. Verify Thawed status first.' }
+}
 
+function Test-EdgeLauncherLock {
+    param([string]$RequestedId,[string]$Fingerprint)
+    # Never borrow a lock on the basis of a command-line switch alone.
+    if (-not $RequestedId -or -not $Fingerprint -or $RequestedId -ne $env:COMPTON_MAINTENANCE_CORRELATION_ID -or
+        $env:COMPTON_MAINTENANCE_LOCK_OWNER_PID -notmatch '^\d+$') { return $false }
+    $mutex = $null
+    try {
+        $child = Get-CimInstance Win32_Process -Filter "ProcessId=$PID" -ErrorAction Stop
+        if ([string]$child.ParentProcessId -ne $env:COMPTON_MAINTENANCE_LOCK_OWNER_PID) { return $false }
+        $owner = Get-CimInstance Win32_Process -Filter "ProcessId=$($child.ParentProcessId)" -ErrorAction Stop
+        if ($owner.CommandLine -notmatch '(?i)(?:^|[\\/"\s])Invoke-MaintenanceScript\.ps1(?:["\s]|$)') { return $false }
+        $mutex = [Threading.Mutex]::OpenExisting('Global\Compton_MaintenanceExecution')
+        try { $free = $mutex.WaitOne(0) } catch [Threading.AbandonedMutexException] { $free = $true }
+        if ($free) { $mutex.ReleaseMutex(); return $false }
+        return $true
+    } catch { return $false }
+    finally { if ($null -ne $mutex) { $mutex.Dispose() } }
+}
+
+# Preview stops before module initialization, staging, logging, repairs and publication.
+if ($WhatIfPreference) {
+    $observed = Get-EdgeServicingState
+    [pscustomobject]@{ Outcome='WhatIf'; Status='Skipped'; Before=$observed; ForceInstaller=[bool]$ForceInstallerRepair }
+    return
+}
+Import-Module -Name $frameworkPath -Force -DisableNameChecking -ErrorAction Stop
+$maintenanceConfig = Initialize-MaintenanceEnvironment -ScriptRoot 'C:\Scripts' -LogRoot $LogDirectory
+$script:CorrelationId = Get-MaintenanceCorrelationId -CorrelationId $requestedCorrelationId
 try {
     if (-not (Test-MaintenanceAdministrator)) {
         throw 'Administrator or SYSTEM privileges are required.'
@@ -635,8 +687,16 @@ try {
         Write-RepairLog 'An authorized maintenance-window bypass was requested.' 'WARN'
     }
 
-    $script:Lock = Enter-MaintenanceExecutionLock -TimeoutSeconds 120
-    Write-RepairLog 'Global maintenance execution lock acquired.' 'INFO'
+    if (Test-EdgeLauncherLock -RequestedId $requestedCorrelationId -Fingerprint $FindingFingerprint) {
+        Write-RepairLog 'Maintenance lock held by the waiting parent launcher.' 'INFO'
+    } else {
+        $script:Lock = Enter-MaintenanceExecutionLock -TimeoutSeconds 120
+        Write-RepairLog 'Global maintenance execution lock acquired.' 'INFO'
+    }
+    if (-not $BypassMaintenanceWindow) {
+        $window = Test-MaintenanceWindow -ScriptName $script:ScriptName -Policy (Get-MaintenancePolicy -Path $policyPath)
+        if (-not $window.Allowed) { throw [System.OperationCanceledException]::new($window.Reason) }
+    }
 
     $script:BeforeState = Get-EdgeServicingState
     Write-RepairLog ("Before repair: EdgeInstalled={0}; Version={1}; UpdaterPresent={2}; ServicingPresent={3}; UpdatesDisabled={4}; Healthy={5}" -f `
@@ -651,11 +711,25 @@ try {
         $script:Outcome = 'BlockedByPolicy'
         $script:FinalStatus = 'Blocked'
         $script:FinalExitCode = 20
-        $script:FailureMessage = 'Microsoft Edge updates are disabled by computer policy. The remediation will not override policy.'
+        $script:FailureMessage = 'Automated Edge updates are restricted by computer policy. The remediation will not override policy.'
         Add-RepairAction -Action 'PolicyCheck' -Status Skipped -Message $script:FailureMessage -Data $script:BeforeState.Policy
         Write-RepairLog $script:FailureMessage 'ERROR'
     }
+    elseif ($script:BeforeState.Healthy -and -not $ForceInstallerRepair) {
+        $script:AfterState = $script:BeforeState
+        $script:Outcome = 'AlreadyHealthy'
+        $script:FinalStatus = 'Success'
+        $script:FinalExitCode = 0
+        Write-RepairLog 'Edge servicing components are available. No repair requested.' 'OK'
+    }
     else {
+        try { Assert-DeploymentWritable }
+        catch {
+            $script:Outcome = 'DeepFreezeNotVerifiedThawed'
+            $script:FinalStatus = 'Blocked'
+            $script:FinalExitCode = 20
+            throw [System.OperationCanceledException]::new($_.Exception.Message)
+        }
         Repair-EdgeUpdateServices
         Enable-EdgeUpdateTasks
 
@@ -707,12 +781,7 @@ try {
             $script:AfterState.Policy.UpdatesDisabled,
             $script:AfterState.Healthy) 'INFO'
 
-        if ($WhatIfPreference) {
-            $script:Outcome = 'WhatIf'
-            $script:FinalStatus = 'Skipped'
-            $script:FinalExitCode = 0
-        }
-        elseif (-not $script:AfterState.Healthy) {
+        if (-not $script:AfterState.Healthy -or ($updaterFailed -and -not $script:InstallerResult)) {
             $script:Outcome = 'RepairFailed'
             $script:FinalStatus = 'Failed'
             $script:FinalExitCode = 10
@@ -730,12 +799,6 @@ try {
             $script:FinalStatus = 'SuccessWithWarnings'
             $script:FinalExitCode = 1
             Write-RepairLog 'Edge Update servicing passed verification with one or more warnings.' 'WARN'
-        }
-        elseif ($script:BeforeState.Healthy -and -not $ForceInstallerRepair) {
-            $script:Outcome = 'AlreadyHealthy'
-            $script:FinalStatus = 'Success'
-            $script:FinalExitCode = 0
-            Write-RepairLog 'Edge Update servicing was already healthy and remains healthy.' 'OK'
         }
         else {
             $script:Outcome = 'Repaired'

@@ -1,0 +1,2 @@
+# Preserve exact package checksums on Windows and Linux checkouts.
+* -text

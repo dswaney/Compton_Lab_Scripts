@@ -1,13 +1,13 @@
-# =====================================================================
+﻿# =====================================================================
 # ScriptName: Post-Deployment.ps1
-# ScriptVersion: 2.4.1
-# LastUpdated: 2026-11-03
-# Changes:       v2.4.1 carries script03 SYSTEM tar extraction and native WinGet selection fixes.
-# Previous:      v2.4.0 adds SHARP BP-70C31 PCL6 driver staging, package
-#                fingerprint checks, verification, and StudentSecurePrint
+# ScriptVersion: 2.4.2
+# LastUpdated: 2026-12-21
+# Changes: Validate staged files, preserve local content, isolate cleanup and verify vendor results.
+# Previous:      v2.4.0 adds the configured printer driver staging, package
+#                fingerprint checks, verification, and ExamplePrinter
 #                connection from script 04; retains the existing PaperCut install.
 #                v2.3.0 uses the canonical Copilot-removal module directly from
-#                \\SERVER\DeploymentShare so C:\Scripts does not need to exist first.
+#                an explicitly configured source so C:\Scripts does not need to exist first.
 #                v2.2.0 removes installed and provisioned Microsoft Copilot and
 #                Microsoft 365 Copilot app packages, removes Copilot shortcuts,
 #                and applies machine/user policies that disable Windows Copilot
@@ -23,49 +23,65 @@
 #                section failures without stopping the remaining operations.
 # =====================================================================
 
+# Public reference. Supply approved staging paths explicitly before use.
 [CmdletBinding()]
 param(
+    [switch]$ConfirmDeployment,
     [Alias('HPDriversWorkingRoot')]
     [string]$DriverWorkingRoot = 'C:\Temp\DriverUpdates',
     [string]$LogFolder = 'C:\Logs',
     [switch]$IncludeSoftware = $false,
-    [bool]$IncludeBiosAndFirmwareUpdates = $true,
-    [string]$DellCommandUpdateSharePath = '\\SERVER\DeploymentShare\Dell-Command-Update-Windows-Universal-Application.exe',
-    [string]$DotNetDesktopRuntimeSharePath = '\\SERVER\DeploymentShare\windowsdesktop-runtime-8.0.25-win-x64.exe',
+    [bool]$IncludeBiosAndFirmwareUpdates = $false,
+    [string]$DellCommandUpdateSharePath = '',
+    [string]$DotNetDesktopRuntimeSharePath = '',
     [string]$DotNetDesktopRuntimeInternetUrl = 'https://aka.ms/dotnet/8.0/windowsdesktop-runtime-win-x64.exe',
     [string]$DellCommandUpdateWingetId = 'Dell.CommandUpdate.Universal',
     [int]$CleanupRetryCount = 12,
     [int]$CleanupRetryDelaySeconds = 10,
     [int]$RebootDelaySeconds = 15,
-    [bool]$RebootWhenComplete = $true,
-    [string]$ScriptsSourcePath = '\\SERVER\DeploymentShare',
+    [bool]$RebootWhenComplete = $false,
+    [string]$ScriptsSourcePath = '',
     [string]$LocalScriptsPath = 'C:\Scripts',
-    [bool]$ActivateInstalledOffice = $true,
-    [bool]$InstallSharpPrinter = $true,
-    [string]$DriverSourcePath = '\\papercut\Printer Drivers\MFP\win\SH_D31_PCL6_PS_2410a_EnglishUS_64bit',
-    [string]$PrinterDriverName = 'Sharp BP-70C31 PCL6',
-    [string]$SharpDriverStageRoot = 'C:\ProgramData\Compton\Drivers\Sharp',
+    [bool]$ActivateInstalledOffice = $false,
+    [bool]$InstallSharpPrinter = $false,
+    [string]$DriverSourcePath = '',
+    [string]$PrinterDriverName = '',
+    [string]$SharpDriverStageRoot = 'C:\ProgramData\Example\Drivers\Sharp',
     [ValidateRange(1,7200)][int]$SharpDriverInstallTimeoutSeconds = 900,
-    [bool]$ConnectStudentSecurePrint = $true,
-    [string]$PrinterSharePath = '\\papercut\StudentSecurePrint',
+    [bool]$ConnectPrinterQueue = $false,
+    [string]$PrinterSharePath = '',
     [ValidateRange(1,7200)][int]$PrinterConnectionTimeoutSeconds = 120,
     [ValidateRange(0,60)][int]$PrinterVerificationDelaySeconds = 5,
-    [bool]$InstallPaperCut = $true,
-    [string]$PaperCutMsiPath = '\\papercut\Print Deploy Clients\win\pc-print-deploy-client[10.2.3.44].msi',
+    [bool]$InstallPaperCut = $false,
+    [string]$PaperCutMsiPath = '',
     [int]$PaperCutInstallTimeoutSeconds = 900,
-    [bool]$InstallAction1 = $true,
-    [string]$Action1AgentPath = 'C:\Windows\Action1\action1_agent.exe',
-    [string]$Action1InstallerPath = '\\SERVER\DeploymentShare\action1_agent(Compton_College).msi',
+    [bool]$InstallAction1 = $false,
+    [string]$Action1AgentPath = '',
+    [string]$Action1InstallerPath = '',
     [int]$Action1InstallTimeoutSeconds = 900,
-    [bool]$RemoveMicrosoftCopilot = $true,
-    [string]$CopilotModuleSharePath = '\\SERVER\DeploymentShare\Maintenance.Copilot.psm1',
-    [bool]$UpdateApplications = $true,
-    [bool]$InstallWindowsUpdates = $true,
+    [bool]$RemoveMicrosoftCopilot = $false,
+    [string]$CopilotModuleSharePath = '',
+    [bool]$UpdateApplications = $false,
+    [bool]$InstallWindowsUpdates = $false,
     [int]$WindowsUpdateTimeoutMinutes = 90
 )
 
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
+
+# Stop before any system change if the operator has not selected and configured a deployment.
+if (-not $ConfirmDeployment) { throw 'Review the deployment plan, then supply -ConfirmDeployment and the approved source paths.' }
+$requiredSources = @('ScriptsSourcePath','DellCommandUpdateSharePath','DotNetDesktopRuntimeSharePath')
+if ($InstallSharpPrinter) { $requiredSources += 'DriverSourcePath','PrinterDriverName' }
+if ($ConnectPrinterQueue) { $requiredSources += 'PrinterSharePath' }
+if ($InstallPaperCut) { $requiredSources += 'PaperCutMsiPath' }
+if ($InstallAction1) { $requiredSources += 'Action1InstallerPath','Action1AgentPath' }
+if ($RemoveMicrosoftCopilot) { $requiredSources += 'CopilotModuleSharePath' }
+foreach ($setting in $requiredSources) {
+    if ([string]::IsNullOrWhiteSpace([string]$PSBoundParameters[$setting])) {
+        throw "Provide the approved value for -$setting before deployment."
+    }
+}
 
 $script:RunStart = Get-Date
 $script:ComputerName = $env:COMPUTERNAME
@@ -146,51 +162,49 @@ function Get-DriverVendor {
 }
 
 function Save-PowerSettings {
-    $settings = [ordered]@{}
-
-    $settings.DisplayTimeoutDC = (
-        Get-CimInstance -Namespace root\cimv2\power -Class Win32_PowerSettingDataIndex |
-        Where-Object InstanceID -EQ 'Microsoft:PowerSettingDataIndex\{381b4222-f694-41f0-9685-ff5bb260df2e}\DC\{3c0bc021-c8a8-4e07-a973-6b14cbcb2b7e}'
-    ).SettingIndexValue / 60
-
-    $settings.DisplayTimeoutAC = (
-        Get-CimInstance -Namespace root\cimv2\power -Class Win32_PowerSettingDataIndex |
-        Where-Object InstanceID -EQ 'Microsoft:PowerSettingDataIndex\{381b4222-f694-41f0-9685-ff5bb260df2e}\AC\{3c0bc021-c8a8-4e07-a973-6b14cbcb2b7e}'
-    ).SettingIndexValue / 60
-
-    $settings.SleepTimeoutDC = (
-        Get-CimInstance -Namespace root\cimv2\power -Class Win32_PowerSettingDataIndex |
-        Where-Object InstanceID -EQ 'Microsoft:PowerSettingDataIndex\{381b4222-f694-41f0-9685-ff5bb260df2e}\DC\{29f6c1db-86da-48c5-9fdb-f2b67b1f44da}'
-    ).SettingIndexValue / 60
-
-    $settings.SleepTimeoutAC = (
-        Get-CimInstance -Namespace root\cimv2\power -Class Win32_PowerSettingDataIndex |
-        Where-Object InstanceID -EQ 'Microsoft:PowerSettingDataIndex\{381b4222-f694-41f0-9685-ff5bb260df2e}\AC\{29f6c1db-86da-48c5-9fdb-f2b67b1f44da}'
-    ).SettingIndexValue / 60
-
-    return [PSCustomObject]$settings
+    $namespace = 'root\cimv2\power'
+    $plans = @(Get-CimInstance -Namespace $namespace -ClassName Win32_PowerPlan -Filter 'IsActive = TRUE' -ErrorAction Stop)
+    if ($plans.Count -ne 1 -or $plans[0].InstanceID -notmatch '\{([a-fA-F0-9-]{36})\}$') {
+        throw 'Could not determine the active power plan. Timeout changes blocked.'
+    }
+    $id = ([guid]$Matches[1]).ToString()
+    $settings = [ordered]@{ Plan = $id }
+    $data = @(Get-CimInstance -Namespace $namespace -ClassName Win32_PowerSettingDataIndex -ErrorAction Stop)
+    foreach ($setting in @('3c0bc021-c8a8-4e07-a973-6b14cbcb2b7e','29f6c1db-86da-48c5-9fdb-f2b67b1f44da')) {
+        foreach ($source in 'DC','AC') {
+            $path = 'Microsoft:PowerSettingDataIndex\{' + $id + '}\' + $source + '\{' + $setting + '}'
+            $entry = @($data | Where-Object InstanceID -EQ $path)
+            if ($entry.Count -ne 1 -or $null -eq $entry[0].SettingIndexValue) { throw "Could not back up $path." }
+            $settings["$source-$setting"] = [uint32]$entry[0].SettingIndexValue
+        }
+    }
+    return [pscustomobject]$settings
 }
 
-function Set-UnlimitedPowerTimeouts {
-    Write-Log 'Temporarily disabling monitor and sleep timeouts...' 'INFO'
-    powercfg -change -monitor-timeout-dc 0 | Out-Null
-    powercfg -change -monitor-timeout-ac 0 | Out-Null
-    powercfg -change -standby-timeout-dc 0 | Out-Null
-    powercfg -change -standby-timeout-ac 0 | Out-Null
+function Set-DeploymentPowerTimeouts {
+    param([Parameter(Mandatory)]$Saved,[switch]$Restore)
+    $errorsFound = @()
+    foreach ($property in $Saved.PSObject.Properties) {
+        if ($property.Name -notmatch '^(AC|DC)-([0-9a-f-]{36})$') { continue }
+        $action = '/set' + $Matches[1] + 'valueindex'
+        $setting = $Matches[2]
+        $group = if ($setting.StartsWith('3c0b')) { 'SUB_VIDEO' } else { 'SUB_SLEEP' }
+        $seconds = if ($Restore) { $property.Value } else { 0 }
+        & powercfg.exe $action $Saved.Plan $group $setting $seconds | Out-Null
+        if ($LASTEXITCODE -ne 0) { $errorsFound += $property.Name }
+    }
+    $active = Get-CimInstance -Namespace root\cimv2\power -ClassName Win32_PowerPlan -Filter 'IsActive = TRUE' -ErrorAction Stop
+    if ($active.InstanceID -like "*$($Saved.Plan)*") {
+        & powercfg.exe /setactive $Saved.Plan | Out-Null
+        if ($LASTEXITCODE -ne 0) { $errorsFound += 'setactive' }
+    }
+    if ($errorsFound.Count) { throw "Power plan operation failed for $($errorsFound -join ', ')." }
 }
 
 function Restore-PowerSettings {
     param($Saved)
-
-    if ($null -eq $Saved) { return }
-
-    Write-Log 'Restoring previous power timeout settings...' 'INFO'
-    powercfg -change -monitor-timeout-dc $Saved.DisplayTimeoutDC | Out-Null
-    powercfg -change -monitor-timeout-ac $Saved.DisplayTimeoutAC | Out-Null
-    powercfg -change -standby-timeout-dc $Saved.SleepTimeoutDC | Out-Null
-    powercfg -change -standby-timeout-ac $Saved.SleepTimeoutAC | Out-Null
+    if ($null -ne $Saved) { Set-DeploymentPowerTimeouts -Saved $Saved -Restore }
 }
-
 function Remove-WorkingFolderRobust {
     param(
         [Parameter(Mandatory)][string]$Path,
@@ -501,17 +515,18 @@ function Invoke-HPDriverUpdate {
         Write-Log "Working root: $WorkingRoot" 'INFO'
 
         $savedPower = Save-PowerSettings
-        Set-UnlimitedPowerTimeouts
+        Set-DeploymentPowerTimeouts -Saved $savedPower
         Ensure-HPCMSL
 
         Set-Location -Path $WorkingRoot
 
-        $softpaqs = Get-DriverList
+        $softpaqs = @(Get-DriverList)
         if ($softpaqs.Count -eq 0) {
             Write-Log 'No HP SoftPaq updates were applicable.' 'OK'
             return 0
         }
 
+        Suspend-BitLockerForVendorFirmware
         $failures = Install-SoftpaqList -Softpaqs $softpaqs
     }
     finally {
@@ -547,8 +562,7 @@ function Suspend-BitLockerForVendorFirmware {
 
     $bitLockerCommand = Get-Command -Name Get-BitLockerVolume -ErrorAction SilentlyContinue
     if (-not $bitLockerCommand) {
-        Write-Log 'BitLocker cmdlets are unavailable; no BitLocker suspension was required or performed.' 'WARN'
-        return
+        throw 'Cannot verify BitLocker before firmware maintenance. Install the BitLocker cmdlets or exclude firmware.'
     }
 
     $volume = Get-BitLockerVolume -MountPoint 'C:' -ErrorAction Stop
@@ -561,7 +575,7 @@ function Suspend-BitLockerForVendorFirmware {
         Write-Log 'BitLocker protection on C: is already suspended.' 'INFO'
         return
     }
-
+    if ([string]$volume.ProtectionStatus -notmatch '^(On|1)$') { throw 'Unknown BitLocker protection state.' }
     Write-Log 'Suspending BitLocker protection on C: for one reboot before BIOS/firmware updates...' 'INFO'
     Suspend-BitLocker -MountPoint 'C:' -RebootCount 1 -ErrorAction Stop | Out-Null
     $verification = Get-BitLockerVolume -MountPoint 'C:' -ErrorAction Stop
@@ -711,23 +725,10 @@ function Get-InstalledPrinterDriverState {
         try {
             $driver = Get-PrinterDriver -Name $PrinterDriverName -ErrorAction SilentlyContinue
 
-            if (-not $driver) {
-                # Some SHARP packages register a slightly different display name.
-                # Fall back to a constrained BP-70C31/PCL6 match rather than
-                # declaring the deployment failed immediately.
-                $driver = Get-PrinterDriver -ErrorAction SilentlyContinue |
-                    Where-Object {
-                        $_.Name -match '(?i)\bBP-70C31\b' -and
-                        $_.Name -match '(?i)\bPCL6\b'
-                    } |
-                    Select-Object -First 1
-            }
-
             $cimDriver = Get-CimInstance -ClassName Win32_PrinterDriver -ErrorAction SilentlyContinue |
                 Where-Object {
                     $_.Name -eq $PrinterDriverName -or
-                    $_.Name -like "$PrinterDriverName,*" -or
-                    ($_.Name -match '(?i)\bBP-70C31\b' -and $_.Name -match '(?i)\bPCL6\b')
+                    $_.Name.StartsWith(("$PrinterDriverName,"), [StringComparison]::OrdinalIgnoreCase)
                 } |
                 Select-Object -First 1
 
@@ -862,7 +863,7 @@ function Install-SharpPrinterDriver {
         throw "SHARP driver is missing and the source folder is unavailable: $DriverSourcePath"
     }
     $fingerprint = Get-DriverPackageFingerprint -Path $DriverSourcePath
-    $statePath = Join-Path $env:ProgramData 'Compton\State\PostDeployment-SharpDriver-State.json'
+    $statePath = Join-Path $env:ProgramData 'Example\State\PostDeployment-SharpDriver-State.json'
     $storedFingerprint = $null
     if (Test-Path -LiteralPath $statePath -PathType Leaf) {
         try {
@@ -900,7 +901,7 @@ function Install-SharpPrinterDriver {
             SourcePath = $DriverSourcePath
             SourceFingerprintSHA256 = $fingerprint
             LastSuccessfulUpdate = (Get-Date).ToUniversalTime().ToString('o')
-            ScriptVersion = '2.4.1'
+            ScriptVersion = '2.4.2'
         } | ConvertTo-Json | Set-Content -LiteralPath $tempState -Encoding UTF8 -ErrorAction Stop
         Move-Item -LiteralPath $tempState -Destination $statePath -Force -ErrorAction Stop
         Write-Log "SHARP driver verified: Name=$($after.Name); Version=$($after.Version); INF=$($after.InfPath)" 'OK'
@@ -957,13 +958,26 @@ function Ensure-SharedPrinterConnection {
     return $after
 }
 
+function Get-DeploymentInstalledProduct {
+    param([string[]]$Roots)
+    foreach ($key in Get-Item -Path $Roots -ErrorAction SilentlyContinue) {
+        try {
+            $display = [string]$key.GetValue('DisplayName')
+            if ($display) {
+                [pscustomobject]@{DisplayName=$display;DisplayVersion=[string]$key.GetValue('DisplayVersion')}
+            }
+        } catch { Write-Log "Could not read an uninstall record at $($key.Name)." 'WARN' }
+        finally { $key.Close() }
+    }
+}
+
 function Get-PaperCutProduct {
     $uninstallRoots = @(
         'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*',
         'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*'
     )
 
-    $product = Get-ItemProperty -Path $uninstallRoots -ErrorAction SilentlyContinue |
+    $product = Get-DeploymentInstalledProduct -Roots $uninstallRoots |
         Where-Object {
             $displayName = $_.PSObject.Properties['DisplayName']
             $null -ne $displayName -and
@@ -1351,7 +1365,7 @@ function Invoke-DellDriverUpdate {
         }
         Write-Log "Dell update types selected: $dellUpdateTypes" 'INFO'
         $savedPower = Save-PowerSettings
-        Set-UnlimitedPowerTimeouts
+        Set-DeploymentPowerTimeouts -Saved $savedPower
 
         $dcuCli = Ensure-DellCommandUpdateInstalled -WorkingRoot $WorkingRoot
         Write-Log "Using Dell Command | Update CLI: $dcuCli" 'OK'
@@ -1369,18 +1383,24 @@ function Invoke-DellDriverUpdate {
             -MaxAttempts 2)
 
         $scanArguments = "/scan -silent -updateType=$dellUpdateTypes -outputLog=`"$dcuScanLog`""
-        [void](Invoke-DellDCUCommandWithRetry `
+        $scan = Invoke-DellDCUCommandWithRetry `
             -DcuCli $dcuCli `
             -Arguments $scanArguments `
             -OperationName 'Scan' `
-            -MaxAttempts 2)
+            -MaxAttempts 2 -AcceptableExitCodes @(0,500)
+        if ($scan.ExitCode -eq 500) {
+            Write-Log 'Dell Command Update reported no applicable updates.' 'OK'
+            return
+        }
+        Suspend-BitLockerForVendorFirmware
 
         $applyArguments = "/applyUpdates -silent -updateType=$dellUpdateTypes -reboot=disable -outputLog=`"$dcuApplyLog`""
-        [void](Invoke-DellDCUCommandWithRetry `
+        $apply = Invoke-DellDCUCommandWithRetry `
             -DcuCli $dcuCli `
             -Arguments $applyArguments `
             -OperationName 'ApplyUpdates' `
-            -MaxAttempts 2)
+            -MaxAttempts 2 -AcceptableExitCodes @(0,1)
+        if ($apply.ExitCode -eq 1) { $script:RebootRequired = $true }
 
         Write-Log "Dell vendor updates completed. Logs: $dcuScanLog ; $dcuApplyLog" 'OK'
     }
@@ -1394,177 +1414,6 @@ function Invoke-DellDriverUpdate {
     }
 }
 
-function Set-RegistryDwordValue {
-    [CmdletBinding()]
-    param(
-        [Parameter(Mandatory)][string]$Path,
-        [Parameter(Mandatory)][string]$Name,
-        [Parameter(Mandatory)][int]$Value
-    )
-
-    if (-not (Test-Path -LiteralPath $Path)) {
-        New-Item -Path $Path -Force -ErrorAction Stop | Out-Null
-    }
-    New-ItemProperty -Path $Path -Name $Name -PropertyType DWord -Value $Value -Force -ErrorAction Stop | Out-Null
-}
-
-function Remove-CopilotAppxPackages {
-    [CmdletBinding()]
-    param()
-
-    $namePatterns = @(
-        '*Copilot*',
-        'Microsoft.MicrosoftOfficeHub'
-    )
-    $installedPackages = @(
-        Get-AppxPackage -AllUsers -ErrorAction SilentlyContinue |
-            Where-Object {
-                $packageName = [string]$_.Name
-                $packageFullName = [string]$_.PackageFullName
-                ($namePatterns | Where-Object {
-                    $packageName -like $_ -or $packageFullName -like $_
-                }).Count -gt 0
-            } |
-            Sort-Object PackageFullName -Unique
-    )
-
-    foreach ($package in $installedPackages) {
-        Write-Log "Removing installed Appx package: $($package.PackageFullName)" 'INFO'
-        try {
-            Remove-AppxPackage -Package $package.PackageFullName -AllUsers -ErrorAction Stop
-            Write-Log "Removed installed Appx package: $($package.PackageFullName)" 'OK'
-        }
-        catch {
-            # Older Windows builds do not support -AllUsers for every package.
-            Write-Log "All-users removal failed for $($package.PackageFullName); trying the current user. $($_.Exception.Message)" 'WARN'
-            Remove-AppxPackage -Package $package.PackageFullName -ErrorAction Stop
-            Write-Log "Removed current-user Appx package: $($package.PackageFullName)" 'OK'
-        }
-    }
-
-    $provisionedPackages = @(
-        Get-AppxProvisionedPackage -Online -ErrorAction Stop |
-            Where-Object {
-                $displayName = [string]$_.DisplayName
-                $packageName = [string]$_.PackageName
-                ($namePatterns | Where-Object {
-                    $displayName -like $_ -or $packageName -like $_
-                }).Count -gt 0
-            } |
-            Sort-Object PackageName -Unique
-    )
-
-    foreach ($package in $provisionedPackages) {
-        Write-Log "Removing provisioned Appx package: $($package.PackageName)" 'INFO'
-        Remove-AppxProvisionedPackage -Online -PackageName $package.PackageName -AllUsers -ErrorAction Stop | Out-Null
-        Write-Log "Removed provisioned Appx package: $($package.PackageName)" 'OK'
-    }
-
-    if ($installedPackages.Count -eq 0 -and $provisionedPackages.Count -eq 0) {
-        Write-Log 'No installed or provisioned Microsoft Copilot Appx packages were found.' 'INFO'
-    }
-}
-
-function Remove-CopilotShortcuts {
-    [CmdletBinding()]
-    param()
-
-    $shortcutRoots = New-Object System.Collections.Generic.List[string]
-    foreach ($root in @(
-        (Join-Path $env:ProgramData 'Microsoft\Windows\Start Menu\Programs'),
-        (Join-Path $env:PUBLIC 'Desktop')
-    )) {
-        if (-not [string]::IsNullOrWhiteSpace($root)) {
-            [void]$shortcutRoots.Add($root)
-        }
-    }
-
-    $profilesRoot = Join-Path $env:SystemDrive 'Users'
-    if (Test-Path -LiteralPath $profilesRoot -PathType Container) {
-        foreach ($profile in Get-ChildItem -LiteralPath $profilesRoot -Directory -Force -ErrorAction SilentlyContinue) {
-            [void]$shortcutRoots.Add((Join-Path $profile.FullName 'Desktop'))
-            [void]$shortcutRoots.Add((Join-Path $profile.FullName 'AppData\Roaming\Microsoft\Windows\Start Menu\Programs'))
-        }
-    }
-
-    $removedCount = 0
-    foreach ($root in $shortcutRoots | Select-Object -Unique) {
-        if (-not (Test-Path -LiteralPath $root -PathType Container)) { continue }
-
-        foreach ($shortcut in Get-ChildItem -LiteralPath $root -Recurse -Force -File -ErrorAction SilentlyContinue |
-            Where-Object { $_.Name -match '(?i)copilot' -and $_.Extension -in @('.lnk','.url') }) {
-            Remove-Item -LiteralPath $shortcut.FullName -Force -ErrorAction Stop
-            $removedCount++
-            Write-Log "Removed Copilot shortcut: $($shortcut.FullName)" 'OK'
-        }
-    }
-    Write-Log "Copilot shortcut cleanup completed. Removed=$removedCount" 'INFO'
-}
-
-function Disable-MicrosoftCopilot {
-    [CmdletBinding()]
-    param()
-
-    Write-Log 'Applying machine-wide policies that disable Microsoft Copilot...' 'INFO'
-    Set-RegistryDwordValue -Path 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsCopilot' -Name 'TurnOffWindowsCopilot' -Value 1
-    Set-RegistryDwordValue -Path 'HKLM:\SOFTWARE\Policies\Microsoft\Edge' -Name 'HubsSidebarEnabled' -Value 0
-    Set-RegistryDwordValue -Path 'HKLM:\SOFTWARE\Policies\Microsoft\Edge' -Name 'EdgeCopilotEnabled' -Value 0
-    Set-RegistryDwordValue -Path 'HKLM:\SOFTWARE\Policies\Microsoft\Edge' -Name 'CopilotPageContext' -Value 0
-    Set-RegistryDwordValue -Path 'HKLM:\SOFTWARE\Policies\Microsoft\Edge' -Name 'EdgeEntraCopilotPageContext' -Value 0
-    Set-RegistryDwordValue -Path 'HKLM:\SOFTWARE\Policies\Microsoft\Edge' -Name 'Microsoft365CopilotChatIconEnabled' -Value 0
-
-    $userPolicySubPath = 'Software\Policies\Microsoft\Windows\WindowsCopilot'
-    $loadedUserSids = @(
-        Get-ChildItem -Path Registry::HKEY_USERS -ErrorAction SilentlyContinue |
-            Where-Object { $_.PSChildName -match '^S-1-5-21-(?:\d+-){3}\d+$' } |
-            Select-Object -ExpandProperty PSChildName
-    )
-    foreach ($sid in $loadedUserSids) {
-        Set-RegistryDwordValue -Path "Registry::HKEY_USERS\$sid\$userPolicySubPath" -Name 'TurnOffWindowsCopilot' -Value 1
-    }
-
-    # Apply the same user policy to the default profile so new accounts inherit it.
-    $defaultHivePath = Join-Path $env:SystemDrive 'Users\Default\NTUSER.DAT'
-    $defaultHiveName = 'ComptonDefaultUserCopilot'
-    if (Test-Path -LiteralPath $defaultHivePath -PathType Leaf) {
-        $loadOutput = & reg.exe load "HKU\$defaultHiveName" $defaultHivePath 2>&1
-        if ($LASTEXITCODE -eq 0) {
-            try {
-                Set-RegistryDwordValue -Path "Registry::HKEY_USERS\$defaultHiveName\$userPolicySubPath" -Name 'TurnOffWindowsCopilot' -Value 1
-            }
-            finally {
-                [gc]::Collect()
-                [gc]::WaitForPendingFinalizers()
-                $unloadOutput = & reg.exe unload "HKU\$defaultHiveName" 2>&1
-                if ($LASTEXITCODE -ne 0) {
-                    Write-Log "Could not unload the default-user registry hive: $($unloadOutput -join ' ')" 'WARN'
-                }
-            }
-        }
-        else {
-            Write-Log "Could not load the default-user registry hive: $($loadOutput -join ' ')" 'WARN'
-        }
-    }
-
-    Remove-CopilotAppxPackages
-    Remove-CopilotShortcuts
-
-    # Refresh policy processing without making failure fatal.
-    try {
-        $gpOutput = & gpupdate.exe /target:computer /force 2>&1
-        if ($LASTEXITCODE -ne 0) {
-            Write-Log "Computer policy refresh returned exit code $LASTEXITCODE : $($gpOutput -join ' ')" 'WARN'
-        }
-    }
-    catch {
-        Write-Log "Computer policy refresh could not be started: $($_.Exception.Message)" 'WARN'
-    }
-
-    Write-Log 'Microsoft Copilot removal and local disablement completed.' 'OK'
-}
-
-# Canonical Copilot implementation. The module is loaded directly from the
-# central share so this works on computers that do not yet have C:\Scripts.
 function Disable-MicrosoftCopilot {
     [CmdletBinding()]
     param()
@@ -1629,6 +1478,7 @@ function Invoke-RobocopyChecked {
         '*.ps1', '*.psm1', '*.json', '*.yml', '*.yaml',
         '/E', '/R:2', '/W:5', '/COPY:DAT', '/DCOPY:DAT', '/XJ',
         '/XD', 'Installers', 'Retired', '.git',
+        '/XF', 'Validate-Candidates.ps1',
         '/NP', '/NFL', '/NDL'
     )
 
@@ -1646,6 +1496,34 @@ function Invoke-RobocopyChecked {
     }
 }
 
+function Assert-DeploymentWritable {
+    # A missing product is normal on a new image. An installed, unreadable client is not.
+    $installed = @(Get-Service -ErrorAction Stop | Where-Object { $_.Name -eq 'DFServ' }).Count -gt 0
+    $dirs = @('System32','SysWOW64')
+    if ([Environment]::Is64BitOperatingSystem -and -not [Environment]::Is64BitProcess) { $dirs = @('Sysnative') + $dirs }
+    foreach ($dir in $dirs) {
+        $tool = Join-Path $env:windir "$dir\DFC.exe"
+        if (Test-Path -LiteralPath $tool -PathType Leaf -ErrorAction Stop) {
+            & $tool get /ISFROZEN | Out-Null
+            if ($LASTEXITCODE -eq 0) { return }
+            throw "Deep Freeze did not report Thawed (DFC exit $LASTEXITCODE). No repair authorized."
+        }
+    }
+    if ($installed) { throw 'Deep Freeze service present but DFC unavailable. Verify Thawed status first.' }
+}
+
+function Assert-DeploymentPath {
+    param([string]$Path)
+    $current = [IO.Path]::GetFullPath($Path)
+    while ($current) {
+        if (Test-Path -LiteralPath $current -ErrorAction Stop) {
+            $item = Get-Item -LiteralPath $current -Force -ErrorAction Stop
+            if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "Unsafe redirection at $current" }
+        }
+        $current = [IO.Path]::GetDirectoryName($current)
+    }
+}
+
 function Update-LocalMaintenanceScripts {
     [CmdletBinding()]
     param(
@@ -1657,17 +1535,16 @@ function Update-LocalMaintenanceScripts {
         throw "The maintenance-script share is unavailable: $SourcePath"
     }
 
-    $stagingRoot = Join-Path $env:SystemDrive 'Temp\Compton-PostDeployment'
-    $stagingPath = Join-Path $stagingRoot ("Scripts-{0}" -f [guid]::NewGuid().ToString('N'))
+    $DestinationPath = [IO.Path]::GetFullPath($DestinationPath).TrimEnd('\')
+    if ($DestinationPath -notmatch '^[A-Za-z]:\\.+') { throw 'Use a dedicated local scripts directory.' }
+    Assert-DeploymentPath $DestinationPath
+    $session = Join-Path $env:ProgramFiles ('Example-Deployment-' + [guid]::NewGuid().ToString('N'))
+    $stagingPath = Join-Path $session 'New'
+    $backup = Join-Path $session 'Previous'
+    $changes = New-Object System.Collections.ArrayList
+    $registrationStarted = $false
+    $keepBackup = $false
     Ensure-Folder -Path $stagingPath
-    $originalLocation = (Get-Location).Path
-    $originalLocationNormalized = $originalLocation.TrimEnd('\')
-    $destinationNormalized = $DestinationPath.TrimEnd('\')
-    $locationWasInsideDestination = (
-        $originalLocationNormalized.Equals($destinationNormalized, [StringComparison]::OrdinalIgnoreCase) -or
-        $originalLocationNormalized.StartsWith("$destinationNormalized\", [StringComparison]::OrdinalIgnoreCase)
-    )
-    $localCopyCompleted = $false
 
     try {
         Write-Log "Staging current maintenance files from $SourcePath..." 'INFO'
@@ -1678,18 +1555,43 @@ function Update-LocalMaintenanceScripts {
             throw "The staged content does not contain Register-Tasks_SYSTEM.ps1. Existing local scripts were not changed."
         }
 
-        # Destructive replacement occurs only after the share was reached and
-        # a complete staging copy containing the registration script exists.
-        if ($locationWasInsideDestination) {
-            Set-Location -LiteralPath $stagingRoot
-        }
-        if (Test-Path -LiteralPath $DestinationPath) {
-            Write-Log "Removing the existing local scripts folder: $DestinationPath" 'INFO'
-            Remove-Item -LiteralPath $DestinationPath -Recurse -Force -ErrorAction Stop
+        $files = @(Get-ChildItem -LiteralPath $stagingPath -Recurse -File -Force -ErrorAction Stop |
+            Where-Object Name -NE 'Validate-Candidates.ps1')
+        foreach ($file in $files) {
+            if ($file.Extension -in '.ps1','.psm1') {
+                if ($file.Length -eq 0) { throw "Empty staged script $($file.Name)." }
+                $parseErrors = $null
+                $null = [Management.Automation.Language.Parser]::ParseFile($file.FullName,[ref]$null,[ref]$parseErrors)
+                if ($parseErrors.Count) { throw "Invalid staged script $($file.Name) at line $($parseErrors[0].Extent.StartLineNumber)." }
+            }
         }
         Ensure-Folder -Path $DestinationPath
-        Invoke-RobocopyChecked -Source $stagingPath -Destination $DestinationPath
-        $localCopyCompleted = $true
+        foreach ($file in $files) {
+            $relative = $file.FullName.Substring($stagingPath.Length + 1)
+            $target = Join-Path $DestinationPath $relative
+            Assert-DeploymentPath $target
+            $wanted = (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256 -ErrorAction Stop).Hash
+            $old = $null
+            if (Test-Path -LiteralPath $target -PathType Leaf -ErrorAction Stop) {
+                if ((Get-FileHash -LiteralPath $target -Algorithm SHA256 -ErrorAction Stop).Hash -eq $wanted) { continue }
+                $old = Join-Path $backup $relative
+                Ensure-Folder -Path (Split-Path -Parent $old)
+                [IO.File]::Copy($target,$old,$false)
+            } elseif (Test-Path -LiteralPath $target -ErrorAction Stop) { throw "A directory occupies $target." }
+            Ensure-Folder -Path (Split-Path -Parent $target)
+            $temp = "$target.$([guid]::NewGuid().ToString('N')).tmp"
+            try {
+                [IO.File]::Copy($file.FullName,$temp,$false)
+                if ((Get-FileHash -LiteralPath $temp -Algorithm SHA256 -ErrorAction Stop).Hash -ne $wanted) { throw "Hash mismatch for $target." }
+                if ($old) { [IO.File]::Replace($temp,$target,[Management.Automation.Language.NullString]::Value) }
+                else { [IO.File]::Move($temp,$target) }
+                [void]$changes.Add([pscustomobject]@{Path=$target;Old=$old;Hash=$wanted})
+            } finally {
+                if ([IO.File]::Exists($temp)) { [IO.File]::Delete($temp) }
+            }
+        }
+
+        $registrationStarted = $true
 
         $registerScript = Join-Path $DestinationPath 'Register-Tasks_SYSTEM.ps1'
         Write-Log "Running scheduled-task registration: $registerScript" 'INFO'
@@ -1706,20 +1608,28 @@ function Update-LocalMaintenanceScripts {
         }
         Write-Log 'Local maintenance scripts were refreshed and scheduled tasks were registered.' 'OK'
     }
+    catch {
+        $failure = $_
+        for ($i=$changes.Count-1; $i -ge 0; $i--) {
+            $change = $changes[$i]
+            try {
+                Assert-DeploymentPath $change.Path
+                if ((Get-FileHash -LiteralPath $change.Path -Algorithm SHA256 -ErrorAction Stop).Hash -ne $change.Hash) {
+                    throw 'File changed after deployment. Review manually.'
+                }
+                if ($change.Old) { [IO.File]::Copy($change.Old,$change.Path,$true) }
+                else { [IO.File]::Delete($change.Path) }
+            } catch {
+                $keepBackup = $true
+                Write-Log "Rollback failed at $($change.Path). $($_.Exception.Message)" 'WARN'
+            }
+        }
+        if ($registrationStarted) { Write-Log 'Check scheduled tasks for partial registration. File rollback does not undo scheduler changes.' 'WARN' }
+        throw $failure
+    }
     finally {
-        if ($locationWasInsideDestination -and (Test-Path -LiteralPath $DestinationPath)) {
-            Set-Location -LiteralPath $DestinationPath -ErrorAction SilentlyContinue
-        }
-        elseif (Test-Path -LiteralPath $originalLocation) {
-            Set-Location -LiteralPath $originalLocation -ErrorAction SilentlyContinue
-        }
-
-        if ($localCopyCompleted -and (Test-Path -LiteralPath $stagingPath)) {
-            Remove-Item -LiteralPath $stagingPath -Recurse -Force -ErrorAction SilentlyContinue
-        }
-        elseif (Test-Path -LiteralPath $stagingPath) {
-            Write-Log "The staged script copy was retained for recovery: $stagingPath" 'WARN'
-        }
+        if ($keepBackup) { Write-Log "Review previous files in $backup." 'WARN' }
+        elseif (Test-Path -LiteralPath $session) { Remove-Item -LiteralPath $session -Recurse -Force -ErrorAction SilentlyContinue }
     }
 }
 
@@ -1731,9 +1641,10 @@ function Test-Office2024Installed {
         'HKLM:\SOFTWARE\Microsoft\Office\ClickToRun\Configuration',
         'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Office\ClickToRun\Configuration'
     )) {
-        $configuration = Get-ItemProperty -LiteralPath $path -ErrorAction SilentlyContinue
+        $configuration = Get-Item -LiteralPath $path -ErrorAction SilentlyContinue
         if ($null -ne $configuration) {
-            $releaseIds = '{0} {1}' -f ([string]$configuration.ProductReleaseIds),([string]$configuration.ProductReleaseIdsToAdd)
+            try { $releaseIds = '{0} {1}' -f $configuration.GetValue('ProductReleaseIds'),$configuration.GetValue('ProductReleaseIdsToAdd') }
+            finally { $configuration.Close() }
             if ($releaseIds -match '(?i)2024') {
                 return $true
             }
@@ -1744,7 +1655,7 @@ function Test-Office2024Installed {
         'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*',
         'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*'
     )) {
-        $matches = @(Get-ItemProperty -Path $root -ErrorAction SilentlyContinue | Where-Object {
+        $matches = @(Get-DeploymentInstalledProduct -Roots $root | Where-Object {
             $name = [string]$_.DisplayName
             $name -match '(?i)(?:Microsoft Office|Office LTSC).*2024' -and
             $name -notmatch '(?i)(?:Visio|Project|Language Pack|Proofing)'
@@ -1978,10 +1889,10 @@ function Set-WingetTarSettingsFile {
     if(-not(Test-Path -LiteralPath $parent)){New-Item -ItemType Directory -Path $parent -Force | Out-Null}
     $backup=$null
     if($existed){
-        $backup=$Path+'.before-compton-tar-'+[datetime]::UtcNow.ToString('yyyyMMddTHHmmssfffZ')+'.bak'
+        $backup=$Path+'.before-example-tar-'+[datetime]::UtcNow.ToString('yyyyMMddTHHmmssfffZ')+'.bak'
         [IO.File]::WriteAllBytes($backup,$before)
     }
-    $temporary=Join-Path $parent ('.compton-tar-'+[guid]::NewGuid().ToString('N')+'.tmp')
+    $temporary=Join-Path $parent ('.example-tar-'+[guid]::NewGuid().ToString('N')+'.tmp')
     try{
         [IO.File]::WriteAllText($temporary,$merged.Text,$encoding)
         # Recheck concurrent changes before atomically replacing settings.
@@ -2205,11 +2116,18 @@ function Install-AllWindowsUpdates {
             $job = Get-Job -Id $job.Id
         }
 
-        $output = @(Receive-Job -Job $job -Keep -ErrorAction SilentlyContinue)
+        $output = @(Receive-Job -Job $job -Keep -ErrorAction Stop)
         foreach ($item in $output) {
             $text = ($item | Out-String).Trim()
             if (-not [string]::IsNullOrWhiteSpace($text)) {
                 Write-Log "WINDOWS-UPDATE: $text" 'INFO'
+            }
+        }
+        foreach ($report in $output) {
+            if ($null -eq $report) { continue }
+            if ($report -is [Management.Automation.ErrorRecord] -or
+                ($report.PSObject.Properties['Result'] -and [string]$report.Result -match 'Failed|Aborted|WithErrors')) {
+                throw 'Windows Update reported a failure. Review the corresponding job output.'
             }
         }
         if ($job.State -ne 'Completed') {
@@ -2223,7 +2141,7 @@ function Install-AllWindowsUpdates {
 
     try {
         $systemInfo = New-Object -ComObject Microsoft.Update.SystemInfo
-        $script:RebootRequired = [bool]$systemInfo.RebootRequired
+        $script:RebootRequired = $script:RebootRequired -or [bool]$systemInfo.RebootRequired
     }
     catch {
         Write-Log "Could not query the Windows Update reboot status: $($_.Exception.Message)" 'WARN'
@@ -2245,18 +2163,22 @@ function Invoke-FinalReboot {
 
 try {
     Initialize-Log
-    Write-Log 'Starting Post-Deployment.ps1 version 2.4.1.' 'INFO'
+    Write-Log 'Starting Post-Deployment.ps1 version 2.4.2.' 'INFO'
 
     if (-not (Test-IsAdministrator)) {
         throw 'Please run this script as Administrator.'
     }
 
+    Assert-DeploymentWritable
+    $script:DriverRunPath = $null
     [void](Invoke-PostDeploymentSection -Name 'HP or Dell driver, BIOS, and firmware updates' -Operation {
         $driverVendor = Get-DriverVendor
-        Suspend-BitLockerForVendorFirmware
+        Assert-DeploymentPath $DriverWorkingRoot
+        $script:DriverRunPath = Join-Path $DriverWorkingRoot ('Example-Drivers-' + [guid]::NewGuid().ToString('N'))
+        Ensure-Folder -Path $script:DriverRunPath
         switch ($driverVendor) {
-            'HP'   { Invoke-HPDriverUpdate -WorkingRoot $DriverWorkingRoot }
-            'Dell' { Invoke-DellDriverUpdate -WorkingRoot $DriverWorkingRoot }
+            'HP'   { Invoke-HPDriverUpdate -WorkingRoot $script:DriverRunPath }
+            'Dell' { Invoke-DellDriverUpdate -WorkingRoot $script:DriverRunPath }
             default { throw "Unsupported driver vendor returned: $driverVendor" }
         }
     })
@@ -2285,13 +2207,13 @@ try {
         Write-Log 'PaperCut Print Deploy installation was disabled by configuration.' 'WARN'
     }
 
-    if ($ConnectStudentSecurePrint) {
-        [void](Invoke-PostDeploymentSection -Name 'StudentSecurePrint printer connection' -Operation {
+    if ($ConnectPrinterQueue) {
+        [void](Invoke-PostDeploymentSection -Name 'ExamplePrinter printer connection' -Operation {
             Ensure-SharedPrinterConnection -ConnectionPath $PrinterSharePath | Out-Null
         })
     }
     else {
-        Write-Log 'StudentSecurePrint printer connection was disabled by configuration.' 'WARN'
+        Write-Log 'ExamplePrinter printer connection was disabled by configuration.' 'WARN'
     }
 
     if ($InstallAction1) {
@@ -2349,9 +2271,11 @@ try {
     }
 
     [void](Invoke-PostDeploymentSection -Name 'Driver working-folder cleanup' -Operation {
-        $removed = Remove-WorkingFolderRobust -Path $DriverWorkingRoot -RetryCount $CleanupRetryCount -RetryDelaySeconds $CleanupRetryDelaySeconds
+        if (-not $script:DriverRunPath) { return }
+        Assert-DeploymentPath $script:DriverRunPath
+        $removed = Remove-WorkingFolderRobust -Path $script:DriverRunPath -RetryCount $CleanupRetryCount -RetryDelaySeconds $CleanupRetryDelaySeconds
         if (-not $removed) {
-            throw "The driver working folder could not be removed: $DriverWorkingRoot"
+            throw "The driver working folder could not be removed: $script:DriverRunPath"
         }
     })
 

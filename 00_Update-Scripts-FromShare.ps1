@@ -1,13 +1,13 @@
-# TechConsoleForcePatch: 1.0.0
+﻿# TechConsoleForcePatch: 1.0.0
 # Changes v4.12.3: deploy watchdog runtime files and reconcile its protected tasks via -Deploy.
 #requires -version 5.1
 # =====================================================================
 # ScriptName: 00_Update-Scripts-FromShare.ps1
-# ScriptVersion: 4.12.7
+# ScriptVersion: 4.12.8
 # LastUpdated: 2026-11-23
-# Changes: v4.12.7 provisions WPA3-Personal and allows non-broadcast CC-IOT connections.
+# Changes: v4.12.7 provisions WPA3-Personal and allows non-broadcast EXAMPLE-WIFI connections.
 # Changes: v4.12.6 identifies disconnected WLAN interfaces by interface type or medium.
-# Changes: v4.12.5 attempts CC-IOT when physical Ethernet is down.
+# Changes: v4.12.5 attempts EXAMPLE-WIFI when physical Ethernet is down.
 # Changes: v4.12.3 recognizes fixed launcher actions in post-registration verification.
 #          v4.12.1 approves manifest deployment of Script 15 Sunday update closeout.
 #          v4.12.0 verifies and runs the current share task registrar on every
@@ -46,17 +46,16 @@ param(
     [switch]$Force
 )
 
-# CC-IOT unattended fallback (WPA2-Personal/AES). Enter the passphrase between
-# the single quotes. Double any embedded single quote. Blank uses a saved profile.
+# Use an approved saved Wi-Fi profile. Keep passphrases outside source control.
 $CcIotPassword = ''
 
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 
 $ScriptName = '00_Update-Scripts-FromShare.ps1'
-$ScriptVersion = '4.12.7'
-$DefaultPreferredSourceRoot = '\\SERVER\DeploymentShare'
-$DefaultFallbackSourceRoot = '\\FALLBACK-SERVER\DeploymentShare'
+$ScriptVersion = '4.12.8'
+$DefaultPreferredSourceRoot = '\\primary.example.invalid\ExampleScripts'
+$DefaultFallbackSourceRoot = '\\backup.example.invalid\ExampleScripts'
 $SourceConfigurationPath = Join-Path $env:ProgramData 'ComptonMaintenance\Updater.Source.json'
 $ManifestName = 'DeploymentManifest.json'
 $FrameworkName = 'Maintenance.Framework.psm1'
@@ -376,14 +375,14 @@ function Connect-UpdaterWirelessFallback {
         $interface = "interface=$($wifi.Name)"
         if ($CcIotPassword.Length -gt 0) {
             if ($CcIotPassword.Length -lt 8 -or $CcIotPassword.Length -gt 63) {
-                Write-UpdaterStatus 'CC-IOT requires a WPA3 passphrase of 8 to 63 characters.' 'WARN'
+                Write-UpdaterStatus 'EXAMPLE-WIFI requires a WPA3 passphrase of 8 to 63 characters.' 'WARN'
                 return
             }
             $escapedKey = [Security.SecurityElement]::Escape($CcIotPassword)
             $xml = @"
 <WLANProfile xmlns="http://www.microsoft.com/networking/WLAN/profile/v1">
-  <name>CC-IOT</name>
-  <SSIDConfig><SSID><name>CC-IOT</name></SSID><nonBroadcast>true</nonBroadcast></SSIDConfig>
+  <name>EXAMPLE-WIFI</name>
+  <SSIDConfig><SSID><name>EXAMPLE-WIFI</name></SSID><nonBroadcast>true</nonBroadcast></SSIDConfig>
   <connectionType>ESS</connectionType>
   <connectionMode>manual</connectionMode>
   <MSM><security><authEncryption><authentication>WPA3SAE</authentication><encryption>AES</encryption><useOneX>false</useOneX></authEncryption>
@@ -395,25 +394,25 @@ function Connect-UpdaterWirelessFallback {
                 [IO.File]::WriteAllText($profileFile, $xml)
                 & netsh.exe wlan add profile "filename=$profileFile" $interface user=all | Out-Null
                 if ($LASTEXITCODE -ne 0) {
-                    Write-UpdaterStatus 'Windows could not install the CC-IOT profile.' 'WARN'
+                    Write-UpdaterStatus 'Windows could not install the EXAMPLE-WIFI profile.' 'WARN'
                     return
                 }
             } finally { Remove-Item -LiteralPath $profileFile -Force }
         }
-        Write-UpdaterStatus "Ethernet is down. Requesting CC-IOT on $($wifi.Name)." 'ACTION'
-        & netsh.exe wlan connect name=CC-IOT ssid=CC-IOT $interface | Out-Null
+        Write-UpdaterStatus "Ethernet is down. Requesting EXAMPLE-WIFI on $($wifi.Name)." 'ACTION'
+        & netsh.exe wlan connect name=EXAMPLE-WIFI ssid=EXAMPLE-WIFI $interface | Out-Null
         if ($LASTEXITCODE -ne 0) {
-            Write-UpdaterStatus 'CC-IOT connection request failed. Check the adapter and all-user profile.' 'WARN'
+            Write-UpdaterStatus 'EXAMPLE-WIFI connection request failed. Check the adapter and all-user profile.' 'WARN'
             return
         }
         $deadline = [datetime]::UtcNow.AddSeconds(60)
         do {
             Start-Sleep -Seconds 3
             try { $null = Get-ActiveSourceRoot } catch { continue }
-            Write-UpdaterStatus 'Source share accessible after CC-IOT connection request.' 'OK'
+            Write-UpdaterStatus 'Source share accessible after EXAMPLE-WIFI connection request.' 'OK'
             return
         } while ([datetime]::UtcNow -lt $deadline)
-        Write-UpdaterStatus 'Source share still unavailable after the CC-IOT connection request.' 'WARN'
+        Write-UpdaterStatus 'Source share still unavailable after the EXAMPLE-WIFI connection request.' 'WARN'
     } catch {
         Write-UpdaterStatus 'Wireless fallback check failed. Continuing with normal source selection.' 'WARN'
     }
@@ -792,7 +791,9 @@ function Invoke-TaskReconciliation {
             default { throw "No task verification action is defined for $requiredScript." }
         }
         $directPattern = '(?i)-File\s+"' + [regex]::Escape($expectedPath) + '"(?:\s|$)'
-        $launcherPattern = '(?i)-File\s+"' + [regex]::Escape($launcherPath) + '"\s+-ActionId\s+"' + [regex]::Escape($expectedActionId) + '"\s*$'
+        $slot4154 = @{UpdateScripts='0115';SundayLabApplicationMaintenance='0245';EndpointHealthInventory='0800'}[$expectedActionId]
+        if (!$slot4154) {throw "Unknown queue action $expectedActionId"}
+        $launcherPattern = '(?i)-File\s+"' + [regex]::Escape($launcherPath) + '"\s+-ActionId\s+"' + [regex]::Escape($expectedActionId) + '"(?:\s+-QueueSlot\s+(?:' + $slot4154 + '|"' + $slot4154 + '"))?\s*$'
         $matches = @($tasks | Where-Object {
             $task = $_
             $correctActions = @($task.Actions | Where-Object {

@@ -1,8 +1,8 @@
 ﻿#requires -Version 5.1
 # ScriptName: RepairScreen.psm1
-# ScriptVersion: 1.5.3
-# LastUpdated: 2026-10-30
-# Changes: Adds manifest-readable version metadata; display behavior unchanged.
+# ScriptVersion: 1.5.4
+# LastUpdated: 2026-12-21
+# Changes: Validate the complete snapshot, preserve captions and roll back partial writes.
 # Compton repair display helpers. Importing this module makes no changes.
 Set-StrictMode -Version 2.0
 
@@ -72,8 +72,10 @@ function Get-RepairRegistryValue {
     param([string]$Path,[string]$Name)
     if (-not (Test-Path -LiteralPath $Path -ErrorAction Stop)) {return [pscustomobject]@{Exists=$false;Kind=$null;Data=$null}}
     $key=Get-Item -LiteralPath $Path -ErrorAction Stop
-    if ($Name -notin @($key.GetValueNames())) {return [pscustomobject]@{Exists=$false;Kind=$null;Data=$null}}
-    [pscustomobject]@{Exists=$true;Kind=$key.GetValueKind($Name).ToString();Data=$key.GetValue($Name,$null,[Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)}
+    try {
+            if ($Name -notin @($key.GetValueNames())) {return [pscustomobject]@{Exists=$false;Kind=$null;Data=$null}}
+        [pscustomobject]@{Exists=$true;Kind=$key.GetValueKind($Name).ToString();Data=$key.GetValue($Name,$null,[Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)}
+    } finally { $key.Close() }
 }
 
 function Set-RepairRegistryValue {
@@ -94,7 +96,9 @@ function Remove-RepairRegistryValue {
     param([string]$Path,[string]$Name)
     if (Test-Path -LiteralPath $Path) {
         $key=Get-Item -LiteralPath $Path -ErrorAction Stop
-        if ($Name -in @($key.GetValueNames())) {Remove-ItemProperty -LiteralPath $Path -Name $Name -ErrorAction Stop}
+        try {
+            if ($Name -in @($key.GetValueNames())) {Remove-ItemProperty -LiteralPath $Path -Name $Name -ErrorAction Stop}
+        } finally { $key.Close() }
     }
 }
 
@@ -113,8 +117,8 @@ function Save-RepairScreenState {
     try {
         $stream=New-Object IO.FileStream($temp,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None)
         try {$bytes=[Text.Encoding]::UTF8.GetBytes($text);$stream.Write($bytes,0,$bytes.Length);$stream.Flush($true)} finally {$stream.Dispose()}
-        if (Test-Path -LiteralPath $Path) {[IO.File]::Replace($temp,$Path,[System.Management.Automation.Language.NullString]::Value)}
-        if (-not (Test-Path -LiteralPath $Path)) {[IO.File]::Move($temp,$Path)}
+        if (Test-Path -LiteralPath $Path -ErrorAction Stop) {[IO.File]::Replace($temp,$Path,[System.Management.Automation.Language.NullString]::Value)}
+        else {[IO.File]::Move($temp,$Path)}
         if ([IO.File]::ReadAllText($Path) -cne $text) {throw 'Repair screen backup verification failed.'}
     } finally {Remove-Item -LiteralPath $temp -Force -ErrorAction SilentlyContinue}
 }
@@ -143,7 +147,8 @@ function New-RepairBackground {
     foreach ($sidText in @('S-1-5-11','S-1-15-2-1')) {
         $acl.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule((New-Object Security.Principal.SecurityIdentifier($sidText)),'ReadAndExecute','ContainerInherit,ObjectInherit','None','Allow')))
     }
-    Set-Acl -LiteralPath $folder -AclObject $acl
+    Set-Acl -LiteralPath $folder -AclObject $acl -ErrorAction Stop
+    if (Test-Path -LiteralPath $ImagePath -ErrorAction Stop) { throw 'An image already exists. No overwrite permitted.' }
     Add-Type -AssemblyName System.Drawing -ErrorAction Stop
     $bitmap=New-Object Drawing.Bitmap(1920,1080)
     $graphics=[Drawing.Graphics]::FromImage($bitmap)
@@ -170,8 +175,14 @@ function Get-RepairSnapshotPath {
 function Get-ValidatedRepairSnapshot {
     param([string]$IncidentFolder,[string]$IncidentId,[string]$ComputerName)
     $path=Get-RepairSnapshotPath $IncidentFolder
-    if (-not (Test-Path -LiteralPath $path -PathType Leaf)) {return $null}
-    $state=Get-Content -LiteralPath $path -Raw -Encoding UTF8 | ConvertFrom-Json
+    if ($IncidentId -notmatch '^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,127}$' -or [string]::IsNullOrWhiteSpace($ComputerName)) {
+        throw 'Missing computer name or invalid repair incident ID.'
+    }
+    if (-not (Test-Path -LiteralPath $path -ErrorAction Stop)) {return $null}
+    if ((Get-Item -LiteralPath $path -Force -ErrorAction Stop).Attributes -band [IO.FileAttributes]::ReparsePoint) {
+        throw 'A repair display snapshot must be a regular file.'
+    }
+    $state=Get-Content -LiteralPath $path -Raw -Encoding UTF8 -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
     if ($state.SchemaVersion -ne 1 -or $state.IncidentId -ne $IncidentId -or $state.ComputerName -ne $ComputerName -or
         $state.Phase -notin @('Saved','Applying','Applied','Restored')) {throw 'Repair screen backup is invalid or belongs to another incident.'}
     $permitted=@(
@@ -181,20 +192,36 @@ function Get-ValidatedRepairSnapshot {
         'HKLM:\SOFTWARE\Policies\Microsoft\Windows\Personalization|LockScreenImage',
         'HKLM:\SOFTWARE\Policies\Microsoft\Windows\Personalization|NoChangingLockScreen'
     )
-    if (@($state.Values).Count -lt 2 -or @($state.Values).Count -gt 5) {throw 'Repair display backup has an invalid value count.'}
+    if ($state.Method -eq 'NoticeOnly') { $permitted = $permitted[0,1] }
+    elseif ($state.Method -eq 'LockImageAndNotice') {
+        $expected = Join-Path $env:ProgramData ('Compton\RepairScreenAssets\Repair-'+$IncidentId+'.jpg')
+        if ($state.Image -ne $expected) { throw 'The snapshot references an unexpected repair image.' }
+    } else { throw 'Unknown display method in backup.' }
+    if (@($state.Values).Count -ne $permitted.Count) {throw 'Repair display backup has an invalid value count.'}
     $seen=@{}
     foreach ($value in @($state.Values)) {
         $key=$value.Path+'|'+$value.Name
         if ($seen.ContainsKey($key)) {throw 'Duplicate target in repair display backup.'}
         $seen[$key]=$true
         if (($value.Path+'|'+$value.Name) -notin $permitted) {throw 'Unrecognized registry target in repair screen backup.'}
+        if ($value.Original.Exists -isnot [bool] -or $value.Applied.Exists -isnot [bool] -or -not $value.Applied.Exists) {
+            throw 'Invalid registry value existence flags.'
+        }
+        if ($value.Original.Exists -and ($value.Original.Kind -notin @('String','ExpandString','DWord','QWord','MultiString','Binary') -or $null -eq $value.Original.Data)) {
+            throw 'Original registry value cannot safely be restored.'
+        }
+        if ($value.Name -in @('DisableAcrylicBackgroundOnLogon','NoChangingLockScreen')) {
+            if ($value.Applied.Kind -ne 'DWord' -or $value.Applied.Data -ne 1) { throw 'Invalid display flag in backup.' }
+        } elseif ($value.Applied.Kind -ne 'String' -or $value.Applied.Data -isnot [string]) { throw 'Invalid display text in backup.' }
+        if ($value.Name -eq 'LockScreenImage' -and $value.Applied.Data -ne $state.Image) { throw 'Incorrect image path in backup.' }
+        if ($value.Name -eq 'legalnoticecaption' -and $value.Applied.Data -cne $state.Title) { throw 'Incorrect notice title in backup.' }
     }
     return $state
 }
 
 function Join-ComptonRepairNotice {
     param([string]$Message,[string]$OriginalCaption,[string]$OriginalText)
-    if ([string]::IsNullOrWhiteSpace($OriginalText)) {return $Message}
+    if ([string]::IsNullOrWhiteSpace($OriginalText) -and [string]::IsNullOrWhiteSpace($OriginalCaption)) {return $Message}
     return $Message+"`r`n`r`n--- Existing organization sign-in notice ---`r`n"+$OriginalCaption+"`r`n"+$OriginalText
 }
 
@@ -233,17 +260,44 @@ function Enable-ComptonRepairScreenCore {
         # Original existence, registry types and values are durable BEFORE changes.
         Save-RepairScreenState -Path $path -Value $state
     }
-    $state.Phase='Applying';Save-RepairScreenState -Path $path -Value $state
+    # Round-trip the backup and check every target before touching the first one.
+    $state=Get-ValidatedRepairSnapshot $IncidentFolder $IncidentId $ComputerName
+    if ($null -eq $state) {throw 'The repair display snapshot is missing.'}
     foreach ($value in @($state.Values)) {
-        $current=Get-RepairRegistryValue -Path $value.Path -Name $value.Name
+        $current=Get-RepairRegistryValue $value.Path $value.Name
         if (-not (Test-RepairValueEqual $current $value.Original) -and -not (Test-RepairValueEqual $current $value.Applied)) {
-            throw 'An administrator/domain policy changed a display setting during repair. Automatic overwrite refused.'
+            throw 'A display policy changed. Automatic overwrite refused.'
         }
-        Set-RepairRegistryValue -Path $value.Path -Name $value.Name -Kind $value.Applied.Kind -Data $value.Applied.Data
-        if (-not (Test-RepairValueEqual (Get-RepairRegistryValue $value.Path $value.Name) $value.Applied)) {throw 'Repair display setting did not verify.'}
     }
-    $state.Phase='Applied'
-    try {Initialize-RepairNative;$state.NotifyCount=[ComptonRepairScreen.NativeV11]::Notify($Title,$Message)} catch {$state.NotifyCount=-1}
+    $state.Phase='Applying'
+    Save-RepairScreenState -Path $path -Value $state
+    $changed = @()
+    try {
+        foreach ($value in @($state.Values)) {
+            $current=Get-RepairRegistryValue $value.Path $value.Name
+            if (Test-RepairValueEqual $current $value.Applied) { continue }
+            if (-not (Test-RepairValueEqual $current $value.Original)) { throw 'A display setting changed during repair.' }
+            $changed += $value
+            Set-RepairRegistryValue $value.Path $value.Name $value.Applied.Kind $value.Applied.Data
+            if (-not (Test-RepairValueEqual (Get-RepairRegistryValue $value.Path $value.Name) $value.Applied)) {throw 'Repair display setting did not verify.'}
+        }
+        $state.Phase='Applied'
+        Save-RepairScreenState -Path $path -Value $state
+    } catch {
+        $cause = $_
+        for ($i=$changed.Count-1; $i -ge 0; $i--) {
+            $value = $changed[$i]
+            try {
+                $current = Get-RepairRegistryValue $value.Path $value.Name
+                if (-not (Test-RepairValueEqual $current $value.Applied)) { continue }
+                if ($value.Original.Exists) { Set-RepairRegistryValue $value.Path $value.Name $value.Original.Kind $value.Original.Data }
+                else { Remove-RepairRegistryValue $value.Path $value.Name }
+                if (-not (Test-RepairValueEqual (Get-RepairRegistryValue $value.Path $value.Name) $value.Original)) {throw 'Rollback did not verify.'}
+            } catch { Write-Warning "Check display value $($value.Name) and snapshot $path. $($_.Exception.Message)" }
+        }
+        throw $cause
+    }
+    try {Initialize-RepairNative;$state.NotifyCount=[ComptonRepairScreen.NativeV11]::Notify($state.Title,$state.RepairMessage)} catch {$state.NotifyCount=-1}
     Save-RepairScreenState -Path $path -Value $state
     [pscustomobject]@{Method=$state.Method;Edition=$state.Edition;Phase=$state.Phase;CurrentSettingsMatch=$true;UserNotificationsRequested=$state.NotifyCount;Snapshot=$path;Image=$state.Image;ImageFailure=$state.ImageFailure;Note='Sign-in notice and image appear when Windows next refreshes the lock/sign-in UI. Neither blocks sign-in.'}
 }

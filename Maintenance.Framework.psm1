@@ -1,6 +1,6 @@
 ﻿# ============================================================================
-# ModuleVersion: 2.4.0
-# DateUpdated: 2026-08-17
+# ModuleVersion: 2.4.1
+# DateUpdated: 2026-12-21
 # ============================================================================
 
 #requires -version 5.1
@@ -18,7 +18,7 @@
 
 Set-StrictMode -Version 2.0
 
-$script:FrameworkVersion = '2.4.0'
+$script:FrameworkVersion = '2.4.1'
 $script:ProductionScriptRoot = 'C:\Scripts'
 $script:DefaultLogRoot = 'C:\Logs'
 $script:DefaultLogStagingRoot = 'C:\Temp\Compton-Maintenance-Logs'
@@ -177,7 +177,7 @@ function Archive-MaintenanceLogs {
             }
 
             try {
-                Move-Item -LiteralPath $file.FullName -Destination $destination -Force -ErrorAction Stop
+                [IO.File]::Move($file.FullName,$destination)
                 $results += [pscustomobject][ordered]@{
                     Source      = $file.FullName
                     Destination = $destination
@@ -227,14 +227,25 @@ function New-MaintenanceStagedLog {
     }
 
     $stamp = $Timestamp.ToString('yyyy-MM-dd_HHmmss')
-    $fileName = '{0}-{1}-{2}.log' -f $safeComputer, $baseName, $stamp
-
-    $finalPath = Join-Path $LogRoot $fileName
-    $workingPath = Join-Path $StagingRoot $fileName
-
-    if (Test-Path -LiteralPath $workingPath -PathType Leaf) {
-        Remove-Item -LiteralPath $workingPath -Force -ErrorAction SilentlyContinue
-    }
+    # Reserve a distinct file even when two launches share a timestamp.
+    $attempt = 0
+    do {
+        $suffix = if ($attempt -eq 0) { '' } else { '-{0}' -f ([guid]::NewGuid().ToString('N').Substring(0,10)) }
+        $fileName = '{0}-{1}-{2}{3}.log' -f $safeComputer,$baseName,$stamp,$suffix
+        $finalPath = Join-Path $LogRoot $fileName
+        $workingPath = Join-Path $StagingRoot $fileName
+        if ($finalPath -eq $workingPath) { throw 'Staged and published logs need separate folders.' }
+        $attempt++
+        if ($attempt -gt 10) { throw 'Could not reserve a unique staged log.' }
+        if (Test-Path -LiteralPath $finalPath -ErrorAction Stop) { continue }
+        try {
+            $handle = [IO.File]::Open($workingPath,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None)
+            $handle.Dispose()
+            break
+        } catch [IO.IOException] {
+            if (-not (Test-Path -LiteralPath $workingPath -PathType Leaf)) { throw }
+        }
+    } while ($true)
 
     [pscustomobject][ordered]@{
         ScriptName   = $ScriptName
@@ -264,14 +275,9 @@ function Publish-MaintenanceLog {
         }
     }
 
-    Initialize-MaintenanceDirectory -Path (Split-Path -Parent $publishedPath) | Out-Null
-
     try {
-        Move-Item `
-            -LiteralPath $workingPath `
-            -Destination $publishedPath `
-            -Force `
-            -ErrorAction Stop
+        Initialize-MaintenanceDirectory -Path (Split-Path -Parent $publishedPath) | Out-Null
+        [IO.File]::Move($workingPath,$publishedPath)
 
         if ($LogSession.PSObject.Properties['Published']) {
             $LogSession.Published = $true
@@ -482,7 +488,7 @@ function Stop-MaintenanceScript {
         ExitCode        = $exitCode
         EndTime         = $end
         DurationSeconds = $duration
-        LogPath         = if ($Context.PSObject.Properties['PublishedLogPath']) { [string]$Context.PublishedLogPath } else { [string]$Context.LogPath }
+        LogPath         = if ($null -ne $publishResult) { [string]$publishResult.Path } else { [string]$Context.LogPath }
         LogPublished    = if ($null -ne $publishResult) { [bool]$publishResult.Published } else { $true }
         PublishReason   = if ($null -ne $publishResult) { $publishResult.Reason } else { $null }
     }
@@ -523,8 +529,11 @@ function Write-MaintenanceTelemetryLine {
         catch [System.Threading.AbandonedMutexException] { $acquired = $true }
         if (-not $acquired) { throw "Timed out after $MutexTimeoutSeconds seconds waiting for telemetry mutex '$MutexName'." }
 
+        $rotated = $null
         $encoding = New-Object System.Text.UTF8Encoding($false)
-        $line = $JsonLine.TrimEnd("`r","`n") + [Environment]::NewLine
+        $text = $JsonLine.TrimEnd("`r","`n")
+        if ([string]::IsNullOrWhiteSpace($text) -or $text -match '[\r\n]') { throw 'Expected a single nonempty NDJSON line.' }
+        $line = $text + [Environment]::NewLine
         $incoming = $encoding.GetByteCount($line)
         $maxBytes = [int64]$MaxSizeMB * 1MB
 
@@ -535,9 +544,9 @@ function Write-MaintenanceTelemetryLine {
                 $stamp = Get-Date -Format 'yyyyMMdd_HHmmss_fff'
                 $rotated = Join-Path $directory ("{0}_{1}.ndjson" -f $base,$stamp)
                 $archive = [IO.Path]::ChangeExtension($rotated,'.zip')
-                Move-Item -LiteralPath $Path -Destination $rotated -Force -ErrorAction Stop
+                [IO.File]::Move($Path,$rotated)
                 try {
-                    Compress-Archive -LiteralPath $rotated -DestinationPath $archive -CompressionLevel Optimal -Force -ErrorAction Stop
+                    Compress-Archive -LiteralPath $rotated -DestinationPath $archive -CompressionLevel Optimal -ErrorAction Stop
                     Remove-Item -LiteralPath $rotated -Force -ErrorAction Stop
                 }
                 catch { Write-Warning "Telemetry rotated to '$rotated', but compression failed: $($_.Exception.Message)" }
@@ -546,9 +555,9 @@ function Write-MaintenanceTelemetryLine {
 
         [IO.File]::AppendAllText($Path,$line,$encoding)
         $cutoff = (Get-Date).AddDays(-$RetentionDays)
-        $pattern = ([IO.Path]::GetFileNameWithoutExtension($Path)) + '_*'
+        $pattern = '^' + [regex]::Escape([IO.Path]::GetFileNameWithoutExtension($Path)) + '_\d{8}_\d{6}(?:_\d{3})?\.(?:zip|ndjson)$'
         Get-ChildItem -LiteralPath $directory -File -ErrorAction SilentlyContinue |
-            Where-Object { $_.Name -like $pattern -and $_.Extension -in @('.zip','.ndjson') -and $_.LastWriteTime -lt $cutoff } |
+            Where-Object { $_.Name -match $pattern -and $_.FullName -ne $rotated -and $_.Extension -in @('.zip','.ndjson') -and $_.LastWriteTime -lt $cutoff } |
             Remove-Item -Force -ErrorAction SilentlyContinue
     }
     finally {
@@ -564,7 +573,7 @@ function Write-MaintenanceTelemetry {
         [string]$Path = (Join-Path $script:DefaultLogRoot 'Maintenance-Telemetry.ndjson'),
         [int]$Depth = 12
     )
-    $json = $Record | ConvertTo-Json -Compress -Depth $Depth
+    $json = ConvertTo-Json -InputObject $Record -Compress -Depth $Depth -ErrorAction Stop
     Write-MaintenanceTelemetryLine -Path $Path -JsonLine $json
 }
 
@@ -572,7 +581,7 @@ function Write-MaintenanceJsonAtomically {
     [CmdletBinding()]
     param(
         [Parameter(Mandatory)][ValidateNotNullOrEmpty()][string]$Path,
-        [Parameter(Mandatory)]$Record,
+        [Parameter(Mandatory)][AllowEmptyCollection()]$Record,
         [ValidateRange(2,100)][int]$Depth = 12,
         [switch]$Compress
     )
@@ -580,11 +589,13 @@ function Write-MaintenanceJsonAtomically {
     $directory = Split-Path -Parent $Path
     if ([string]::IsNullOrWhiteSpace($directory)) { throw "JSON path must include a directory: $Path" }
     Initialize-MaintenanceDirectory -Path $directory | Out-Null
-    $json = if ($Compress) { $Record | ConvertTo-Json -Depth $Depth -Compress } else { $Record | ConvertTo-Json -Depth $Depth }
+    $json = ConvertTo-Json -InputObject $Record -Depth $Depth -Compress:$Compress -ErrorAction Stop
     $temporary = '{0}.{1}.tmp' -f $Path, ([guid]::NewGuid().Guid)
     try {
         [IO.File]::WriteAllText($temporary, $json, (New-Object Text.UTF8Encoding($false)))
-        Move-Item -LiteralPath $temporary -Destination $Path -Force -ErrorAction Stop
+        if ([IO.File]::Exists($Path)) {
+            [IO.File]::Replace($temporary,$Path,[Management.Automation.Language.NullString]::Value)
+        } else { [IO.File]::Move($temporary,$Path) }
     }
     finally {
         if (Test-Path -LiteralPath $temporary -PathType Leaf) { Remove-Item -LiteralPath $temporary -Force -ErrorAction SilentlyContinue }
@@ -649,21 +660,23 @@ function Rotate-MaintenanceLog {
     $directory = Split-Path -Parent $Path
     if ([string]::IsNullOrWhiteSpace($directory)) { throw "Log path must include a directory: $Path" }
     Initialize-MaintenanceDirectory -Path $directory | Out-Null
+    $rotated = $null
     if ((Test-Path -LiteralPath $Path -PathType Leaf) -and ((Get-Item -LiteralPath $Path).Length -ge ([int64]$MaxSizeMB * 1MB))) {
         $base = [IO.Path]::GetFileNameWithoutExtension($Path)
-        $stamp = Get-Date -Format 'yyyyMMdd_HHmmss'
+        $stamp = Get-Date -Format 'yyyyMMdd_HHmmss_fff'
         $rotated = Join-Path $directory ("{0}_{1}{2}" -f $base,$stamp,[IO.Path]::GetExtension($Path))
         $archive = [IO.Path]::ChangeExtension($rotated,'.zip')
-        Move-Item -LiteralPath $Path -Destination $rotated -Force
+        [IO.File]::Move($Path,$rotated)
         try {
-            Compress-Archive -LiteralPath $rotated -DestinationPath $archive -CompressionLevel Optimal -Force
-            Remove-Item -LiteralPath $rotated -Force
+            Compress-Archive -LiteralPath $rotated -DestinationPath $archive -CompressionLevel Optimal -ErrorAction Stop
+            Remove-Item -LiteralPath $rotated -Force -ErrorAction Stop
         } catch { Write-Warning "Log rotation compression failed for '$rotated': $($_.Exception.Message)" }
     }
     $cutoff = (Get-Date).AddDays(-$RetentionDays)
-    $basePattern = ([IO.Path]::GetFileNameWithoutExtension($Path)) + '_*'
+    $basePattern = '^' + [regex]::Escape([IO.Path]::GetFileNameWithoutExtension($Path)) +
+        '_\d{8}_\d{6}(?:_\d{3})?(?:\.zip|' + [regex]::Escape([IO.Path]::GetExtension($Path)) + ')$'
     Get-ChildItem -LiteralPath $directory -File -ErrorAction SilentlyContinue |
-        Where-Object { $_.Name -like $basePattern -and $_.LastWriteTime -lt $cutoff } |
+        Where-Object { $_.Name -match $basePattern -and $_.FullName -ne $rotated -and $_.LastWriteTime -lt $cutoff } |
         Remove-Item -Force -ErrorAction SilentlyContinue
 }
 
@@ -687,7 +700,9 @@ function Enter-MaintenanceExecutionLock {
         try { $acquired = $mutex.WaitOne([TimeSpan]::FromSeconds($TimeoutSeconds)) }
         catch [System.Threading.AbandonedMutexException] { $acquired = $true }
         if (-not $acquired) { $mutex.Dispose(); throw "Timed out waiting for maintenance execution lock '$Name'." }
-        [pscustomobject]@{ Name=$Name; Mutex=$mutex; Acquired=$true; AcquiredAt=Get-Date }
+        $prior = $env:COMPTON_MAINTENANCE_LOCK_OWNER_PID
+        if ($Name -eq 'Global\Compton_MaintenanceExecution') { $env:COMPTON_MAINTENANCE_LOCK_OWNER_PID = [string]$PID }
+        [pscustomobject]@{ Name=$Name; Mutex=$mutex; Acquired=$true; AcquiredAt=Get-Date; PreviousOwnerPID=$prior }
     } catch { if ($mutex) { $mutex.Dispose() }; throw }
 }
 
@@ -695,7 +710,13 @@ function Exit-MaintenanceExecutionLock {
     [CmdletBinding()]
     param([Parameter(Mandatory)]$Lock)
     if ($Lock -and $Lock.Mutex) {
-        try { if ($Lock.Acquired) { $Lock.Mutex.ReleaseMutex() } } catch {}
+        if ($Lock.Acquired) {
+            $Lock.Mutex.ReleaseMutex()
+            if ($Lock.PSObject.Properties['PreviousOwnerPID'] -and $Lock.Name -eq 'Global\Compton_MaintenanceExecution') {
+                $env:COMPTON_MAINTENANCE_LOCK_OWNER_PID = $Lock.PreviousOwnerPID
+            }
+            $Lock.Acquired = $false
+        }
         try { $Lock.Mutex.Dispose() } catch {}
     }
 }
@@ -715,18 +736,28 @@ function Test-MaintenanceWindow {
         [datetime]$At = (Get-Date)
     )
     $entry = @($Policy.Scripts | Where-Object { $_.Name -ieq $ScriptName }) | Select-Object -First 1
-    if (-not $entry -or -not $entry.Window -or $entry.Window.Enforce -eq $false) {
+    if ($entry -is [Collections.IDictionary]) { $entry = [pscustomobject]$entry }
+    $window = $null
+    if ($entry -and $entry.PSObject.Properties['Window']) {
+        $window = $entry.Window
+        if ($window -is [Collections.IDictionary]) { $window = [pscustomobject]$window }
+    }
+    if (-not $window -or
+        ($window.PSObject.Properties['Enforce'] -and $window.Enforce -eq $false)) {
         return [pscustomobject]@{ Allowed=$true; Reason='No enforced window'; ScriptName=$ScriptName }
     }
-    $days = @($entry.Window.Days)
-    if ($days.Count -gt 0 -and $At.DayOfWeek.ToString() -notin $days) {
-        return [pscustomobject]@{ Allowed=$false; Reason="Day $($At.DayOfWeek) is outside the approved window"; ScriptName=$ScriptName }
-    }
-    $start = [TimeSpan]::Parse([string]$entry.Window.Start)
-    $end = [TimeSpan]::Parse([string]$entry.Window.End)
+    $start = [TimeSpan]::Parse([string]$window.Start)
+    $end = [TimeSpan]::Parse([string]$window.End)
     $time = $At.TimeOfDay
+    $days = @()
+    if ($window.PSObject.Properties['Days'] -and $null -ne $window.Days) { $days = @($window.Days) }
+    $windowDay = $At
+    if ($end -lt $start -and $time -le $end) { $windowDay = $At.AddDays(-1) }
+    if ($days.Count -gt 0 -and $windowDay.DayOfWeek.ToString() -notin $days) {
+        return [pscustomobject]@{ Allowed=$false; Reason="No approved window starting on $($windowDay.DayOfWeek)"; ScriptName=$ScriptName }
+    }
     $allowed = if ($end -ge $start) { $time -ge $start -and $time -le $end } else { $time -ge $start -or $time -le $end }
-    [pscustomobject]@{ Allowed=$allowed; Reason=if($allowed){'Within approved window'}else{"Time $($At.ToString('HH:mm')) is outside $($entry.Window.Start)-$($entry.Window.End)"}; ScriptName=$ScriptName }
+    [pscustomobject]@{ Allowed=$allowed; Reason=if($allowed){'Within approved window'}else{"Time $($At.ToString('HH:mm')) is outside $($window.Start)-$($window.End)"}; ScriptName=$ScriptName }
 }
 
 function Test-MaintenanceDependencies {
@@ -737,7 +768,13 @@ function Test-MaintenanceDependencies {
     )
     $entry = @($Policy.Scripts | Where-Object { $_.Name -ieq $ScriptName }) | Select-Object -First 1
     $results = @()
-    foreach ($dependency in @($entry.Dependencies)) {
+    if ($entry -is [Collections.IDictionary]) { $entry = [pscustomobject]$entry }
+    $dependencies = @()
+    if ($entry -and $entry.PSObject.Properties['Dependencies'] -and $null -ne $entry.Dependencies) {
+        $dependencies = @($entry.Dependencies)
+    }
+    foreach ($dependency in $dependencies) {
+        if ($dependency -is [Collections.IDictionary]) { $dependency = [pscustomobject]$dependency }
         $ok=$false; $detail=$null
         switch ([string]$dependency.Type) {
             'File'    { $ok=Test-Path -LiteralPath ([string]$dependency.Value) -PathType Leaf; $detail=[string]$dependency.Value }
@@ -747,7 +784,7 @@ function Test-MaintenanceDependencies {
             'Service' { $svc=Get-Service -Name ([string]$dependency.Value) -ErrorAction SilentlyContinue; $ok=$null -ne $svc; $detail=if($svc){$svc.Status}else{'Missing'} }
             default   { $ok=$false; $detail="Unsupported dependency type: $($dependency.Type)" }
         }
-        $results += [pscustomobject]@{ Type=[string]$dependency.Type; Value=[string]$dependency.Value; Required=($dependency.Required -ne $false); Passed=$ok; Detail=$detail }
+        $results += [pscustomobject]@{ Type=[string]$dependency.Type; Value=[string]$dependency.Value; Required=(-not $dependency.PSObject.Properties['Required'] -or $dependency.Required -ne $false); Passed=$ok; Detail=$detail }
     }
     $failedRequired=@($results | Where-Object { $_.Required -and -not $_.Passed })
     [pscustomobject]@{ Passed=($failedRequired.Count -eq 0); Results=@($results); FailedRequired=$failedRequired }
@@ -778,6 +815,7 @@ function Write-MaintenanceEvent {
             }
             catch {
                 Write-Warning ("Unable to write Windows Event Log telemetry to '{0}' using source '{1}': {2}" -f $LogName, $Source, $_.Exception.Message)
+                return $false
             }
             return $true
         }
@@ -789,19 +827,16 @@ function Publish-MaintenanceFleetStatus {
     [CmdletBinding()]
     param(
         [Parameter(Mandatory)]$Record,
-        [string[]]$StatusRoots=@('\\SERVER\MaintenanceStatus','\\FALLBACK-SERVER\MaintenanceStatus'),
+        [string[]]$StatusRoots=@('\\primary.example.invalid\ExampleStatus','\\backup.example.invalid\ExampleStatus'),
         [string]$LocalFallback='C:\Logs\FleetStatus-Pending'
     )
-    $json=$Record | ConvertTo-Json -Depth 12
     $fileName='{0}.json' -f $env:COMPUTERNAME
     $attempts = @()
     foreach($root in $StatusRoots) {
         try {
             if(Test-Path -LiteralPath $root -PathType Container) {
-                $temp=Join-Path $root ('.{0}.{1}.tmp' -f $env:COMPUTERNAME,[guid]::NewGuid().Guid)
                 $dest=Join-Path $root $fileName
-                [IO.File]::WriteAllText($temp,$json,(New-Object Text.UTF8Encoding($false)))
-                Move-Item -LiteralPath $temp -Destination $dest -Force
+                Write-MaintenanceJsonAtomically -Path $dest -Record $Record -Depth 12 | Out-Null
                 $attempts += [pscustomobject]@{ Root=$root; Status='Published'; Error=$null }
                 return [pscustomobject]@{ Published=$true; Path=$dest; Pending=$false; Attempts=@($attempts) }
             }
@@ -813,8 +848,8 @@ function Publish-MaintenanceFleetStatus {
         }
     }
     Initialize-MaintenanceDirectory -Path $LocalFallback | Out-Null
-    $pending=Join-Path $LocalFallback ('{0}_{1}.json' -f $env:COMPUTERNAME,(Get-Date -Format 'yyyyMMdd_HHmmss'))
-    [IO.File]::WriteAllText($pending,$json,(New-Object Text.UTF8Encoding($false)))
+    $pending=Join-Path $LocalFallback ('{0}_{1}_{2}.json' -f $env:COMPUTERNAME,(Get-Date -Format 'yyyyMMdd_HHmmss_fff'),[guid]::NewGuid().ToString('N'))
+    Write-MaintenanceJsonAtomically -Path $pending -Record $Record -Depth 12 | Out-Null
     [pscustomobject]@{ Published=$false; Path=$pending; Pending=$true; Attempts=@($attempts) }
 }
 

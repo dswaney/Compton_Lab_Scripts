@@ -1,16 +1,16 @@
-CURRENT PUBLIC PACKAGE NOTES — 2026-11-02
-Runtime Watch-RebootRecovery.ps1: 1.5.4. Read the root README first.
-Configured credentials are blank in this public package. Configure only in a
-restricted private deployment copy; never commit a DFC password/enrollment token.
-AutomaticFreezeAfterVerifiedRepair is TRUE in the supplied runtime: verified
-recovery may request one final frozen restart, in addition to the bounded thaw
-and optional repair restart. Older text below describing a mandatory thawed end
-state or a two-restart total is superseded by this note and the current code.
-Review production script hash pins explicitly; public sanitization changes bytes.
-Configure-RecoveryShare.py is referenced in supplied notes but was NOT included.
-New-RebootRecoveryShare.ps1 is the supplied Windows share setup helper.
-The root RepairScreen.psm1 carries newer version metadata than this folder copy.
-Offline tests and old validation text do not establish live Windows validation.
+PUBLIC REFERENCE | 23 December 2026
+Watch-RebootRecovery 1.5.10   Show-RecoveryNotice 1.5.5   RepairScreen 1.5.4
+
+The three runtime files here match the files at the repository root. Keep them
+together. Only the root copies are part of the managed deployment manifest.
+The watchdog checks the deployment manifest for the current script hashes.
+Treat the older hash lists and version numbers in the notes below as historical.
+The recovery share, domain and accounts are examples. The Deep Freeze credential
+is empty. Configure private settings outside Git and regenerate the manifest
+from reviewed deployment bytes before testing. Restrict writes to the share.
+AutomaticFreezeAfterVerifiedRepair is enabled in the reference settings.
+Recovery can request a thaw and a final frozen restart. Test in an isolated lab.
+The historical tests below do not establish behavior on a live workstation.
 
 --- Supplied historical instructions follow ---
 
@@ -82,7 +82,7 @@ folder on persistent server storage. A frozen C: state file would reset attempts
 and could create another loop. Do not substitute a C: path. Diagnostic mode works
 without the share; recovery refuses to run without writable durable state.
 
-QUICK START: FIRST PILOT ON IB1-103-03 WHILE THAWED
+QUICK START: FIRST PILOT ON DEMO-344 WHILE THAWED
 
 1. Extract the ZIP on the endpoint using elevated PowerShell:
 
@@ -100,12 +100,12 @@ unique test folder under your Windows TEMP directory.
 If anything fails, stop there and share the error, not a password-bearing file.
 
 3. Provision persistent storage, if you do not already have a suitable share.
-Copy New-RebootRecoveryShare.ps1 to the WINDOWS FILE SERVER (filesvr).
+Copy New-RebootRecoveryShare.ps1 to the WINDOWS FILE SERVER (SERVER).
 Run this there in elevated PowerShell, not on the lab computer:
 
-.\New-RebootRecoveryShare.ps1 -ComputerNames 'IB1-103-03' -Domain 'COMPTON'
+.\New-RebootRecoveryShare.ps1 -ComputerNames 'DEMO-344' -Domain 'EXAMPLE'
 
-Default new share: \\filesvr\ComptonRebootRecovery$
+Default new share: \\SERVER\ComptonRebootRecovery$
 It prints the actual UNC name based on the server's computer name. Use that output.
 The helper creates a dedicated folder/share only, gives Domain Computers share
 Change access, and restricts each NTFS computer folder to that computer account,
@@ -113,7 +113,7 @@ Administrators and SYSTEM. It refuses unrelated existing locations. Existing
 computer folders are retained without silently changing their permissions.
 For more endpoints, rerun on the file server with their computer names.
 No AD module, new account, package or endpoint software installation is required.
-If filesvr is not Windows, provision an equivalent persistent SMB share manually.
+If SERVER is not Windows, provision an equivalent persistent SMB share manually.
 
 4. On the ENDPOINT, edit the configuration at the top:
 
@@ -121,7 +121,7 @@ notepad .\Watch-RebootRecovery.ps1
 
 Set:
 $DeepFreezeCommandLinePassword = ''
-$PersistentStateRoot = '\\filesvr\ComptonRebootRecovery$'
+$PersistentStateRoot = '\\SERVER\ComptonRebootRecovery$'
 
 Use the actual UNC path printed by step 3. If the password contains an apostrophe,
 double it inside single quotes: 'abc''def'. Do not put the password in a shell command.
@@ -152,7 +152,7 @@ In Kibana Discover, use:
 maintenance_event.EventType : "endpoint.reboot_recovery"
 
 For a just-installed audit task, look for Status AuditNoLoop or LoopDetected,
-ComputerName IB1-103-03, and this version. If no events arrive, inspect your existing
+ComputerName DEMO-344, and this version. If no events arrive, inspect your existing
 Elastic Agent filestream/NDJSON ingestion rules. Local writing is not proof of delivery.
 No direct Elasticsearch credentials or new n8n workflow are required by this package.
 
@@ -315,7 +315,7 @@ First report the chosen method without changing settings:
 
 After the persistent private computer folder is provisioned, apply a preview:
 
-.\Preview-RepairScreen.ps1 -Mode Apply -PersistentStateRoot '\\filesvr\ComptonRebootRecovery$'
+.\Preview-RepairScreen.ps1 -Mode Apply -PersistentStateRoot '\\SERVER\ComptonRebootRecovery$'
 
 Use YOUR actual persistent UNC root. The helper refuses an active automatic recovery
 or a task already configured with -Recover. It preserves a separate preview backup.
@@ -326,7 +326,7 @@ rather than repeatedly fighting domain policy.
 
 Restore the preview before enabling recovery or freezing:
 
-.\Preview-RepairScreen.ps1 -Mode Restore -PersistentStateRoot '\\filesvr\ComptonRebootRecovery$'
+.\Preview-RepairScreen.ps1 -Mode Restore -PersistentStateRoot '\\SERVER\ComptonRebootRecovery$'
 
 An active/unrestored preview blocks automatic recovery/enablement. After verifying
 normal appearance is restored, proceed with the existing -Install -EnableRecovery step.
